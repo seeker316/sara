@@ -70,6 +70,11 @@ def _prompt_template() -> str:
     return _template("grocery_extraction.md")
 
 
+def prompt_template(name: str) -> str:
+    """A prompt file from app/ai/prompts."""
+    return _template(name)
+
+
 def build_prompt(hints: Optional[str] = None, facts: Optional[str] = None) -> str:
     """`hints` come from the user; `facts` are things SARA already knows (e.g. scanned barcodes)."""
     hint_text = f"\nExtra information from the user: {hints.strip()}\n" if hints and hints.strip() else ""
@@ -115,7 +120,8 @@ def parse_result(text: str, model: type[T] = ExtractionResult) -> T:
 
 def extract_groceries(provider: Provider, images: list[ImageInput], hints: Optional[str] = None,
                       facts: Optional[str] = None) -> ExtractionResponse:
-    result, call = _run(provider, images, build_prompt(hints, facts), EXTRACTION_JSON_SCHEMA, ExtractionResult)
+    result, call = run_structured(provider, images, build_prompt(hints, facts), EXTRACTION_JSON_SCHEMA,
+                                  ExtractionResult)
     log.info("extraction model=%s items=%d attempts=%d latency_ms=%d tokens_in=%d tokens_out=%d",
              call.model_id, len(result.items), call.attempts, call.latency_ms,
              call.usage.input_tokens, call.usage.output_tokens)
@@ -125,14 +131,15 @@ def extract_groceries(provider: Provider, images: list[ImageInput], hints: Optio
 def extract_bill(provider: Provider, images: list[ImageInput], hints: Optional[str] = None,
                  text: Optional[str] = None) -> BillResponse:
     """Read one bill (its photos, screenshots or rendered PDF pages, in order)."""
-    result, call = _run(provider, images, build_bill_prompt(hints, text), BILL_JSON_SCHEMA, BillResult)
+    result, call = run_structured(provider, images, build_bill_prompt(hints, text), BILL_JSON_SCHEMA, BillResult)
     log.info("bill model=%s lines=%d attempts=%d latency_ms=%d tokens_in=%d tokens_out=%d",
              call.model_id, len(result.lines), call.attempts, call.latency_ms,
              call.usage.input_tokens, call.usage.output_tokens)
     return BillResponse(result=result, call=call)
 
 
-def _run(provider: Provider, images: list[ImageInput], prompt: str, schema: dict, model: type[T]) -> tuple[T, ModelCall]:
+def run_structured(provider: Provider, images: list[ImageInput], prompt: str, schema: dict,
+                   model: type[T]) -> tuple[T, ModelCall]:
     """Ask the model, validate the answer, and retry once if it isn't valid."""
     spec = provider.spec
     call = ModelCall(model_id=spec.id, provider=spec.provider, model=spec.model)

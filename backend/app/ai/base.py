@@ -47,6 +47,8 @@ class Provider(ABC):
 
     #: whether `api_key_env` must be set (some providers have other ways to authenticate)
     requires_key: bool = True
+    #: whether `generate` takes audio (ImageInput with an audio/* mime type) as well as images
+    accepts_audio: bool = False
 
     def __init__(self, spec: ModelSpec, api_key: Optional[str], http_client: Any = None):
         self.spec = spec

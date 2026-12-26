@@ -96,19 +96,27 @@ def bill_answer(lines, **extra):
 
 
 class ScriptedProvider(Provider):
-    """Answers with a fixed item list (or, to the bill prompt, a fixed bill) and remembers its prompts."""
+    """Answers with a fixed item list (or, to the bill prompt, a fixed bill; to the speech prompt, what
+    it 'heard') and remembers its prompts and the media types it was sent."""
+
+    accepts_audio = True
 
     def __init__(self, items, kind="haul"):
         super().__init__(ModelSpec(id="fake", provider="fake", model="fake-1"), None)
         self.answer = {"image_kind": kind, "items": items, "bill_images": [], "notes": None}
         self.bill = bill_answer([])
+        self.heard = {"text": "", "english": "", "language": None}
         self.prompts = []
         self.images = []
+        self.media = []
 
     def generate(self, prompt, images, schema):
         self.prompts.append(prompt)
         self.images.append(len(images))
+        self.media.append([i.mime_type for i in images])
         answer = self.bill if "bill reader of SARA" in prompt else self.answer
+        if "ears of SARA" in prompt:
+            answer = self.heard
         return RawResponse(json.dumps(answer), Usage(1000, 100), "STOP")
 
 
@@ -120,3 +128,20 @@ def use_fakes(app, provider, sources):
     registry = ModelRegistry(config, secrets=lambda n: None, providers={"fake": lambda *a, **k: provider})
     app.dependency_overrides[get_registry] = lambda: registry
     app.dependency_overrides[get_barcode_sources] = lambda: sources
+
+
+def wav(seconds=1.0, rate=16000, loud=True, frequency=440) -> bytes:
+    """A mono 16-bit WAV: a tone (stands in for speech) or silence."""
+    import math
+    import wave
+    from array import array
+    count = int(seconds * rate)
+    samples = array("h", (int(8000 * math.sin(2 * math.pi * frequency * n / rate)) if loud else 0
+                          for n in range(count)))
+    out = BytesIO()
+    with wave.open(out, "wb") as recording:
+        recording.setnchannels(1)
+        recording.setsampwidth(2)
+        recording.setframerate(rate)
+        recording.writeframes(samples.tobytes())
+    return out.getvalue()

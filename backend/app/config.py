@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     price_half_life_days: float = 60
     price_max_age_days: int = 180
 
+    # Voice commands from the HMI: the model that turns speech into text (an id from models.yaml;
+    # empty = the default model) and the longest recording accepted.
+    speech_model: Optional[str] = None
+    voice_max_seconds: float = 30
+
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data
     #   database/context.db  compact context for prompts (built in a later step)
