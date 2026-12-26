@@ -4,7 +4,7 @@ Quantities are always stored in a product's base unit: grams, millilitres or pie
 Times are timezone-aware and stored in UTC (SQLModel's UTCDateTime refuses naive times).
 """
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Optional
 
@@ -64,6 +64,8 @@ class Product(SQLModel, table=True):
     base_unit: BaseUnit
     # Typical package size in base units, e.g. 500 for a 500 g pack.
     package_size: Optional[float] = None
+    # How many days it usually keeps after buying; new stock gets an expiry date from this.
+    shelf_life_days: Optional[int] = None
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -104,8 +106,23 @@ class StockLot(SQLModel, table=True):
     remaining: float  # last confirmed amount, base units
     remaining_at: datetime = Field(default_factory=utcnow)  # when `remaining` was confirmed
     purchased_at: datetime = Field(default_factory=utcnow)
+    expires_on: Optional[date] = Field(default=None, index=True)  # printed date, or from shelf life
     opened_at: Optional[datetime] = None
     finished_at: Optional[datetime] = Field(default=None, index=True)
+
+
+class ShoppingItem(SQLModel, table=True):
+    """Something to buy. Linked to a product when known; free text otherwise ("birthday candles").
+    Buying the product (new stock) ticks its open entry off automatically."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    product_id: Optional[int] = Field(default=None, foreign_key="product.id", index=True)
+    name: str  # the product's name when added, or the free text
+    quantity_note: Optional[str] = None  # e.g. "2 kg", "the big pack"
+    added_by: Optional[int] = Field(default=None, foreign_key="person.id")
+    source: str = "manual"  # manual, low_stock (prediction, later), ...
+    created_at: datetime = Field(default_factory=utcnow)
+    done_at: Optional[datetime] = Field(default=None, index=True)
 
 
 class StockEvent(SQLModel, table=True):

@@ -1,15 +1,18 @@
+from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, col, select
 
 from app.api.schemas import (
+    ExpiringLot,
     FinishRequest,
     InventoryItem,
     LotCreate,
     LotRead,
     RemainingRequest,
     UseRequest,
+    UseResultRead,
 )
 from app.db.models import Person, Product, StockLot, Store
 from app.db.session import get_session
@@ -53,9 +56,36 @@ def get_inventory(session: Session = Depends(get_session)):
             remaining_display=format_quantity(line.remaining, line.product.base_unit),
             active_lots=line.active_lots,
             oldest_purchase=line.oldest_purchase,
+            next_expiry=line.next_expiry,
+            on_shopping_list=line.on_shopping_list,
         )
         for line in service.inventory_summary(session)
     ]
+
+
+@router.get("/expiring", response_model=list[ExpiringLot])
+def get_expiring(days: int = Query(5, ge=0, le=365), session: Session = Depends(get_session)):
+    """Use these first: stock expiring within `days` (or already expired), soonest first."""
+    today = date.today()
+    return [
+        ExpiringLot(lot_id=lot.id, product_id=product.id, name=product.name, brand=product.brand,
+                    remaining_display=format_quantity(lot.remaining, product.base_unit),
+                    expires_on=lot.expires_on, days_left=(lot.expires_on - today).days)
+        for lot, product in service.expiring_lots(session, days, today)
+    ]
+
+
+@router.post("/products/{product_id}/use", response_model=UseResultRead)
+def use_product(product_id: int, body: UseRequest, session: Session = Depends(get_session)):
+    """Use some of a product; whatever expires first is taken first. Handy for a "−" button."""
+    product = session.get(Product, product_id)
+    if product is None:
+        raise HTTPException(404, "Product not found")
+    _check_refs(session, body.person_id)
+    result = service.use_product(session, product, body.amount, body.unit,
+                                 person_id=body.person_id, note=body.note)
+    return UseResultRead(used=result.used, used_display=format_quantity(result.used, product.base_unit),
+                         short=result.short, lots=[_lot_read(lot, product) for lot in result.lots])
 
 
 @router.get("/lots", response_model=list[LotRead])
@@ -82,7 +112,7 @@ def add_stock(body: LotCreate, session: Session = Depends(get_session)):
     _check_refs(session, body.person_id, body.store_id)
     lot = service.add_lot(
         session, product, body.amount, body.unit,
-        store_id=body.store_id, purchased_at=body.purchased_at,
+        store_id=body.store_id, purchased_at=body.purchased_at, expires_on=body.expires_on,
         person_id=body.person_id, note=body.note,
     )
     return _lot_read(lot, product)

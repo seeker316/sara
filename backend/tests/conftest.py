@@ -9,6 +9,7 @@ from app.db.session import reset_engine
 def client(tmp_path, monkeypatch):
     """A fresh SARA with its own empty data folder for each test."""
     monkeypatch.setenv("SARA_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SARA_API_TOKEN", "")  # open API in tests unless a test sets one
     get_settings.cache_clear()
     reset_engine()
     from app.main import app

@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     ai_image_max_side: int = 2000
     ai_max_upload_mb: int = 20
 
+    # Shared secret every API client must send as X-Sara-Token. Empty = no check (PC only).
+    api_token: Optional[str] = None
+
     # Online product databases asked about unknown barcodes, in order (only the number is sent).
     # Empty list = offline: only your own catalog is used. e.g. SARA_BARCODE_SOURCES='[]'
     barcode_sources: list[str] = ["openfoodfacts", "openbeautyfacts"]

@@ -104,6 +104,7 @@ def create_product(body: ProductCreate, session: Session = Depends(get_session))
         barcode=barcode,
         base_unit=body.base_unit,
         package_size=_package_size(body.package_size, body.base_unit),
+        shelf_life_days=body.shelf_life_days,
     )
     session.add(product)
     session.flush()
