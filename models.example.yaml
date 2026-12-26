@@ -3,7 +3,7 @@
 #
 # Each entry:
 #   id            short name you use in SARA (?model=<id>, --model <id>)
-#   provider      gemini | anthropic | openai | openai_compat
+#   provider      gemini | anthropic | openai | openai_compat | openai_transcribe (speech only)
 #   model         the provider's model name (check the provider's docs for current names)
 #   api_key_env   name of the key variable in .env (never put keys in this file)
 #   *_price_per_mtok  optional, USD per million tokens, for cost tracking
@@ -67,3 +67,14 @@ models:
   #   provider: openai_compat
   #   base_url: http://localhost:11434/v1
   #   model: <vision model pulled in ollama>
+  #
+  # Speech to text only, for POST /voice (set SARA_SPEECH_MODEL=whisper). Works with OpenAI or
+  # any server offering /audio/transcriptions (set base_url). Gemini hears audio itself, so this
+  # is optional.
+  #
+  # - id: whisper
+  #   provider: openai_transcribe
+  #   model: <transcription model name>
+  #   api_key_env: OPENAI_API_KEY
+  #   options:
+  #     language: en

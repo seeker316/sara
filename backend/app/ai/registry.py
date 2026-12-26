@@ -12,6 +12,7 @@ from app.ai.base import MissingKeyError, Provider, ProviderError, Usage
 from app.ai.providers.anthropic import AnthropicProvider
 from app.ai.providers.gemini import GeminiProvider
 from app.ai.providers.openai_compat import OpenAICompatProvider, OpenAIProvider
+from app.ai.providers.whisper import WhisperProvider
 from app.config import get_secret, get_settings
 
 PROVIDERS: dict[str, type[Provider]] = {
@@ -19,6 +20,7 @@ PROVIDERS: dict[str, type[Provider]] = {
     "anthropic": AnthropicProvider,
     "openai": OpenAIProvider,
     "openai_compat": OpenAICompatProvider,
+    "openai_transcribe": WhisperProvider,  # speech to text only
 }
 
 

@@ -21,6 +21,7 @@ _RETRY_CODES = {429, 500, 502, 503, 504}
 
 
 class GeminiProvider(Provider):
+    accepts_audio = True  # Gemini hears WAV, MP3, AAC, OGG and FLAC
     sleep = staticmethod(time.sleep)  # replaced in tests
 
     def __init__(self, spec, api_key: Optional[str], http_client: Any = None):
