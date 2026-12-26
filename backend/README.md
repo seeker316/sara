@@ -1,6 +1,8 @@
 # SARA backend
 
-FastAPI service for grocery intake, inventory and run-out prediction.
+FastAPI service on the Jetson: grocery intake from photos and the pantry camera, inventory
+with expiry dates, a shopping list, and (later) run-out prediction. The Pi touch screen and
+phones are clients of this API.
 
 ## Run on the PC
 
@@ -13,6 +15,21 @@ python3 -m venv .venv
 
 Open http://127.0.0.1:8000/docs to try every endpoint from the browser.
 Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is not committed.
+
+## What the API offers
+
+| Area | Endpoints |
+|---|---|
+| Intake | `POST /drafts` (photos -> draft), `GET/PATCH /drafts/{id}`, item edits, `POST /drafts/{id}/confirm` |
+| Camera | `GET /camera/photo`, `GET /camera/stream`, `POST /camera/scan`, `POST /camera/draft`, `POST /camera/light` |
+| Stock | `GET /inventory`, `GET /inventory/expiring`, `POST /inventory/products/{id}/use`, `/inventory/lots/...` |
+| Lists | `GET/POST /shopping`, `POST /shopping/{id}/done` |
+| Catalog | `/products`, `GET /barcodes/{code}`, `POST /barcodes/scan`, `/people`, `/stores` |
+| AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models) |
+
+With `SARA_API_TOKEN` set, every endpoint except `/health` needs the header `X-Sara-Token`.
+Confirmed drafts also go to the training archive (`data/dataset/`); export it with
+`python -m app.dataset.export dataset.jsonl`.
 
 ## Try grocery photos from the terminal
 
@@ -45,7 +62,10 @@ The app applies migrations automatically when it starts.
 
 ## Docker (Jetson)
 
+The Jetson runs it from `/srv/sara/compose.yaml` (service `backend`), with `database/`,
+`dataset/` and `uploads/` mounted under `/data`, settings in `/srv/sara/config/models.yaml`
+and keys in `/srv/sara/secrets/sara.env`. After pulling new code:
+
 ```bash
-docker build -t sara-backend .
-docker run -p 8000:8000 -v /srv/sara:/data sara-backend
+cd /srv/sara && docker compose up -d --build backend
 ```

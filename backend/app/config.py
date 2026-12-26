@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     # Shared secret every API client must send as X-Sara-Token. Empty = no check (PC only).
     api_token: Optional[str] = None
 
+    # The ESP32-CAM pantry camera, e.g. http://192.168.1.50. Its key goes in SARA_CAMERA_TOKEN.
+    camera_url: Optional[str] = None
+    camera_stream_port: int = 81
+
     # Online product databases asked about unknown barcodes, in order (only the number is sent).
     # Empty list = offline: only your own catalog is used. e.g. SARA_BARCODE_SOURCES='[]'
     barcode_sources: list[str] = ["openfoodfacts", "openbeautyfacts"]
