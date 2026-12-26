@@ -1,0 +1,93 @@
+# Connecting the Pi touch screen to SARA's voice endpoint
+
+The touch screen's Talk feature (the `home-app` branch, `relay_voice` in `sara_api.py`) sends
+each recording to the SARA backend on the Jetson, which returns the spoken text. The backend side
+is deployed and working. These steps set up and check the Pi side.
+
+## What the backend expects
+
+- `POST http://192.168.1.8:8000/voice`
+- Header `X-Sara-Token: <token>`, and `Content-Type: audio/wav`
+- Body: the raw recording, 16-bit mono WAV at 16000 Hz or 8000 Hz, at most 30 s (the HMI's own
+  limit of 15 s is fine)
+- Answer (200): `{"text": "add two litres of milk", "reply": "", ...}`
+  - `text` is what was said. Hindi is written in English letters. It is empty for silence or if
+    nothing was understood.
+  - `reply` is always empty for now. Acting on commands comes later, so the screen should show
+    only `text`.
+  - Extra fields (`english`, `language`, `seconds`, `model_id`, `latency_ms`) can be ignored.
+- It usually answers in 2 to 4 seconds.
+
+## 1. Set the Pi's `.env`
+
+The `.env` next to `sara_api.py` needs:
+
+```
+SARA_BACKEND_URL=http://192.168.1.8:8000
+SARA_BACKEND_TOKEN=<the token>
+```
+
+Prateek will give you the token value privately. Never commit it or post it in chat.
+
+- Paste only the value, with **no quotes** and **no spaces** around it.
+- It is **43 characters** long.
+- Make sure there is no Windows line ending. If the file was edited on Windows, run
+  `sed -i 's/\r$//' .env`.
+
+Restart the HMI app after changing `.env`. It only reads the file at startup.
+
+## 2. Check the token matches
+
+Run this in the folder with `.env`. It prints a fingerprint, not the token itself:
+
+```sh
+v=$(grep "^SARA_BACKEND_TOKEN=" .env | cut -d= -f2-); printf "%s" "$v" | sha256sum | cut -c1-12; echo "length ${#v}"
+```
+
+It must print **`ed60c6b3d753`** and **`length 43`**. If it doesn't, the token in `.env` is
+wrong. Usually that's because of quotes, a stray space, a cut-off paste, or the variable name
+pasted in as well.
+
+## 3. Check the Jetson is reachable
+
+```sh
+curl http://192.168.1.8:8000/health
+```
+
+The answer should be `{"status":"ok","version":"0.1.0"}`.
+
+Then check the token and audio path from the Pi. This records 3 seconds from the default mic and
+sends it:
+
+```sh
+set -a; . ./.env; set +a
+arecord -q -d 3 -f S16_LE -r 16000 -c 1 /tmp/test.wav
+curl -s -w "\nHTTP %{http_code}\n" -H "X-Sara-Token: $SARA_BACKEND_TOKEN" \
+     -H "Content-Type: audio/wav" --data-binary @/tmp/test.wav "$SARA_BACKEND_URL/voice"
+```
+
+Say something while it records. You should get `HTTP 200` and your words in `text`.
+
+## 4. Test from the touch screen
+
+Try these and note what the screen shows:
+
+1. A plain English sentence, e.g. "add two litres of milk"
+2. A Hindi or Hinglish sentence
+3. A product or store name you use
+4. A few seconds of silence. This should come back empty, which the screen shows as a problem;
+   that is expected.
+
+## If something goes wrong
+
+| What you see | HTTP code | Cause and fix |
+|---|---|---|
+| "refused SARA's key" | 401 / 403 | Token mismatch. Redo step 2, then restart the app. |
+| "can't understand speech yet" | 404 / 405 | `SARA_BACKEND_URL` is wrong (it should have no trailing `/voice`), or it points at something other than the Jetson. |
+| Can't connect / timeout | none | The Pi can't reach `192.168.1.8:8000`. Check step 3 and that both are on the home network. |
+| Error about the recording | 422 | The audio isn't a valid recording, or is longer than 30 s. Check the mic is sending real 16-bit mono WAV. |
+| Error, recording too big | 413 | The body is over 10 MB. That shouldn't happen with normal recordings. |
+| Empty text while you were talking | 200 | The mic is too quiet or not the one being recorded. Check `arecord -l` and the input level (`alsamixer`). |
+
+If it still fails, send Prateek the HTTP code and the time you tried, and he can check the
+backend logs on the Jetson.
