@@ -1,6 +1,6 @@
 """The training archive (`dataset/`), kept apart from SARA's working database.
 
-    dataset/images/<sha256>.jpg   original photos, never resized, each stored once
+    dataset/images/<sha256>.jpg   original photos and bills (.pdf too), never resized, each stored once
     dataset/dataset.db            samples (a confirmed draft) -> photos and labels
 
 Only items the user confirmed become labels; AI guesses never do (they stay in sara.db for
@@ -17,7 +17,7 @@ from typing import Iterator, Optional
 
 from app.db.models import utcnow
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS photos (
     sha256 TEXT PRIMARY KEY,
@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS sample_photos (
     sample_id INTEGER NOT NULL REFERENCES samples(id),
     sha256 TEXT NOT NULL REFERENCES photos(sha256),
     position INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'photo',  -- photo (groceries) or bill
     PRIMARY KEY (sample_id, sha256)
 );
 CREATE TABLE IF NOT EXISTS labels (
@@ -54,10 +55,19 @@ CREATE TABLE IF NOT EXISTS labels (
     weight_unit TEXT,
     barcode TEXT,
     price REAL,
-    product_id INTEGER             -- product id in sara.db
+    product_id INTEGER,            -- product id in sara.db
+    seen_in TEXT,                  -- photo, bill, both, or user (typed in)
+    bill_text TEXT                 -- the bill line as printed
 );
 CREATE INDEX IF NOT EXISTS labels_by_sample ON labels(sample_id);
 """
+UPGRADES = {  # from version n-1 to n
+    2: """
+ALTER TABLE sample_photos ADD COLUMN role TEXT NOT NULL DEFAULT 'photo';
+ALTER TABLE labels ADD COLUMN seen_in TEXT;
+ALTER TABLE labels ADD COLUMN bill_text TEXT;
+""",
+}
 
 
 @dataclass
@@ -77,6 +87,8 @@ class Label:
     barcode: Optional[str] = None
     price: Optional[float] = None
     product_id: Optional[int] = None
+    seen_in: Optional[str] = None
+    bill_text: Optional[str] = None
 
 
 class Archive:
@@ -90,17 +102,23 @@ class Archive:
         db = sqlite3.connect(self.db_path)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
-        if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
             db.executescript(SCHEMA)
+        else:
+            for step in range(version + 1, SCHEMA_VERSION + 1):
+                db.executescript(UPGRADES[step])
+        if version < SCHEMA_VERSION:
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         return db
 
-    def add_sample(self, draft_id: int, photos: list[tuple[str, Path]], labels: list[Label],
+    def add_sample(self, draft_id: int, photos: list[tuple], labels: list[Label],
                    image_kind: Optional[str] = None, source: Optional[str] = None) -> int:
-        """Store a confirmed draft: photos as (sha256, original file) plus its labels."""
+        """Store a confirmed draft: files as (sha256, original file[, role]) plus its labels."""
         now = utcnow().isoformat()
+        photos = [(p[0], p[1], p[2] if len(p) > 2 else "photo") for p in photos]
         with closing(self._connect()) as db, db:
-            for sha, original in photos:
+            for sha, original, _ in photos:
                 target = self.images / f"{sha}{original.suffix or '.jpg'}"
                 if not target.exists():
                     shutil.copy2(original, target)
@@ -109,9 +127,9 @@ class Archive:
             sample_id = db.execute(
                 "INSERT INTO samples(draft_id, image_kind, source, confirmed_at) VALUES (?,?,?,?)",
                 (draft_id, image_kind, source, now)).lastrowid
-            for position, (sha, _) in enumerate(photos, start=1):
-                db.execute("INSERT OR IGNORE INTO sample_photos(sample_id, sha256, position) VALUES (?,?,?)",
-                           (sample_id, sha, position))
+            for position, (sha, _, role) in enumerate(photos, start=1):
+                db.execute("INSERT OR IGNORE INTO sample_photos(sample_id, sha256, position, role) VALUES (?,?,?,?)",
+                           (sample_id, sha, position, role))
             for label in labels:
                 fields = label.__dict__
                 db.execute(f"INSERT INTO labels(sample_id, {', '.join(fields)}) "
@@ -127,12 +145,14 @@ class Archive:
         """Every sample with its photo files and labels, oldest first (for export)."""
         with closing(self._connect()) as db:
             for sample in db.execute("SELECT * FROM samples ORDER BY id").fetchall():
-                photos = db.execute("""SELECT p.file FROM sample_photos sp JOIN photos p ON p.sha256 = sp.sha256
+                photos = db.execute("""SELECT p.file, sp.role FROM sample_photos sp JOIN photos p ON p.sha256 = sp.sha256
                                        WHERE sp.sample_id = ? ORDER BY sp.position""", (sample["id"],)).fetchall()
                 labels = db.execute("SELECT * FROM labels WHERE sample_id = ? ORDER BY id",
                                     (sample["id"],)).fetchall()
                 yield {
                     "sample_id": sample["id"], "image_kind": sample["image_kind"], "source": sample["source"],
-                    "confirmed_at": sample["confirmed_at"], "images": [p["file"] for p in photos],
+                    "confirmed_at": sample["confirmed_at"],
+                    "images": [p["file"] for p in photos if p["role"] == "photo"],
+                    "bills": [p["file"] for p in photos if p["role"] == "bill"],
                     "labels": [{k: row[k] for k in row.keys() if k not in ("id", "sample_id")} for row in labels],
                 }

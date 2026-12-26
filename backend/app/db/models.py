@@ -55,6 +55,15 @@ class Store(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class StoreAlias(SQLModel, table=True):
+    """Other names a store goes by, e.g. the company name on its bills ("Blink Commerce Private
+    Limited" for Blinkit). Stored normalized (app.ingest.catalog.store_key)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    store_id: int = Field(foreign_key="store.id", index=True)
+    alias: str = Field(index=True, unique=True)
+
+
 class Product(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     name: str = Field(index=True)
@@ -136,7 +145,7 @@ class Draft(SQLModel, table=True):
 
     id: Optional[int] = Field(default=None, primary_key=True)
     status: DraftStatus = Field(default=DraftStatus.open, index=True)
-    source: str = "upload"  # upload (phone / HMI), camera (ESP32-CAM)
+    source: str = "upload"  # upload (phone / HMI), camera (ESP32-CAM), manual (typed in)
     image_kind: Optional[str] = None
     hints: Optional[str] = None
     store_id: Optional[int] = Field(default=None, foreign_key="store.id")
@@ -152,6 +161,17 @@ class Draft(SQLModel, table=True):
     ai_output_tokens: Optional[int] = None
     ai_cost_usd: Optional[float] = None
     ai_raw: Optional[str] = None  # the model's raw answer
+    # The bill, when there is one: as read by the AI, editable in review. Amounts in rupees.
+    has_bill: bool = False
+    bill_store_name: Optional[str] = None  # the name customers know, e.g. "Blinkit"
+    bill_store_legal_name: Optional[str] = None  # the company printed on the bill
+    bill_store_kind: Optional[str] = None
+    bill_number: Optional[str] = None
+    bill_discount: Optional[float] = None  # bill-level discount not already in the line totals
+    bill_tax: Optional[float] = None  # tax added on top of the line totals (rare)
+    bill_charges: Optional[str] = None  # JSON [{"name": "Delivery fee", "amount": 25}]
+    bill_total: Optional[float] = None  # amount paid, as printed
+    bill_ai_raw: Optional[str] = None
     created_at: datetime = Field(default_factory=utcnow)
     closed_at: Optional[datetime] = None
 
@@ -162,6 +182,8 @@ class DraftPhoto(SQLModel, table=True):
     position: int  # 1-based, in upload order
     sha256: str = Field(index=True)
     file: str  # path under the data folder, e.g. uploads/<sha256>.jpg
+    role: str = "photo"  # photo (groceries) or bill (receipt photo, screenshot or PDF)
+    media_type: str = "image/jpeg"
 
 
 class DraftItem(SQLModel, table=True):
@@ -170,8 +192,9 @@ class DraftItem(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     draft_id: int = Field(foreign_key="draft.id", index=True)
     position: int
-    origin: str = "ai"  # ai, barcode, user
+    origin: str = "ai"  # ai, barcode, bill, user
     removed: bool = False  # deleted in review (kept: tells us what the AI got wrong)
+    add_to_stock: bool = True  # False: bought but not kept at home (carry bag, a gift)
     name: str
     brand: Optional[str] = None
     variant: Optional[str] = None
@@ -183,7 +206,10 @@ class DraftItem(SQLModel, table=True):
     estimated_weight: Optional[float] = None
     weight_unit: Optional[str] = None
     barcode: Optional[str] = None
-    price: Optional[float] = None
+    price: Optional[float] = None  # what the line cost in total (the bill's line total)
+    unit_price: Optional[float] = None  # per pack or unit, as printed
+    bill_text: Optional[str] = None  # the line as printed on the bill, e.g. "TATA SLT 1KG"
+    bill_match: Optional[str] = None  # how a photo item was matched to its bill line
     confidence: Optional[float] = None
     notes: Optional[str] = None
     expires_on: Optional[date] = None
@@ -206,3 +232,55 @@ class StockEvent(SQLModel, table=True):
     person_id: Optional[int] = Field(default=None, foreign_key="person.id")
     note: Optional[str] = None
     at: datetime = Field(default_factory=utcnow)
+
+
+class Purchase(SQLModel, table=True):
+    """One shopping trip or order and what it cost, in rupees.
+    total = items_total - discount + tax + charges (as printed, when there was a bill)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    store_id: Optional[int] = Field(default=None, foreign_key="store.id", index=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id")
+    draft_id: Optional[int] = Field(default=None, foreign_key="draft.id", index=True)
+    purchased_at: datetime = Field(default_factory=utcnow, index=True)
+    source: str = "bill"  # bill, photos (prices typed in review), manual
+    bill_number: Optional[str] = None
+    items_total: Optional[float] = None  # sum of the line totals
+    discount: float = 0  # bill-level, shared over the lines in proportion to their price
+    tax: float = 0  # added on top of the line totals, shared the same way
+    charges: float = 0  # delivery, handling, packaging, tips: not part of any product's price
+    charges_detail: Optional[str] = None  # JSON [{"name": ..., "amount": ...}]
+    total: Optional[float] = None  # what was paid
+    note: Optional[str] = None
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class PurchaseLine(SQLModel, table=True):
+    """One bought item. `paid` includes its share of bill-level discounts and taxes, so
+    `unit_price` (paid per g, ml or piece) compares fairly across stores."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    purchase_id: int = Field(foreign_key="purchase.id", index=True)
+    product_id: Optional[int] = Field(default=None, foreign_key="product.id", index=True)
+    lot_id: Optional[int] = Field(default=None, foreign_key="stocklot.id")
+    description: str  # as printed on the bill, or the item's name
+    category: Optional[str] = None
+    quantity: Optional[float] = None  # base units
+    base_unit: Optional[BaseUnit] = None
+    line_total: Optional[float] = None  # as printed
+    paid: Optional[float] = None
+    unit_price: Optional[float] = None  # paid / quantity
+    added_to_stock: bool = True
+
+
+class PriceNote(SQLModel, table=True):
+    """A price seen without buying, e.g. 'Aashirvaad atta 5 kg is Rs 245 at DMart'."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    product_id: int = Field(foreign_key="product.id", index=True)
+    store_id: int = Field(foreign_key="store.id", index=True)
+    price: float
+    quantity: float  # base units the price is for
+    unit_price: float
+    observed_at: datetime = Field(default_factory=utcnow)
+    note: Optional[str] = None

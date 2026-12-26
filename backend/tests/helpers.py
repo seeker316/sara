@@ -1,4 +1,4 @@
-"""Shared test helpers: generated barcode photos, a fake product database and a scripted AI model."""
+"""Shared test helpers: generated barcode photos and PDFs, a fake product database and a scripted AI model."""
 
 import json
 from io import BytesIO
@@ -47,17 +47,69 @@ def ai_item(name, brand=None, **extra):
     return item
 
 
+def text_pdf(*pages: list[str]) -> bytes:
+    """A real PDF with a text layer: one page per list of lines (like an app invoice)."""
+    objects = ["<< /Type /Catalog /Pages 2 0 R >>", None, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    kids = []
+    for lines in pages:
+        content = "BT /F1 14 Tf 50 780 Td 18 TL " + " ".join(f"({line}) '" for line in lines) + " ET"
+        objects.append(f"<< /Length {len(content)} >>\nstream\n{content}\nendstream")
+        objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                       f"/Resources << /Font << /F1 3 0 R >> >> /Contents {len(objects)} 0 R >>")
+        kids.append(f"{len(objects)} 0 R")
+    objects[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>"
+    out = BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(out.tell())
+        out.write(f"{number} 0 obj\n{body}\nendobj\n".encode())
+    xref = out.tell()
+    out.write(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode())
+    for offset in offsets:
+        out.write(f"{offset:010d} 00000 n \n".encode())
+    out.write(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return out.getvalue()
+
+
+def image_pdf(size=(600, 800)) -> bytes:
+    """A scanned bill: a PDF holding only a picture, no text."""
+    out = BytesIO()
+    Image.new("RGB", size, "white").save(out, format="PDF")
+    return out.getvalue()
+
+
+def bill_line(text, name, line_total=None, **extra):
+    line = {"text": text, "name": name, "brand": None, "variant": None, "category": None, "count_kind": "package",
+            "quantity": 1, "unit": None, "package_size": None, "package_unit": None, "unit_price": None,
+            "line_total": line_total, "barcode": None, "line_type": "product", "image": 1, "confidence": 0.9}
+    line.update(extra)
+    return line
+
+
+def bill_answer(lines, **extra):
+    bill = {"store_name": None, "store_legal_name": None, "store_kind": None, "bill_number": None,
+            "bill_date": None, "lines": lines, "discount": None, "tax_added": None, "charges": [],
+            "total": None, "notes": None}
+    bill.update(extra)
+    return bill
+
+
 class ScriptedProvider(Provider):
-    """Answers with a fixed item list and remembers the prompt it was given."""
+    """Answers with a fixed item list (or, to the bill prompt, a fixed bill) and remembers its prompts."""
 
     def __init__(self, items, kind="haul"):
         super().__init__(ModelSpec(id="fake", provider="fake", model="fake-1"), None)
-        self.answer = {"image_kind": kind, "items": items, "notes": None}
+        self.answer = {"image_kind": kind, "items": items, "bill_images": [], "notes": None}
+        self.bill = bill_answer([])
         self.prompts = []
+        self.images = []
 
     def generate(self, prompt, images, schema):
         self.prompts.append(prompt)
-        return RawResponse(json.dumps(self.answer), Usage(1000, 100), "STOP")
+        self.images.append(len(images))
+        answer = self.bill if "bill reader of SARA" in prompt else self.answer
+        return RawResponse(json.dumps(answer), Usage(1000, 100), "STOP")
 
 
 def use_fakes(app, provider, sources):

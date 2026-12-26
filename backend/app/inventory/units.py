@@ -65,3 +65,19 @@ def format_quantity(value: float, base: BaseUnit) -> str:
     if base == BaseUnit.ml and value >= 1000:
         return f"{round(value / 1000, 2):g} L"
     return f"{round(value, 2):g} {base.value}"
+
+
+def format_money(amount: float) -> str:
+    """format_money(1250) -> '₹1,250'; format_money(56.5) -> '₹56.50'"""
+    if abs(amount - round(amount)) < 0.005:
+        return f"₹{round(amount):,}"
+    return f"₹{amount:,.2f}"
+
+
+def format_unit_price(per_base_unit: float, base: BaseUnit) -> str:
+    """A price per g, ml or piece in the unit people compare: ₹/kg, ₹/L or ₹/pc."""
+    if base == BaseUnit.g:
+        return f"{format_money(per_base_unit * 1000)}/kg"
+    if base == BaseUnit.ml:
+        return f"{format_money(per_base_unit * 1000)}/L"
+    return f"{format_money(per_base_unit)}/pc"

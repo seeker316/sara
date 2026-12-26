@@ -36,6 +36,15 @@ class Settings(BaseSettings):
     barcode_sources: list[str] = ["openfoodfacts", "openbeautyfacts"]
     barcode_lookup_timeout: float = 8.0
 
+    # Bills: at most this many pages of a PDF are read. Bill images go into the training archive
+    # with the photos; set SARA_ARCHIVE_BILLS=false to keep them out (bills can show your name or phone).
+    bill_max_pages: int = 6
+    archive_bills: bool = True
+    # Where-to-buy weighs recent prices more (a price this many days old counts half) and
+    # ignores prices older than price_max_age_days.
+    price_half_life_days: float = 60
+    price_max_age_days: int = 180
+
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data
     #   database/context.db  compact context for prompts (built in a later step)
