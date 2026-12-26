@@ -1,4 +1,4 @@
-"""Photo intake and barcode lookup. Drafts (review, confirm) build on this next."""
+"""Photo and bill intake (nothing saved) and barcode lookup. Drafts build on this."""
 
 from typing import Optional
 
@@ -7,20 +7,21 @@ from pydantic import BaseModel
 from sqlmodel import Session
 
 from app.ai.registry import ModelRegistry, get_registry
-from app.api.ai import CallInfo, http_errors, read_uploads
+from app.api.ai import CallInfo, http_errors, read_uploads, split_bills
 from app.barcode.codes import normalize_code
 from app.barcode.decode import BarcodeImageError, decode_barcodes
 from app.barcode.lookup import BarcodeInfo, BarcodeSource, get_barcode_sources, lookup_barcode
 from app.config import get_settings
 from app.db.session import get_session
-from app.ingest.pipeline import IntakeResult, analyze_photos
+from app.ingest.trip import TripResult, analyze_trip
 
 router = APIRouter(tags=["intake"])
 
 
 class IntakeResponse(BaseModel):
-    result: IntakeResult
-    call: Optional[CallInfo]  # None when the barcode was enough and no AI model was used
+    result: TripResult
+    call: Optional[CallInfo]  # the photo call; None when the barcode was enough or there were no photos
+    bill_call: Optional[CallInfo] = None
 
 
 class ScanResponse(BaseModel):
@@ -31,7 +32,8 @@ class ScanResponse(BaseModel):
 
 @router.post("/intake/analyze", response_model=IntakeResponse)
 def analyze(
-    files: list[UploadFile] = File(..., description="Photos of groceries (haul or single items)"),
+    files: Optional[list[UploadFile]] = File(None, description="Photos of groceries (haul or single items)"),
+    bills: Optional[list[UploadFile]] = File(None, description="The bill: photos, screenshots or PDFs"),
     hints: Optional[str] = Form(None, description="Optional, e.g. 'Blinkit order, 2 people'"),
     single_item: bool = Form(False, description="Photos show one product: a known barcode skips the AI"),
     model: Optional[str] = Query(None, description="Model id from /models; empty = default"),
@@ -39,16 +41,22 @@ def analyze(
     registry: ModelRegistry = Depends(get_registry),
     sources: list[BarcodeSource] = Depends(get_barcode_sources),
 ):
-    """Barcodes first (scanned and looked up), then the AI model for everything else.
-    Returns the merged items for review; nothing is added to the inventory yet."""
-    photos = read_uploads(files)
+    """Barcodes first (scanned and looked up), then the AI model for everything else; a bill's
+    lines are matched to the photo items. Nothing is saved: use /drafts for real intake."""
+    settings = get_settings()
+    photos, bill_files, notes = split_bills(read_uploads(files or []), read_uploads(bills or []))
+    if not photos and not bill_files:
+        raise HTTPException(422, "Send at least one photo or bill")
     with http_errors():
-        analysis = analyze_photos(
-            session, photos, lambda: registry.provider(model), sources, hints=hints,
-            single_item=single_item, image_max_side=get_settings().ai_image_max_side,
+        analysis = analyze_trip(
+            session, photos, bill_files, lambda: registry.provider(model), sources, hints=hints,
+            single_item=single_item, image_max_side=settings.ai_image_max_side,
+            bill_max_pages=settings.bill_max_pages,
         )
-    call = CallInfo.from_call(analysis.call) if analysis.call else None
-    return IntakeResponse(result=analysis.result, call=call)
+    analysis.result.warnings[:0] = notes
+    return IntakeResponse(result=analysis.result,
+                          call=CallInfo.from_call(analysis.call) if analysis.call else None,
+                          bill_call=CallInfo.from_call(analysis.bill_call) if analysis.bill_call else None)
 
 
 @router.post("/barcodes/scan", response_model=list[ScanResponse])

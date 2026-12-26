@@ -24,10 +24,26 @@ class Settings(BaseSettings):
     ai_image_max_side: int = 2000
     ai_max_upload_mb: int = 20
 
+    # Shared secret every API client must send as X-Sara-Token. Empty = no check (PC only).
+    api_token: Optional[str] = None
+
+    # The ESP32-CAM pantry camera, e.g. http://192.168.1.50. Its key goes in SARA_CAMERA_TOKEN.
+    camera_url: Optional[str] = None
+    camera_stream_port: int = 81
+
     # Online product databases asked about unknown barcodes, in order (only the number is sent).
     # Empty list = offline: only your own catalog is used. e.g. SARA_BARCODE_SOURCES='[]'
     barcode_sources: list[str] = ["openfoodfacts", "openbeautyfacts"]
     barcode_lookup_timeout: float = 8.0
+
+    # Bills: at most this many pages of a PDF are read. Bill images go into the training archive
+    # with the photos; set SARA_ARCHIVE_BILLS=false to keep them out (bills can show your name or phone).
+    bill_max_pages: int = 6
+    archive_bills: bool = True
+    # Where-to-buy weighs recent prices more (a price this many days old counts half) and
+    # ignores prices older than price_max_age_days.
+    price_half_life_days: float = 60
+    price_max_age_days: int = 180
 
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data
@@ -51,9 +67,15 @@ class Settings(BaseSettings):
     def dataset_dir(self) -> Path:
         return self.data_dir / "dataset"
 
+    @property
+    def uploads_dir(self) -> Path:
+        """Original photos of drafts. Confirmed ones are also copied into the dataset."""
+        return self.data_dir / "uploads"
+
     def ensure_dirs(self) -> None:
         for folder in (
             self.database_dir,
+            self.uploads_dir,
             self.dataset_dir / "images",
             self.dataset_dir / "receipts",
         ):

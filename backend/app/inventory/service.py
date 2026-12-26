@@ -1,13 +1,14 @@
 """Stock operations: add a purchase, record use, correct what's left, mark finished."""
 
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from typing import Optional
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.db.models import (
     Product,
+    ShoppingItem,
     StockEvent,
     StockEventKind,
     StockLot,
@@ -29,20 +30,28 @@ def add_lot(
     *,
     store_id: Optional[int] = None,
     purchased_at: Optional[datetime] = None,
+    expires_on: Optional[date] = None,
     person_id: Optional[int] = None,
     note: Optional[str] = None,
+    commit: bool = True,
 ) -> StockLot:
+    """New stock. Without a printed expiry date, the product's shelf life sets one.
+    Buying a product also ticks off its open shopping-list entry."""
     quantity = convert_to(amount, unit, product.base_unit)
     if quantity <= 0:
         raise UnitError("Quantity must be more than zero")
     now = utcnow()
+    bought = as_utc(purchased_at) or now
+    if expires_on is None and product.shelf_life_days is not None:
+        expires_on = bought.astimezone().date() + timedelta(days=product.shelf_life_days)
     lot = StockLot(
         product_id=product.id,
         store_id=store_id,
         quantity=quantity,
         remaining=quantity,
         remaining_at=now,
-        purchased_at=as_utc(purchased_at) or now,
+        purchased_at=bought,
+        expires_on=expires_on,
     )
     session.add(lot)
     session.flush()
@@ -50,8 +59,13 @@ def add_lot(
         StockEvent(lot_id=lot.id, kind=StockEventKind.purchase, amount=quantity,
                    person_id=person_id, note=note, at=now)
     )
-    session.commit()
-    session.refresh(lot)
+    for entry in session.exec(select(ShoppingItem).where(
+            ShoppingItem.product_id == product.id, col(ShoppingItem.done_at).is_(None))):
+        entry.done_at = now
+        session.add(entry)
+    if commit:
+        session.commit()
+        session.refresh(lot)
     return lot
 
 
@@ -89,6 +103,51 @@ def record_use(
     session.commit()
     session.refresh(lot)
     return lot
+
+
+@dataclass
+class UseResult:
+    used: float  # base units actually taken from stock
+    short: float  # base units asked for but not in stock (stock may simply be under-counted)
+    lots: list[StockLot] = field(default_factory=list)
+
+
+def use_product(
+    session: Session,
+    product: Product,
+    amount: float,
+    unit: str,
+    *,
+    person_id: Optional[int] = None,
+    note: Optional[str] = None,
+) -> UseResult:
+    """Use some of a product without picking a lot: whatever expires first goes first,
+    then the oldest purchase."""
+    wanted = convert_to(amount, unit, product.base_unit)
+    if wanted <= 0:
+        raise UnitError("Amount must be more than zero")
+    lots = session.exec(
+        select(StockLot)
+        .where(StockLot.product_id == product.id, col(StockLot.finished_at).is_(None))
+        .order_by(col(StockLot.expires_on).is_(None), StockLot.expires_on, StockLot.purchased_at, StockLot.id)
+    ).all()
+    if not lots:
+        raise StockError(f"No {product.name} in stock")
+    now, left, touched = utcnow(), wanted, []
+    for lot in lots:
+        if left <= 0:
+            break
+        take = min(left, lot.remaining)
+        _apply_remaining(lot, lot.remaining - take, now)
+        session.add(StockEvent(lot_id=lot.id, kind=StockEventKind.use, amount=take,
+                               person_id=person_id, note=note, at=now))
+        session.add(lot)
+        touched.append(lot)
+        left -= take
+    session.commit()
+    for lot in touched:
+        session.refresh(lot)
+    return UseResult(used=wanted - max(left, 0.0), short=max(left, 0.0), lots=touched)
 
 
 def set_remaining(
@@ -148,6 +207,8 @@ class InventoryLine:
     remaining: float
     active_lots: int
     oldest_purchase: datetime
+    next_expiry: Optional[date] = None
+    on_shopping_list: bool = False
 
 
 def inventory_summary(session: Session) -> list[InventoryLine]:
@@ -155,16 +216,32 @@ def inventory_summary(session: Session) -> list[InventoryLine]:
     rows = session.exec(
         select(StockLot, Product)
         .join(Product, StockLot.product_id == Product.id)
-        .where(StockLot.finished_at.is_(None))
+        .where(col(StockLot.finished_at).is_(None))
         .order_by(Product.name)
     ).all()
+    listed = set(session.exec(select(ShoppingItem.product_id).where(
+        col(ShoppingItem.done_at).is_(None), col(ShoppingItem.product_id).is_not(None))).all())
     lines: dict[int, InventoryLine] = {}
     for lot, product in rows:
         line = lines.get(product.id)
         if line is None:
-            lines[product.id] = InventoryLine(product, lot.remaining, 1, lot.purchased_at)
-        else:
-            line.remaining += lot.remaining
-            line.active_lots += 1
-            line.oldest_purchase = min(line.oldest_purchase, lot.purchased_at)
+            line = lines[product.id] = InventoryLine(product, 0.0, 0, lot.purchased_at,
+                                                     on_shopping_list=product.id in listed)
+        line.remaining += lot.remaining
+        line.active_lots += 1
+        line.oldest_purchase = min(line.oldest_purchase, lot.purchased_at)
+        if lot.expires_on and (line.next_expiry is None or lot.expires_on < line.next_expiry):
+            line.next_expiry = lot.expires_on
     return list(lines.values())
+
+
+def expiring_lots(session: Session, within_days: int, today: Optional[date] = None) -> list[tuple[StockLot, Product]]:
+    """Stock that expires within the given days (or already has), soonest first."""
+    today = today or date.today()
+    return list(session.exec(
+        select(StockLot, Product)
+        .join(Product, StockLot.product_id == Product.id)
+        .where(col(StockLot.finished_at).is_(None), col(StockLot.expires_on).is_not(None),
+               col(StockLot.expires_on) <= today + timedelta(days=within_days))
+        .order_by(StockLot.expires_on, Product.name)
+    ).all())

@@ -3,7 +3,7 @@ from datetime import timedelta
 import httpx
 import pytest
 import zxingcpp
-from barcode_helpers import FakeSource, barcode_photo
+from helpers import FakeSource, barcode_photo
 from sqlmodel import Session
 
 from app.barcode.codes import check_digit_ok, expand_upce, normalize_code

@@ -15,12 +15,14 @@ Rules:
 6. Brand: only if visible. Never guess a brand.
 7. name is the common English name (for example "Wheat flour", "Toned milk", "Toothpaste").
    Put the label's product name or the local name in variant (for example "Aashirvaad Atta").
-8. Bills, receipts and app invoices: set image_kind to "receipt" and make one entry per line,
-   with the quantity as printed and price = the line total. Skip taxes, delivery fees and totals.
+8. Bills, receipts, app invoices and screenshots of an app order are read separately: put the
+   1-based number of each such image in bill_images and don't list its lines as items. If every
+   image is a bill, set image_kind to "receipt" and return no items.
 9. category: one of {categories}.
 10. confidence: 0 to 1, how sure you are about this entry overall.
 11. Use null for anything you can't see. Don't add products that aren't in the image.
-12. image_kind: "haul" for several products, "single_item" for one product, "receipt", or "other".
+12. image_kind: "haul" for several products, "single_item" for one product, "receipt" (only bills),
+    or "other". bill_images is an empty list when no image is a bill.
 {facts}{hints}
 Reply with JSON only, matching this JSON Schema:
 {schema}

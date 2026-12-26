@@ -1,15 +1,18 @@
+from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, col, select
 
 from app.api.schemas import (
+    ExpiringLot,
     FinishRequest,
     InventoryItem,
     LotCreate,
     LotRead,
     RemainingRequest,
     UseRequest,
+    UseResultRead,
 )
 from app.db.models import Person, Product, StockLot, Store
 from app.db.session import get_session
@@ -19,7 +22,7 @@ from app.inventory.units import format_quantity
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
 
-def _lot_read(lot: StockLot, product: Product) -> LotRead:
+def lot_read(lot: StockLot, product: Product) -> LotRead:
     data = LotRead.model_validate(lot)
     data.remaining_display = format_quantity(lot.remaining, product.base_unit)
     return data
@@ -53,9 +56,36 @@ def get_inventory(session: Session = Depends(get_session)):
             remaining_display=format_quantity(line.remaining, line.product.base_unit),
             active_lots=line.active_lots,
             oldest_purchase=line.oldest_purchase,
+            next_expiry=line.next_expiry,
+            on_shopping_list=line.on_shopping_list,
         )
         for line in service.inventory_summary(session)
     ]
+
+
+@router.get("/expiring", response_model=list[ExpiringLot])
+def get_expiring(days: int = Query(5, ge=0, le=365), session: Session = Depends(get_session)):
+    """Use these first: stock expiring within `days` (or already expired), soonest first."""
+    today = date.today()
+    return [
+        ExpiringLot(lot_id=lot.id, product_id=product.id, name=product.name, brand=product.brand,
+                    remaining_display=format_quantity(lot.remaining, product.base_unit),
+                    expires_on=lot.expires_on, days_left=(lot.expires_on - today).days)
+        for lot, product in service.expiring_lots(session, days, today)
+    ]
+
+
+@router.post("/products/{product_id}/use", response_model=UseResultRead)
+def use_product(product_id: int, body: UseRequest, session: Session = Depends(get_session)):
+    """Use some of a product; whatever expires first is taken first. Handy for a "−" button."""
+    product = session.get(Product, product_id)
+    if product is None:
+        raise HTTPException(404, "Product not found")
+    _check_refs(session, body.person_id)
+    result = service.use_product(session, product, body.amount, body.unit,
+                                 person_id=body.person_id, note=body.note)
+    return UseResultRead(used=result.used, used_display=format_quantity(result.used, product.base_unit),
+                         short=result.short, lots=[lot_read(lot, product) for lot in result.lots])
 
 
 @router.get("/lots", response_model=list[LotRead])
@@ -70,7 +100,7 @@ def list_lots(
     if active:
         query = query.where(col(StockLot.finished_at).is_(None))
     rows = session.exec(query.order_by(col(StockLot.purchased_at).desc())).all()
-    return [_lot_read(lot, product) for lot, product in rows]
+    return [lot_read(lot, product) for lot, product in rows]
 
 
 @router.post("/lots", response_model=LotRead, status_code=201)
@@ -82,10 +112,10 @@ def add_stock(body: LotCreate, session: Session = Depends(get_session)):
     _check_refs(session, body.person_id, body.store_id)
     lot = service.add_lot(
         session, product, body.amount, body.unit,
-        store_id=body.store_id, purchased_at=body.purchased_at,
+        store_id=body.store_id, purchased_at=body.purchased_at, expires_on=body.expires_on,
         person_id=body.person_id, note=body.note,
     )
-    return _lot_read(lot, product)
+    return lot_read(lot, product)
 
 
 @router.post("/lots/{lot_id}/use", response_model=LotRead)
@@ -94,7 +124,7 @@ def use_stock(lot_id: int, body: UseRequest, session: Session = Depends(get_sess
     _check_refs(session, body.person_id)
     lot = service.record_use(session, lot, product, body.amount, body.unit,
                              person_id=body.person_id, note=body.note)
-    return _lot_read(lot, product)
+    return lot_read(lot, product)
 
 
 @router.post("/lots/{lot_id}/remaining", response_model=LotRead)
@@ -104,7 +134,7 @@ def correct_remaining(lot_id: int, body: RemainingRequest, session: Session = De
     _check_refs(session, body.person_id)
     lot = service.set_remaining(session, lot, product, fraction=body.fraction, amount=body.amount,
                                 unit=body.unit, person_id=body.person_id, note=body.note)
-    return _lot_read(lot, product)
+    return lot_read(lot, product)
 
 
 @router.post("/lots/{lot_id}/finish", response_model=LotRead)
@@ -112,4 +142,4 @@ def finish_stock(lot_id: int, body: FinishRequest, session: Session = Depends(ge
     lot, product = _get_lot(session, lot_id)
     _check_refs(session, body.person_id)
     lot = service.finish(session, lot, person_id=body.person_id, note=body.note)
-    return _lot_read(lot, product)
+    return lot_read(lot, product)

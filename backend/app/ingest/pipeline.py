@@ -27,6 +27,7 @@ from app.ai.schema import CountKind, ExtractedItem, ImageKind
 from app.barcode.codes import normalize_code
 from app.barcode.decode import BarcodeImageError, decode_barcodes
 from app.barcode.lookup import BarcodeInfo, BarcodeSource, lookup_barcode
+from app.ingest.documents import check_image
 from app.inventory.units import UnitError, format_quantity, normalize
 
 
@@ -45,9 +46,14 @@ class BarcodeHit(BaseModel):
 
 
 class IntakeItem(ExtractedItem):
+    origin: str = "ai"  # "ai"; "barcode" when it came from a barcode alone; "bill" from a bill alone
     product_id: Optional[int] = None  # the product in your catalog, when known
     barcode_seen_by: Optional[SeenBy] = None
     facts_from: Optional[str] = None  # where brand/size came from: "catalog", "openfoodfacts", ...
+    unit_price: Optional[float] = None  # from the bill
+    bill_text: Optional[str] = None  # the bill line, as printed
+    bill_match: Optional[str] = None  # how a photo item was matched to its bill line
+    add_to_stock: bool = True  # False for bill lines like carry bags
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -56,6 +62,7 @@ class IntakeResult(BaseModel):
     items: list[IntakeItem]
     barcodes: list[BarcodeHit]
     ai_used: bool
+    bill_images: list[int] = Field(default_factory=list)  # photos the AI saw were bills (read separately)
     notes: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
 
@@ -108,7 +115,7 @@ def item_from_barcode(hit: BarcodeHit, note: Optional[str] = None) -> IntakeItem
     info = hit.info
     item = IntakeItem(
         name=info.name or "Unknown product", count=1, count_kind=CountKind.package, barcode=info.code,
-        barcode_seen_by=hit.seen_by, confidence=0.9, notes=note,
+        barcode_seen_by=hit.seen_by, confidence=0.9, notes=note, origin="barcode",
     )
     apply_facts(item, info)
     if info.source != "catalog" and info.name:
@@ -202,6 +209,8 @@ def analyze_photos(
     Raises ImageError for unreadable photos, and the AI layer's errors (ProviderError,
     MissingKeyError, ExtractionFailedError) if the model fails.
     """
+    for data in photos:
+        check_image(data)
     prepared = [prepare_image(data, max_side=image_max_side) for data in photos]
 
     scans: dict[str, BarcodeHit] = {}
@@ -231,6 +240,7 @@ def analyze_photos(
                                      lambda code: lookup_barcode(session, code, sources))
     return IntakeAnalysis(
         result=IntakeResult(image_kind=response.result.image_kind, items=items, barcodes=hits + ai_hits,
-                            ai_used=True, notes=response.result.notes, warnings=warnings),
+                            ai_used=True, bill_images=[n for n in response.result.bill_images if 1 <= n <= len(photos)],
+                            notes=response.result.notes, warnings=warnings),
         call=response.call,
     )

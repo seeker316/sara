@@ -1,12 +1,8 @@
-import json
-
 import pytest
-from barcode_helpers import FakeSource, barcode_photo
+from helpers import FakeSource, ScriptedProvider, ai_item, barcode_photo, use_fakes
 from sqlmodel import Session
 
-from app.ai.base import Provider, RawResponse, Usage
-from app.ai.registry import ModelRegistry, ModelSpec, ModelsConfig, get_registry
-from app.barcode.lookup import ProductFacts, get_barcode_sources
+from app.barcode.lookup import ProductFacts
 from app.db.models import BaseUnit
 from app.db.session import get_engine
 from app.ingest.pipeline import SeenBy, analyze_photos
@@ -17,27 +13,6 @@ CHINGS_FACTS = ProductFacts(name="Schezwan Chutney", brand="Ching's Secret", cat
                             package_size=250, base_unit=BaseUnit.g)
 DAVIDOFF_FACTS = ProductFacts(name="Coffee", brand="Davidoff", category="beverages",
                               package_size=90, base_unit=BaseUnit.g)
-
-
-def ai_item(name, brand=None, **extra):
-    item = {"name": name, "brand": brand, "variant": None, "category": None, "count": 1, "count_kind": "package",
-            "package_size": None, "package_unit": None, "estimated_weight": None, "weight_unit": None,
-            "barcode": None, "price": None, "confidence": 0.8, "notes": None}
-    item.update(extra)
-    return item
-
-
-class ScriptedProvider(Provider):
-    """Answers with a fixed item list and remembers the prompt it was given."""
-
-    def __init__(self, items, kind="haul"):
-        super().__init__(ModelSpec(id="fake", provider="fake", model="fake-1"), None)
-        self.answer = {"image_kind": kind, "items": items, "notes": None}
-        self.prompts = []
-
-    def generate(self, prompt, images, schema):
-        self.prompts.append(prompt)
-        return RawResponse(json.dumps(self.answer), Usage(1000, 100), "STOP")
 
 
 def _run(photos, provider, sources, **kwargs):
@@ -145,18 +120,9 @@ def test_bad_photo_raises_image_error(client):
 
 # ---------- API ----------
 
-def _use(provider, sources):
-    from app.main import app
-    config = ModelsConfig.model_construct(default="fake", models=[provider.spec])
-    registry = ModelRegistry(config, secrets=lambda n: None, providers={"fake": lambda *a, **k: provider})
-    app.dependency_overrides[get_registry] = lambda: registry
-    app.dependency_overrides[get_barcode_sources] = lambda: sources
-    return app
-
-
 def test_intake_endpoint(client):
-    provider = ScriptedProvider([ai_item("Instant coffee", "Davidoff")])
-    app = _use(provider, [FakeSource({CHINGS: CHINGS_FACTS})])
+    from app.main import app
+    use_fakes(app, ScriptedProvider([ai_item("Instant coffee", "Davidoff")]), [FakeSource({CHINGS: CHINGS_FACTS})])
     try:
         with_ai = client.post("/intake/analyze", files={"files": ("a.png", barcode_photo(), "image/png")})
         no_ai = client.post("/intake/analyze", data={"single_item": "true"},

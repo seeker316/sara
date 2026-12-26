@@ -13,6 +13,7 @@ from app.ai.images import ImageError, prepare_image
 from app.ai.registry import ModelRegistry, UnknownModelError, get_registry
 from app.ai.schema import ExtractionResult
 from app.config import get_settings
+from app.ingest.documents import is_pdf
 
 router = APIRouter(tags=["ai"])
 
@@ -28,6 +29,15 @@ def read_uploads(files: list[UploadFile]) -> list[bytes]:
             raise HTTPException(413, f"'{upload.filename}' is larger than {settings.ai_max_upload_mb} MB")
         photos.append(data)
     return photos
+
+
+def split_bills(photos: list[bytes], bills: list[bytes]) -> tuple[list[bytes], list[bytes], list[str]]:
+    """PDFs are always bills, even when sent as photos. Returns photos, bills and a note if any moved."""
+    pdfs = [data for data in photos if is_pdf(data)]
+    if not pdfs:
+        return photos, bills, []
+    return ([data for data in photos if not is_pdf(data)], pdfs + bills,
+            [f"{len(pdfs)} PDF file(s) sent as photos were read as bills"])
 
 
 @contextmanager
