@@ -10,13 +10,14 @@ is deployed and working. These steps set up and check the Pi side.
 - Header `X-Sara-Token: <token>`, and `Content-Type: audio/wav`
 - Body: the raw recording, 16-bit mono WAV at 16000 Hz or 8000 Hz, at most 30 s (the HMI's own
   limit of 15 s is fine)
-- Answer (200): `{"text": "add two litres of milk", "reply": "", ...}`
+- Answer (200): `{"text": "do litre doodh aaya", "reply": "Added 2 L of Milk.", ...}`
   - `text` is what was said. Hindi is written in English letters. It is empty for silence or if
     nothing was understood.
-  - `reply` is always empty for now. Acting on commands comes later, so the screen should show
-    only `text`.
-  - Extra fields (`english`, `language`, `seconds`, `model_id`, `latency_ms`) can be ignored.
-- It usually answers in 2 to 4 seconds.
+  - `reply` is what SARA did or answers ("Added 2 L of Milk.", "Shopping list: bread, eggs.",
+    "How much ghee did you buy?"). Show it under `text`. SARA has already made the change, so
+    no confirmation step is needed; saying "undo" puts it back.
+  - Extra fields (`english`, `language`, `actions`, `command_id`, ...) can be ignored.
+- It usually answers in 3 to 5 seconds (hearing, then working out the command).
 
 ## 1. Set the Pi's `.env`
 

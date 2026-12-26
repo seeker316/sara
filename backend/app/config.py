@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     # empty = the default model) and the longest recording accepted.
     speech_model: Optional[str] = None
     voice_max_seconds: float = 30
+    # The model that turns what was said into actions (text only; empty = the default model).
+    command_model: Optional[str] = None
 
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data

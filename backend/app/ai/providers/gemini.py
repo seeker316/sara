@@ -7,6 +7,7 @@ models.yaml options:
   retries: 3            # extra attempts on 429 / 5xx / network errors (waits 2, 4, 8 s)
 """
 
+import logging
 import time
 from typing import Any, Optional
 
@@ -15,6 +16,8 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 from app.ai.base import ImageInput, Provider, ProviderError, RawResponse, Usage
+
+log = logging.getLogger("sara.ai.gemini")
 
 _OK_FINISH = {"STOP", "FINISH_REASON_UNSPECIFIED", None}
 _RETRY_CODES = {429, 500, 502, 503, 504}
@@ -41,9 +44,12 @@ class GeminiProvider(Provider):
             except genai_errors.APIError as exc:
                 if exc.code not in _RETRY_CODES or last:
                     raise ProviderError(f"Gemini error {exc.code}: {exc.message}") from exc
+                reason = f"error {exc.code}"  # 429 = too many requests (free tier: per-minute limits)
             except Exception as exc:  # network problems surface as httpx errors
                 if last:
                     raise ProviderError(f"Gemini request failed: {exc}") from exc
+                reason = type(exc).__name__
+            log.warning("gemini %s: %s, retrying in %d s", self.spec.model, reason, 2 ** (attempt + 1))
             self.sleep(2 ** (attempt + 1))
         raise AssertionError("unreachable")
 

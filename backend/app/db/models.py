@@ -284,3 +284,22 @@ class PriceNote(SQLModel, table=True):
     unit_price: float
     observed_at: datetime = Field(default_factory=utcnow)
     note: Optional[str] = None
+
+
+class VoiceCommand(SQLModel, table=True):
+    """One spoken or typed command, what SARA understood and what it changed, so the last
+    change can be undone ("undo", "cancel that")."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    source: str = "voice"  # voice (HMI or phone recording) or text (typed)
+    text: str  # what was said, as transcribed
+    english: Optional[str] = None
+    actions: Optional[str] = None  # JSON: the model's actions, as understood
+    reply: str = ""
+    changed: bool = False  # whether anything in stock or the shopping list changed
+    # JSON: rows created and values before the change, used by undo (app.commands.act)
+    changes: Optional[str] = None
+    model_id: Optional[str] = None
+    latency_ms: Optional[int] = None
+    created_at: datetime = Field(default_factory=utcnow, index=True)
+    undone_at: Optional[datetime] = None
