@@ -1,0 +1,6 @@
+camera/sara_cam/secrets.h
+camera/build/
+.env
+data/
+__pycache__/
+display-check-*.txt

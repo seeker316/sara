@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#111816">
+<title>SARA</title>
+<link rel="icon" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png">
+<link rel="manifest" href="/manifest.json">
+<style>
+:root { --bg:#111816; --panel:#192320; --raised:#283631; --text:#f0eee4; --muted:#9eaca4; --accent:#f0b23e; --ink:#1e1606; --warn:#f07a62 }
+* { box-sizing:border-box; margin:0 }
+[hidden] { display:none !important }
+body { background:var(--bg); color:var(--text); font:17px/1.4 system-ui,sans-serif; padding:0 16px 104px; max-width:640px; margin:auto }
+header { display:flex; justify-content:space-between; align-items:baseline; padding:18px 0 14px }
+h1 { font-size:26px } header span, .muted { color:var(--muted); font-size:15px }
+h2 { font-size:21px; margin:4px 0 14px }
+button, .button { font:inherit; font-weight:600; color:var(--text); background:var(--raised); border:0; border-radius:10px; min-height:48px; padding:0 16px; display:inline-flex; align-items:center; justify-content:center; cursor:pointer }
+.main { background:var(--accent); color:var(--ink) }
+button:disabled { opacity:.45 }
+:focus-visible, input:focus + .button { outline:3px solid var(--accent); outline-offset:2px }
+.row { display:flex; gap:10px; align-items:center; padding:12px 0; border-bottom:1px solid var(--raised) }
+.row > div { flex:1; min-width:0; overflow-wrap:anywhere } .row button { width:48px; padding:0; font-size:22px } .row button.wide { width:auto; padding:0 14px; font-size:16px }
+.row b { min-width:64px; text-align:center; font-variant-numeric:tabular-nums } .warn { color:var(--warn) }
+label { display:block; color:var(--muted); font-size:15px; margin:14px 0 6px }
+input[type=text], input[type=number], select { width:100%; font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--muted); border-radius:10px; height:50px; padding:0 12px }
+.pair { display:grid; grid-template-columns:1fr 1fr; gap:12px } .pair > * { min-width:0 }
+.actions { display:flex; gap:10px; margin:20px 0 } .actions > * { flex:1 }
+nav { position:fixed; inset:auto 0 0; background:var(--panel); display:flex; gap:8px; justify-content:center; padding:12px 16px calc(12px + env(safe-area-inset-bottom)) }
+nav > * { flex:1; max-width:200px; padding:0 6px } nav [aria-current=true] { box-shadow:inset 0 -3px var(--accent) }
+.hide { position:absolute; opacity:0; width:1px; height:1px }
+#toast { position:fixed; left:16px; right:16px; bottom:92px; max-width:608px; margin:auto; background:var(--text); color:var(--bg); font-weight:600; border-radius:10px; padding:14px 16px }
+</style>
+</head>
+<body>
+<header><h1>SARA</h1><span id="state">Connecting</span></header>
+<main>
+  <section id="inventory"><h2>Inventory</h2><div id="items"></div></section>
+  <section id="shopping" hidden><h2>Shopping</h2><div id="buy"></div></section>
+  <section id="add" hidden>
+    <h2 id="addTitle">Add an item</h2>
+    <form id="form">
+      <label for="code">Barcode (optional)</label>
+      <div style="display:flex;gap:10px"><input id="code" type="text" inputmode="numeric" maxlength="13" autocomplete="off"><button type="button" id="find">Find</button></div>
+      <label for="name">Name</label><input id="name" type="text" maxlength="40" required autocomplete="off">
+      <div class="pair"><div><label for="quantity">Amount</label><input id="quantity" type="number" min="0.001" step="any" value="1" required></div>
+      <div><label for="unit">Unit</label><select id="unit"></select></div>
+      <div><label for="category">Type</label><select id="category"></select></div>
+      <div><label for="shelf">Keeps for</label><select id="shelf"></select></div></div>
+      <div class="actions"><button type="button" id="cancel">Cancel</button><button class="main" id="save">Save</button></div>
+    </form>
+  </section>
+  <section id="locked" hidden><h2>Connect this phone</h2><p>On SARA's screen, open Status and tap Connect a phone. Then scan the code with this phone's camera.</p></section>
+</main>
+<nav id="nav">
+  <button data-page="inventory">Inventory</button><button data-page="shopping">Shopping</button>
+  <button id="byHand">Add</button>
+  <span style="display:contents"><input class="hide" id="photo" type="file" accept="image/*" capture="environment"><label class="button main" for="photo" id="scan" style="margin:0;font-size:17px;color:var(--ink)">Scan</label></span>
+</nav>
+<div id="toast" role="status" hidden></div>
+<script>
+const $ = id => document.getElementById(id);
+const UNITS = ["pcs","kg","g","L","ml","pack"], STEP = {pcs:1,kg:.5,g:100,L:.5,ml:100,pack:1};
+const TYPES = ["Vegetables","Fruit","Dairy","Drinks","Grains","Spices","Snacks","Household","Other"];
+const SHELF = [["No expiry",""],["3 days",3],["1 week",7],["1 month",30],["6 months",180]];
+const key = new URLSearchParams(location.hash.slice(1)).get("k");
+if (key) { localStorage.setItem("sara", key); history.replaceState(null, "", location.pathname); }
+let page = "inventory", toastTimer;
+for (const u of UNITS) $("unit").add(new Option(u));
+for (const t of TYPES) $("category").add(new Option(t));
+for (const [label, days] of SHELF) $("shelf").add(new Option(label, days));
+
+function toast(text) { $("toast").textContent = text; $("toast").hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").hidden = true, 4000); }
+function show(next) {
+  page = next;
+  for (const id of ["inventory","shopping","add","locked"]) $(id).hidden = id !== next;
+  $("nav").hidden = next === "locked";
+  for (const b of document.querySelectorAll("[data-page]")) b.setAttribute("aria-current", b.dataset.page === next);
+  scrollTo(0, 0);
+}
+async function api(path, body) {
+  const raw = body instanceof Uint8Array;
+  let reply;
+  try {
+    reply = await fetch(path, { method: body ? "POST" : "GET", headers: { "X-Sara-Token": localStorage.getItem("sara") || "" },
+      body: raw ? body : body && JSON.stringify({ ...body, source: "phone" }), signal: AbortSignal.timeout(15000) });
+  } catch { $("state").textContent = "Offline"; throw new Error("Can't reach SARA. Is this phone on the home Wi-Fi?"); }
+  if (reply.status === 401) { show("locked"); throw new Error("This phone is not connected to SARA."); }
+  const data = await reply.json();
+  if (!reply.ok) throw new Error(data.error);
+  $("state").textContent = "Connected";
+  return data;
+}
+const guard = work => async (...args) => { try { await work(...args); } catch (e) { toast(e.message); } };
+function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
+function act(label, title, work, cls) {
+  const b = el("button", label, cls); b.setAttribute("aria-label", title);
+  b.onclick = guard(async () => { b.disabled = true; try { await work(); await refresh(); } finally { b.disabled = false; } });
+  return b;
+}
+function expiry(date) {
+  if (!date) return null;
+  const now = new Date(), days = Math.round((new Date(date + "T00:00") - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
+  return [days < 0 ? "Expired" : days === 0 ? "Expires today" : days === 1 ? "Expires tomorrow" : days + " days left", days < 2];
+}
+async function refresh() {
+  const [items, buy] = await Promise.all([api("/items"), api("/shopping")]);
+  $("items").replaceChildren(...items.map(i => {
+    const row = el("div", undefined, "row"), info = el("div"), left = expiry(i.expires_on), step = STEP[i.unit] || 1;
+    info.append(el("div", i.name), el("div", left ? left[0] : i.category, left && left[1] ? "muted warn" : "muted"));
+    const less = act("−", "Use " + i.name, () => api(`/items/${i.id}/adjust`, { delta: -step }));
+    less.disabled = i.quantity <= 0;
+    row.append(info, less, el("b", i.quantity > 0 ? i.quantity + " " + i.unit : "Out"), act("+", "Add " + i.name, () => api(`/items/${i.id}/adjust`, { delta: step })));
+    const list = act(i.on_list ? "Listed" : "Buy", "Add " + i.name + " to shopping", () => api("/shopping", { product_id: i.id }), "wide");
+    list.disabled = !!i.on_list; row.append(list);
+    return row;
+  }));
+  if (!items.length) $("items").append(el("p", "No items yet. Tap Scan to add your first one.", "muted"));
+  $("buy").replaceChildren(...buy.map(b => {
+    const row = el("div", undefined, "row"), info = el("div");
+    info.append(el("div", b.name), el("div", b.category, "muted"));
+    row.append(info, act("Remove", "Remove " + b.name, () => api(`/shopping/${b.id}/done`, {}), "wide"));
+    return row;
+  }));
+  if (!buy.length) $("buy").append(el("p", "Nothing to buy. Tap Buy next to an item.", "muted"));
+}
+function fill(found) {
+  $("form").reset();
+  $("code").value = found.barcode || ""; $("name").value = found.name || "";
+  if (TYPES.includes(found.category)) $("category").value = found.category;
+  if (found.known) { $("unit").value = found.unit; $("quantity").value = STEP[found.unit]; $("shelf").value = found.shelf_life_days ?? ""; }
+  if ($("shelf").selectedIndex < 0) $("shelf").value = "";
+  show("add");
+  if (found.barcode) toast(found.known ? `You have ${found.quantity} ${found.unit} of ${found.name}.` : found.name ? "Found online. Check the details, then save." : "New barcode. Type a name for it.");
+}
+// Barcodes read best at about 800 pixels wide, so try the whole photo and its middle at modest sizes.
+async function readPhoto(file) {
+  const picture = await createImageBitmap(file);
+  const canvas = document.createElement("canvas"), draw = canvas.getContext("2d", { willReadFrequently: true });
+  for (const [part, width] of [[1, 800], [.5, 800], [1, 1400], [.5, 1400]]) {
+    const w = picture.width * part, h = picture.height * part, scale = width / Math.max(w, h);
+    canvas.width = Math.round(w * scale); canvas.height = Math.round(h * scale);
+    draw.imageSmoothingQuality = "high";
+    draw.drawImage(picture, (picture.width - w) / 2, (picture.height - h) / 2, w, h, 0, 0, canvas.width, canvas.height);
+    const rgba = draw.getImageData(0, 0, canvas.width, canvas.height).data, grey = new Uint8Array(canvas.width * canvas.height);
+    for (let i = 0; i < grey.length; i++) grey[i] = (rgba[i * 4] * 77 + rgba[i * 4 + 1] * 150 + rgba[i * 4 + 2] * 29) >> 8;
+    const found = await api(`/scan/${canvas.width}x${canvas.height}`, grey);
+    if (found.barcode) return found;
+  }
+  return null;
+}
+$("photo").onchange = guard(async () => {
+  const file = $("photo").files[0]; $("photo").value = "";
+  if (!file) return;
+  $("scan").textContent = "Reading";
+  try {
+    const found = await readPhoto(file);
+    if (found) fill(found); else { fill({}); toast("No barcode found. Try closer and sharper, or type the number."); }
+  } finally { $("scan").textContent = "Scan"; }
+});
+$("find").onclick = guard(async () => {
+  const code = $("code").value.trim();
+  if (!/^\d+$/.test(code)) throw new Error("Type the digits under the bars.");
+  fill(await api("/barcode/" + code));
+});
+$("form").onsubmit = guard(async e => {
+  e.preventDefault(); $("save").disabled = true;
+  try {
+    const name = $("name").value.trim();
+    await api("/items", { name, quantity: +$("quantity").value, unit: $("unit").value, category: $("category").value,
+      shelf_life_days: $("shelf").value ? +$("shelf").value : null, barcode: $("code").value.trim() || null });
+    await refresh(); show("inventory"); toast(name + " added");
+  } finally { $("save").disabled = false; }
+});
+$("byHand").onclick = () => fill({});
+$("cancel").onclick = () => show("inventory");
+for (const b of document.querySelectorAll("[data-page]")) b.onclick = guard(async () => { show(b.dataset.page); await refresh(); });
+document.onvisibilitychange = guard(async () => { if (!document.hidden && page !== "locked") await refresh(); });
+show("inventory"); guard(refresh)();
+setInterval(() => { if (!document.hidden && (page === "inventory" || page === "shopping")) refresh().catch(() => {}); }, 15000);
+</script>
+</body>
+</html>
