@@ -45,6 +45,7 @@ class BarcodeHit(BaseModel):
 
 
 class IntakeItem(ExtractedItem):
+    origin: str = "ai"  # "ai", or "barcode" when it came from a barcode alone
     product_id: Optional[int] = None  # the product in your catalog, when known
     barcode_seen_by: Optional[SeenBy] = None
     facts_from: Optional[str] = None  # where brand/size came from: "catalog", "openfoodfacts", ...
@@ -108,7 +109,7 @@ def item_from_barcode(hit: BarcodeHit, note: Optional[str] = None) -> IntakeItem
     info = hit.info
     item = IntakeItem(
         name=info.name or "Unknown product", count=1, count_kind=CountKind.package, barcode=info.code,
-        barcode_seen_by=hit.seen_by, confidence=0.9, notes=note,
+        barcode_seen_by=hit.seen_by, confidence=0.9, notes=note, origin="barcode",
     )
     apply_facts(item, info)
     if info.source != "catalog" and info.name:

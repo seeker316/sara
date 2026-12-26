@@ -22,7 +22,7 @@ from app.inventory.units import format_quantity
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
 
-def _lot_read(lot: StockLot, product: Product) -> LotRead:
+def lot_read(lot: StockLot, product: Product) -> LotRead:
     data = LotRead.model_validate(lot)
     data.remaining_display = format_quantity(lot.remaining, product.base_unit)
     return data
@@ -85,7 +85,7 @@ def use_product(product_id: int, body: UseRequest, session: Session = Depends(ge
     result = service.use_product(session, product, body.amount, body.unit,
                                  person_id=body.person_id, note=body.note)
     return UseResultRead(used=result.used, used_display=format_quantity(result.used, product.base_unit),
-                         short=result.short, lots=[_lot_read(lot, product) for lot in result.lots])
+                         short=result.short, lots=[lot_read(lot, product) for lot in result.lots])
 
 
 @router.get("/lots", response_model=list[LotRead])
@@ -100,7 +100,7 @@ def list_lots(
     if active:
         query = query.where(col(StockLot.finished_at).is_(None))
     rows = session.exec(query.order_by(col(StockLot.purchased_at).desc())).all()
-    return [_lot_read(lot, product) for lot, product in rows]
+    return [lot_read(lot, product) for lot, product in rows]
 
 
 @router.post("/lots", response_model=LotRead, status_code=201)
@@ -115,7 +115,7 @@ def add_stock(body: LotCreate, session: Session = Depends(get_session)):
         store_id=body.store_id, purchased_at=body.purchased_at, expires_on=body.expires_on,
         person_id=body.person_id, note=body.note,
     )
-    return _lot_read(lot, product)
+    return lot_read(lot, product)
 
 
 @router.post("/lots/{lot_id}/use", response_model=LotRead)
@@ -124,7 +124,7 @@ def use_stock(lot_id: int, body: UseRequest, session: Session = Depends(get_sess
     _check_refs(session, body.person_id)
     lot = service.record_use(session, lot, product, body.amount, body.unit,
                              person_id=body.person_id, note=body.note)
-    return _lot_read(lot, product)
+    return lot_read(lot, product)
 
 
 @router.post("/lots/{lot_id}/remaining", response_model=LotRead)
@@ -134,7 +134,7 @@ def correct_remaining(lot_id: int, body: RemainingRequest, session: Session = De
     _check_refs(session, body.person_id)
     lot = service.set_remaining(session, lot, product, fraction=body.fraction, amount=body.amount,
                                 unit=body.unit, person_id=body.person_id, note=body.note)
-    return _lot_read(lot, product)
+    return lot_read(lot, product)
 
 
 @router.post("/lots/{lot_id}/finish", response_model=LotRead)
@@ -142,4 +142,4 @@ def finish_stock(lot_id: int, body: FinishRequest, session: Session = Depends(ge
     lot, product = _get_lot(session, lot_id)
     _check_refs(session, body.person_id)
     lot = service.finish(session, lot, person_id=body.person_id, note=body.note)
-    return _lot_read(lot, product)
+    return lot_read(lot, product)

@@ -54,9 +54,15 @@ class Settings(BaseSettings):
     def dataset_dir(self) -> Path:
         return self.data_dir / "dataset"
 
+    @property
+    def uploads_dir(self) -> Path:
+        """Original photos of drafts. Confirmed ones are also copied into the dataset."""
+        return self.data_dir / "uploads"
+
     def ensure_dirs(self) -> None:
         for folder in (
             self.database_dir,
+            self.uploads_dir,
             self.dataset_dir / "images",
             self.dataset_dir / "receipts",
         ):

@@ -125,6 +125,76 @@ class ShoppingItem(SQLModel, table=True):
     done_at: Optional[datetime] = Field(default=None, index=True)
 
 
+class DraftStatus(str, Enum):
+    open = "open"  # waiting for review
+    confirmed = "confirmed"  # items went into stock
+    discarded = "discarded"
+
+
+class Draft(SQLModel, table=True):
+    """One shopping trip or photo session waiting for review before anything enters stock."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    status: DraftStatus = Field(default=DraftStatus.open, index=True)
+    source: str = "upload"  # upload (phone / HMI), camera (ESP32-CAM)
+    image_kind: Optional[str] = None
+    hints: Optional[str] = None
+    store_id: Optional[int] = Field(default=None, foreign_key="store.id")
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id")
+    purchased_at: Optional[datetime] = None  # empty = when confirmed
+    notes: Optional[str] = None
+    warnings: Optional[str] = None  # JSON list
+    # The AI call, kept for comparing models later
+    model_id: Optional[str] = None
+    ai_used: bool = False
+    ai_latency_ms: Optional[int] = None
+    ai_input_tokens: Optional[int] = None
+    ai_output_tokens: Optional[int] = None
+    ai_cost_usd: Optional[float] = None
+    ai_raw: Optional[str] = None  # the model's raw answer
+    created_at: datetime = Field(default_factory=utcnow)
+    closed_at: Optional[datetime] = None
+
+
+class DraftPhoto(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    draft_id: int = Field(foreign_key="draft.id", index=True)
+    position: int  # 1-based, in upload order
+    sha256: str = Field(index=True)
+    file: str  # path under the data folder, e.g. uploads/<sha256>.jpg
+
+
+class DraftItem(SQLModel, table=True):
+    """One line of a draft. `ai_original` keeps what the AI/barcode step said, before edits."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    draft_id: int = Field(foreign_key="draft.id", index=True)
+    position: int
+    origin: str = "ai"  # ai, barcode, user
+    removed: bool = False  # deleted in review (kept: tells us what the AI got wrong)
+    name: str
+    brand: Optional[str] = None
+    variant: Optional[str] = None
+    category: Optional[str] = None
+    count: Optional[float] = None
+    count_kind: Optional[str] = None  # piece | package
+    package_size: Optional[float] = None
+    package_unit: Optional[str] = None
+    estimated_weight: Optional[float] = None
+    weight_unit: Optional[str] = None
+    barcode: Optional[str] = None
+    price: Optional[float] = None
+    confidence: Optional[float] = None
+    notes: Optional[str] = None
+    expires_on: Optional[date] = None
+    product_id: Optional[int] = Field(default=None, foreign_key="product.id")
+    barcode_seen_by: Optional[str] = None
+    facts_from: Optional[str] = None
+    warnings: Optional[str] = None  # JSON list
+    ai_original: Optional[str] = None  # JSON of the item as first produced
+    lot_id: Optional[int] = Field(default=None, foreign_key="stocklot.id")  # set when confirmed
+
+
 class StockEvent(SQLModel, table=True):
     """History of what happened to a lot; prediction learns from this later."""
 
