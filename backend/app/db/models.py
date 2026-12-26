@@ -67,6 +67,25 @@ class Product(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class BarcodeLookup(SQLModel, table=True):
+    """Cached answer from an online product database (e.g. Open Food Facts) for one barcode.
+
+    found=False is cached too, so unknown barcodes aren't asked again on every photo; those
+    entries are retried after a while. Products you confirm live in `product` and win over this.
+    """
+
+    code: str = Field(primary_key=True)  # canonical digits (app.barcode.codes.normalize_code)
+    found: bool
+    source: str  # which database answered, e.g. "openfoodfacts"
+    name: Optional[str] = None
+    brand: Optional[str] = None
+    category: Optional[str] = None  # one of SARA's categories, if it could be mapped
+    quantity_text: Optional[str] = None  # as the database gives it, e.g. "250 g"
+    package_size: Optional[float] = None  # in base units
+    base_unit: Optional[BaseUnit] = None
+    fetched_at: datetime = Field(default_factory=utcnow)
+
+
 class ProductAlias(SQLModel, table=True):
     """Other names for a product, e.g. how it is printed on a bill. Stored lowercase."""
 

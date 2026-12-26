@@ -1,5 +1,7 @@
-"""Try AI extraction from the browser (/docs). Nothing is saved yet; drafts arrive in step 3."""
+"""Raw AI extraction, for trying and comparing models from the browser (/docs). Nothing is saved."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -13,6 +15,34 @@ from app.ai.schema import ExtractionResult
 from app.config import get_settings
 
 router = APIRouter(tags=["ai"])
+
+
+def read_uploads(files: list[UploadFile]) -> list[bytes]:
+    """Read uploaded photos, refusing any larger than the configured limit."""
+    settings = get_settings()
+    limit = settings.ai_max_upload_mb * 1024 * 1024
+    photos = []
+    for upload in files:
+        data = upload.file.read(limit + 1)
+        if len(data) > limit:
+            raise HTTPException(413, f"'{upload.filename}' is larger than {settings.ai_max_upload_mb} MB")
+        photos.append(data)
+    return photos
+
+
+@contextmanager
+def http_errors() -> Iterator[None]:
+    """Turn image and AI-model errors into HTTP answers."""
+    try:
+        yield
+    except ImageError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except UnknownModelError as exc:
+        raise HTTPException(404, str(exc.args[0])) from exc
+    except MissingKeyError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (ExtractionFailedError, ProviderError) as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 class ModelInfo(BaseModel):
@@ -72,28 +102,11 @@ def extract(
     model: Optional[str] = Query(None, description="Model id from /models; empty = default"),
     registry: ModelRegistry = Depends(get_registry),
 ):
-    """Send photos to an AI model and get the recognized items back (not saved)."""
-    settings = get_settings()
-    limit = settings.ai_max_upload_mb * 1024 * 1024
-    images = []
-    for upload in files:
-        data = upload.file.read(limit + 1)
-        if len(data) > limit:
-            raise HTTPException(413, f"'{upload.filename}' is larger than {settings.ai_max_upload_mb} MB")
-        try:
-            images.append(prepare_image(data, max_side=settings.ai_image_max_side))
-        except ImageError as exc:
-            raise HTTPException(422, f"'{upload.filename}': {exc}") from exc
-
-    try:
-        provider = registry.provider(model)
-        response = extract_groceries(provider, images, hints)
-    except UnknownModelError as exc:
-        raise HTTPException(404, str(exc.args[0])) from exc
-    except MissingKeyError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    except ExtractionFailedError as exc:
-        raise HTTPException(502, str(exc)) from exc
-    except ProviderError as exc:
-        raise HTTPException(502, str(exc)) from exc
+    """Send photos to an AI model only (no barcode step) and get the recognized items back.
+    For real intake use /intake/analyze."""
+    max_side = get_settings().ai_image_max_side
+    photos = read_uploads(files)
+    with http_errors():
+        images = [prepare_image(data, max_side=max_side) for data in photos]
+        response = extract_groceries(registry.provider(model), images, hints)
     return ExtractResponse(result=response.result, call=CallInfo.from_call(response.call))

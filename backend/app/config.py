@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     ai_image_max_side: int = 2000
     ai_max_upload_mb: int = 20
 
+    # Online product databases asked about unknown barcodes, in order (only the number is sent).
+    # Empty list = offline: only your own catalog is used. e.g. SARA_BARCODE_SOURCES='[]'
+    barcode_sources: list[str] = ["openfoodfacts", "openbeautyfacts"]
+    barcode_lookup_timeout: float = 8.0
+
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data
     #   database/context.db  compact context for prompts (built in a later step)

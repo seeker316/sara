@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse
 from sqlmodel import Session
 
 from app import __version__
-from app.api import ai, inventory, people, products, stores
+from app.api import ai, intake, inventory, people, products, stores
 from app.config import get_settings
 from app.db.migrate import upgrade
 from app.db.session import get_engine
@@ -39,5 +39,5 @@ def health():
     return {"status": "ok", "version": __version__}
 
 
-for module in (people, stores, products, inventory, ai):
+for module in (people, stores, products, inventory, ai, intake):
     app.include_router(module.router)

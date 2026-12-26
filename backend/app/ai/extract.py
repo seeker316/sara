@@ -57,10 +57,13 @@ def _prompt_template() -> str:
     return (Path(__file__).parent / "prompts" / "grocery_extraction.md").read_text()
 
 
-def build_prompt(hints: Optional[str] = None) -> str:
+def build_prompt(hints: Optional[str] = None, facts: Optional[str] = None) -> str:
+    """`hints` come from the user; `facts` are things SARA already knows (e.g. scanned barcodes)."""
     hint_text = f"\nExtra information from the user: {hints.strip()}\n" if hints and hints.strip() else ""
+    fact_text = f"\n{facts.strip()}\n" if facts and facts.strip() else ""
     return _prompt_template().format(
         categories=", ".join(CATEGORIES),
+        facts=fact_text,
         hints=hint_text,
         schema=json.dumps(EXTRACTION_JSON_SCHEMA, separators=(",", ":")),
     )
@@ -82,10 +85,11 @@ def parse_result(text: str) -> ExtractionResult:
         raise InvalidOutputError(f"JSON doesn't match the schema: {exc.errors()[:3]}") from exc
 
 
-def extract_groceries(provider: Provider, images: list[ImageInput], hints: Optional[str] = None) -> ExtractionResponse:
+def extract_groceries(provider: Provider, images: list[ImageInput], hints: Optional[str] = None,
+                      facts: Optional[str] = None) -> ExtractionResponse:
     spec = provider.spec
     call = ModelCall(model_id=spec.id, provider=spec.provider, model=spec.model)
-    prompt = build_prompt(hints)
+    prompt = build_prompt(hints, facts)
     started = time.monotonic()
 
     for attempt in range(1, MAX_ATTEMPTS + 1):

@@ -21,6 +21,6 @@ Rules:
 10. confidence: 0 to 1, how sure you are about this entry overall.
 11. Use null for anything you can't see. Don't add products that aren't in the image.
 12. image_kind: "haul" for several products, "single_item" for one product, "receipt", or "other".
-{hints}
+{facts}{hints}
 Reply with JSON only, matching this JSON Schema:
 {schema}

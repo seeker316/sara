@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session, col, or_, select
 
 from app.api.schemas import AliasCreate, ProductCreate, ProductRead, ProductUpdate
+from app.barcode.codes import normalize_code
 from app.db.models import BaseUnit, Product, ProductAlias
 from app.db.session import get_session
 from app.inventory.units import UnitError, format_quantity, parse_quantity
@@ -36,6 +37,16 @@ def _get(session: Session, product_id: int) -> Product:
     if product is None:
         raise HTTPException(404, "Product not found")
     return product
+
+
+def _barcode(text: Optional[str]) -> Optional[str]:
+    """Barcodes are stored in one canonical form (see app.barcode.codes) so scans always match."""
+    if not text or not text.strip():
+        return None
+    code = normalize_code(text)
+    if code is None:
+        raise HTTPException(422, f"'{text}' is not a valid product barcode (wrong length or check digit)")
+    return code
 
 
 def _check_barcode_free(session: Session, barcode: Optional[str], exclude_id: Optional[int] = None) -> None:
@@ -84,12 +95,13 @@ def list_products(
 
 @router.post("", response_model=ProductRead, status_code=201)
 def create_product(body: ProductCreate, session: Session = Depends(get_session)):
-    _check_barcode_free(session, body.barcode)
+    barcode = _barcode(body.barcode)
+    _check_barcode_free(session, barcode)
     product = Product(
         name=body.name.strip(),
         brand=body.brand,
         category=body.category,
-        barcode=body.barcode or None,
+        barcode=barcode,
         base_unit=body.base_unit,
         package_size=_package_size(body.package_size, body.base_unit),
     )
@@ -104,7 +116,8 @@ def create_product(body: ProductCreate, session: Session = Depends(get_session))
 
 @router.get("/by-barcode/{barcode}", response_model=ProductRead)
 def get_by_barcode(barcode: str, session: Session = Depends(get_session)):
-    product = session.exec(select(Product).where(Product.barcode == barcode)).first()
+    code = normalize_code(barcode)
+    product = session.exec(select(Product).where(Product.barcode == code)).first() if code else None
     if product is None:
         raise HTTPException(404, "No product with this barcode yet")
     return to_read(session, product)
@@ -120,8 +133,8 @@ def update_product(product_id: int, body: ProductUpdate, session: Session = Depe
     product = _get(session, product_id)
     changes = body.model_dump(exclude_unset=True)
     if "barcode" in changes:
+        changes["barcode"] = _barcode(changes["barcode"])
         _check_barcode_free(session, changes["barcode"], exclude_id=product.id)
-        changes["barcode"] = changes["barcode"] or None
     if "package_size" in changes:
         changes["package_size"] = _package_size(changes["package_size"], product.base_unit)
     for field, value in changes.items():

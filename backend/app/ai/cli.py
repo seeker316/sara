@@ -18,7 +18,7 @@ from app.ai.registry import get_registry
 from app.config import get_settings
 
 
-def _quantity(item) -> str:
+def quantity_text(item) -> str:
     parts = []
     if item.count is not None:
         parts.append(f"{item.count:g} {item.count_kind.value if item.count_kind else ''}".strip())
@@ -70,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
                 name = " ".join(x for x in (item.brand, item.name) if x)
                 extra = f" [{item.barcode}]" if item.barcode else ""
                 price = f"  Rs {item.price:g}" if item.price is not None else ""
-                print(f"  - {name:<35} {_quantity(item):<22} conf {item.confidence:.2f}{price}{extra}")
+                print(f"  - {name:<35} {quantity_text(item):<22} conf {item.confidence:.2f}{price}{extra}")
         cost = f"${call.cost_usd:.4f}" if call.cost_usd is not None else "n/a"
         print(f"time {call.latency_ms / 1000:.1f}s | tokens in {call.usage.input_tokens} out "
               f"{call.usage.output_tokens} | cost {cost} | attempts {call.attempts}")

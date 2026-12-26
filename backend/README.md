@@ -14,6 +14,19 @@ python3 -m venv .venv
 Open http://127.0.0.1:8000/docs to try every endpoint from the browser.
 Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is not committed.
 
+## Try grocery photos from the terminal
+
+```bash
+.venv/bin/python -m app.ingest.cli photo.jpg                 # barcodes first, then the default AI model
+.venv/bin/python -m app.ingest.cli back.jpg --single-item    # a known barcode needs no AI call
+.venv/bin/python -m app.ingest.cli photo.jpg --barcodes-only # scan and look up only
+.venv/bin/python -m app.ai.cli photo.jpg --all               # AI only, compare every model
+```
+
+Barcodes are read on this machine (zxing-cpp) from the original photo. Unknown ones are looked
+up in your catalog, then Open Food Facts / Open Beauty Facts (`SARA_BARCODE_SOURCES`), and the
+answers are cached in `sara.db`. Barcode facts (brand, size) win over the AI's guesses.
+
 ## Test
 
 ```bash
