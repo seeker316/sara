@@ -20,33 +20,44 @@ is deployed and working. These steps set up and check the Pi side.
 
 ## 1. Set the Pi's `.env`
 
-The `.env` next to `sara_api.py` needs:
+Docker Compose reads the `.env` next to `home-app/docker-compose.yml` and passes the values to
+the `api` container. That `.env` needs:
 
 ```
 SARA_BACKEND_URL=http://192.168.1.8:8000
-SARA_BACKEND_TOKEN=<the token>
+SARA_BACKEND_TOKEN=<the Jetson's token>
 ```
 
 Prateek will give you the token value privately. Never commit it or post it in chat.
 
+- **This is not `SARA_TOKEN`.** `SARA_TOKEN` is the Pi's own key, used between the screen and
+  the Pi's API. `SARA_BACKEND_TOKEN` is a different value: the Jetson's key.
 - Paste only the value, with **no quotes** and **no spaces** around it.
 - It is **43 characters** long.
 - Make sure there is no Windows line ending. If the file was edited on Windows, run
   `sed -i 's/\r$//' .env`.
 
-Restart the HMI app after changing `.env`. It only reads the file at startup.
+Then recreate the containers so they get the new values. In the `home-app` folder, run
+`sudo docker compose up -d` (or `./update.sh`). **`docker compose restart` is not enough**: it
+keeps the old values.
 
 ## 2. Check the token matches
 
-Run this in the folder with `.env`. It prints a fingerprint, not the token itself:
+Check the value the running `api` container really has, not just the file. In the `home-app`
+folder, run this. It prints a fingerprint, not the token itself:
 
 ```sh
-v=$(grep "^SARA_BACKEND_TOKEN=" .env | cut -d= -f2-); printf "%s" "$v" | sha256sum | cut -c1-12; echo "length ${#v}"
+sudo docker compose exec api python3 -c "import os,hashlib; v=os.environ.get('SARA_BACKEND_TOKEN',''); print(hashlib.sha256(v.encode()).hexdigest()[:12], 'length', len(v))"
 ```
 
-It must print **`ed60c6b3d753`** and **`length 43`**. If it doesn't, the token in `.env` is
-wrong. Usually that's because of quotes, a stray space, a cut-off paste, or the variable name
-pasted in as well.
+(Use `docker-compose` instead of `docker compose` if that's the one installed.)
+
+It must print **`ed60c6b3d753 length 43`**.
+
+- **`length 0`**: the container didn't get the value. Check the variable name in `.env`, then run
+  `docker compose up -d` again.
+- **A different fingerprint**: the value is wrong. Usually that's the Pi's `SARA_TOKEN` pasted by
+  mistake, quotes, a stray space, or a cut-off paste.
 
 ## 3. Check the Jetson is reachable
 
@@ -82,7 +93,7 @@ Try these and note what the screen shows:
 
 | What you see | HTTP code | Cause and fix |
 |---|---|---|
-| "refused SARA's key" | 401 / 403 | Token mismatch. Redo step 2, then restart the app. |
+| "refused SARA's key" | 401 / 403 | Token mismatch. Fix `.env`, run `docker compose up -d`, and redo step 2. |
 | "can't understand speech yet" | 404 / 405 | `SARA_BACKEND_URL` is wrong (it should have no trailing `/voice`), or it points at something other than the Jetson. |
 | Can't connect / timeout | none | The Pi can't reach `192.168.1.8:8000`. Check step 3 and that both are on the home network. |
 | Error about the recording | 422 | The audio isn't a valid recording, or is longer than 30 s. Check the mic is sending real 16-bit mono WAV. |
