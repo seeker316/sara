@@ -6,6 +6,7 @@ Settings (environment variables):
   SARA_TOKEN    shared secret, if the API uses one
   SARA_CAM_URL, SARA_CAM_TOKEN  the ESP32 camera and its access key
 """
+import base64
 import datetime
 import http.client
 import io
@@ -14,6 +15,7 @@ import os
 import queue
 import re
 import signal
+import socket
 import threading
 import time
 import urllib.error
@@ -30,6 +32,7 @@ TOKEN = os.environ.get("SARA_TOKEN", "")
 CAM = os.environ.get("SARA_CAM_URL", "").rstrip("/")
 CAM_TOKEN = os.environ.get("SARA_CAM_TOKEN", "")
 PHONE_URL = os.environ.get("SARA_PHONE_URL", "")
+HOST = os.environ.get("SARA_HOST_SOCKET", "/run/sara/host.sock")
 PHOTO = (874, 656)
 SCAN_LIMIT = 120
 LIVE_LIMIT = 300  # seconds; live view warms up the camera and the Pi
@@ -45,6 +48,7 @@ CATEGORIES = ["Vegetables", "Fruit", "Dairy", "Drinks", "Grains", "Spices", "Sna
 STEPS = {"pcs": 1, "kg": 0.5, "g": 100, "L": 0.5, "ml": 100, "pack": 1}
 SHELF = [("No expiry", None), ("3 days", 3), ("1 week", 7), ("1 month", 30), ("6 months", 180)]
 KEYS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
+SYMBOLS = ["1234567890", "@#$%&*-_+=", "!?.,:;/\\|~", "()[]{}<>^", "'\"`"]
 ROWS_PER_PAGE = 6
 BRAND = "Dynamic Labs"
 SPLASH_SECONDS = 3
@@ -67,6 +71,41 @@ def call(path, body=None, timeout=5):
         except (ValueError, KeyError, TypeError):
             message = "Server error {}".format(e.code)
         raise ApiError(message)
+
+
+def send_voice(audio):
+    """Sends a recording through the inventory server to the Jetson backend."""
+    request = urllib.request.Request(API + "/voice", audio,
+                                     {"Content-Type": "audio/wav", "X-Sara-Token": TOKEN})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as e:
+        try:
+            message = json.loads(e.read())["error"]
+        except (ValueError, KeyError, TypeError):
+            message = "Server error {}".format(e.code)
+        raise ApiError(message)
+    except (OSError, ValueError):
+        raise ApiError("Can't reach the inventory server.")
+
+
+def host(action, wait=30, **values):
+    """Asks the service on the Pi itself (host/sara_host.py) to do something."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(wait)
+            s.connect(HOST)
+            s.sendall(json.dumps(dict(values, action=action)).encode() + b"\n")
+            with s.makefile("rb") as answer:
+                reply = json.loads(answer.readline())
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise ApiError("SARA's Pi service is not running. Run update.sh on the Pi.")
+    except socket.timeout:
+        raise ApiError("That took too long. Try again.")
+    if "error" in reply:
+        raise ApiError(reply["error"])
+    return reply
 
 
 def brand_mark(height):
@@ -130,6 +169,11 @@ class App:
         self.photo, self.photo_time, self.photo_busy, self.light = None, "", False, False
         self.live = None  # the running live view or scan, or None
         self.code, self.looking, self.qr = "", False, None
+        self.busy = ""  # what the Pi service is doing now
+        self.wifi, self.network, self.password, self.keys = {}, None, "", "abc"
+        self.devices, self.level = None, None
+        self.turn = None  # the spoken command in progress; set its event to drop it
+        self.talk = {"state": "idle"}
         self.reset_form()
         threading.Thread(target=self.worker, daemon=True).start()
 
@@ -160,6 +204,123 @@ class App:
                 pygame.event.post(pygame.event.Event(self.wake, result=result))
             except pygame.error:
                 return  # the window has closed
+
+    # ---- the Pi's own settings: Wi-Fi, Bluetooth and sound ----
+    def ask_host(self, busy, action, wait=30, then="", **values):
+        if self.busy:
+            return
+        self.busy = busy
+
+        def work():
+            try:
+                result = {"host": host(action, wait, **values), "action": action, "toast": then}
+            except ApiError as e:
+                result = {"host": {}, "action": action, "toast": str(e), "failed": True}
+            except (OSError, ValueError):
+                result = {"host": {}, "action": action, "toast": "The Pi could not do that. Try again.",
+                          "failed": True}
+            self.post(result)
+        threading.Thread(target=work, daemon=True).start()
+
+    def receive_host(self, result):
+        reply, action = result["host"], result["action"]
+        self.busy = ""
+        if result["toast"]:
+            self.show_toast(result["toast"])
+        if "network" in reply:
+            self.wifi.update(reply)
+        if "devices" in reply:
+            self.devices = reply["devices"]
+        if result.get("failed"):
+            return
+        if action == "wifi_join":
+            self.password = ""
+            if self.page == "Password":
+                self.go("Wifi")
+                self.show_toast(result["toast"])
+        elif action == "sound_record":
+            self.level = reply["level"]
+            self.ask_host("Playing it back", "sound_replay")
+
+    def open_wifi(self):
+        self.go("Wifi")
+        self.ask_host("Looking for networks", "wifi_list", 45)
+
+    def open_sound(self):
+        self.go("Sound")
+        self.ask_host("Checking Bluetooth", "bluetooth_state")
+
+    def choose_network(self, network):
+        self.network, self.password, self.keys = network, "", "abc"
+        self.go("Password")
+
+    def join(self):
+        self.ask_host("Joining " + self.network["name"], "wifi_join", 170,
+                      "Connected to " + self.network["name"], name=self.network["name"],
+                      password=self.password)
+
+    def save_on_camera(self):
+        body = "{}\n{}".format(self.network["name"], self.password).encode()
+        self.busy = "Saving on the camera"
+
+        def work():
+            with self.camera("/wifi", body=body):
+                return {"wifi_saved": True}
+        self.in_background(work)
+
+    # ---- Talk ----
+    def start_talk(self):
+        if self.turn or self.busy:
+            return
+        self.go("Talk")
+        self.stop_live()
+        turn = self.turn = threading.Event()
+        self.talk = {"state": "starting"}
+
+        def work():
+            try:
+                host("voice_start", 20)
+                if turn.is_set():
+                    host("voice_stop", 5)
+                    return
+                self.post({"turn": turn, "talk": {"state": "listening"}})
+                audio = base64.b64decode(host("voice_finish", 40)["audio"])
+                if turn.is_set():
+                    return
+                self.post({"turn": turn, "talk": {"state": "thinking"}})
+                answer = send_voice(audio)
+                if not answer["text"]:
+                    raise ApiError("I didn't catch that. Try again.")
+                self.post({"turn": turn, "talk": dict(answer, state="answer")})
+            except ApiError as e:
+                self.post({"turn": turn, "talk": {"state": "problem", "reply": str(e)}})
+            except (OSError, ValueError, KeyError):
+                self.post({"turn": turn, "talk": {"state": "problem", "reply": "That did not work. Try again."}})
+        threading.Thread(target=work, daemon=True).start()
+
+    def stop_recording(self):
+        def work():
+            try:
+                host("voice_stop", 5)
+            except (ApiError, OSError, ValueError):
+                pass  # it stops by itself after a few seconds
+        threading.Thread(target=work, daemon=True).start()
+
+    def drop_talk(self):
+        if self.turn:
+            self.turn.set()
+            self.turn = None
+            if self.talk["state"] in ("starting", "listening"):
+                self.stop_recording()
+        self.talk = {"state": "idle"}
+
+    def receive_talk(self, result):
+        if result["turn"] is not self.turn:
+            return  # cancelled
+        self.talk = result["talk"]
+        if self.talk["state"] in ("answer", "problem"):
+            self.turn = None
+            self.jobs.put(None)  # show any change to the inventory now
 
     # ---- camera (each request has its own thread, so it never holds up the inventory) ----
     def camera(self, path, port="", body=None):
@@ -336,6 +497,16 @@ class App:
             self.show_toast("New barcode. Type a name for it.")
 
     def receive_camera(self, result):
+        if "talk" in result:
+            self.receive_talk(result)
+            return
+        if "host" in result:
+            self.receive_host(result)
+            return
+        if "wifi_saved" in result:
+            self.busy = ""
+            self.show_toast("The camera will also try this Wi-Fi from now on.")
+            return
         if "live" in result and result["live"] is not self.live:
             return  # left over from a live view that was already stopped
         if "frame" in result:
@@ -354,6 +525,8 @@ class App:
             self.light = result["light"]
         elif "error" in result:
             self.photo_busy = self.looking = False
+            if self.busy == "Saving on the camera":
+                self.busy = ""
             self.stop_live()
             self.show_toast(result["error"])
 
@@ -410,8 +583,11 @@ class App:
         self.screen.blit(self.mark, (28, 73))
         self.text(BRAND, 64, 84, 20, ACCENT, True, "midleft")
         for i, name in enumerate(["Home", "Inventory", "Shopping", "Camera", "Status"]):
-            active = name == self.page or (name == "Status" and self.page == "Phone") or (name == "Inventory" and self.page in ("Add", "Scan", "Number"))
+            active = name == self.page or (name == "Status" and self.page in ("Phone", "Wifi", "Password", "Sound")) or (name == "Inventory" and self.page in ("Add", "Scan", "Number"))
             self.button((16, 116 + i * 84, NAV - 32, 68), name, lambda n=name: self.go(n), active)
+        pygame.draw.rect(self.screen, ACCENT, (16, 600, NAV - 32, 96), border_radius=10)
+        self.text("Talk", NAV // 2, 648, 34, ON_ACCENT, True, "center")
+        self.hits.append((pygame.Rect(16, 600, NAV - 32, 96), self.start_talk))
         label, color = {None: ("Connecting", MUTED), True: ("Connected", MUTED),
                         False: ("Offline", WARN)}[self.online]
         self.text(label, 32, H - 52, 22, color)
@@ -431,6 +607,7 @@ class App:
 
     def go(self, page):
         if page != self.page:
+            self.drop_talk()
             self.stop_live()
             self.looking = False
             if self.light and page not in ("Camera", "Scan"):
@@ -474,7 +651,50 @@ class App:
         start = self.offset * ROWS_PER_PAGE
         return slice(start, start + ROWS_PER_PAGE)
 
+    def paragraph(self, s, x, y, width, size, color, lines=3, bold=False):
+        """Wraps text; returns the y below it."""
+        self.text("", x, y, size, color, bold)  # loads the font
+        font, rows = self.fonts[(size, bold)], [""]
+        for word in s.split():
+            longer = (rows[-1] + " " + word).strip()
+            if font.size(longer)[0] <= width or not rows[-1]:
+                rows[-1] = longer
+            else:
+                rows.append(word)
+        if len(rows) > lines:
+            rows = rows[:lines - 1] + [" ".join(rows[lines - 1:])]
+        for row in rows:
+            self.text(row, x, y, size, color, bold, width=width)
+            y += int(size * 1.35)
+        return y
+
     # ---- pages ----
+    def page_talk(self, x, w):
+        state = self.talk["state"]
+        self.text("Talk to SARA", x, 32, 40, TEXT, True)
+        title, hint = {
+            "idle": ("Tap Talk to start", "Try: add two litres of milk."),
+            "starting": ("Getting the microphone ready", "Wait a moment before you speak."),
+            "listening": ("Listening. Speak now.", "SARA stops by itself when you finish."),
+            "thinking": ("Working it out", "Sending what you said to the Jetson."),
+            "answer": ("You said", ""), "problem": ("That didn't work", "")}[state]
+        if state == "listening":
+            pygame.draw.circle(self.screen, ACCENT, (x + 26, 226), 22)
+        self.text(title, x + (68 if state == "listening" else 0), 196, 44,
+                  WARN if state == "problem" else TEXT, True)
+        self.text(hint, x, 270, 28, MUTED)
+        if state == "answer":
+            y = self.paragraph(self.talk["text"], x, 262, w, 34, TEXT)
+            if self.talk["reply"]:
+                self.text("SARA", x, y + 30, 26, ACCENT, True)
+                self.paragraph(self.talk["reply"], x, y + 72, w, 34, TEXT, 4)
+        elif state == "problem":
+            self.paragraph(self.talk["reply"], x, 266, w, 32, TEXT)
+        if state == "listening":
+            self.button((x, 600, 300, 96), "I'm done", self.stop_recording, True, 30)
+        if state in ("starting", "listening", "thinking"):
+            self.button((x + w - 240, 600, 240, 96), "Cancel", self.drop_talk, size=28)
+
     def page_home(self, x, w):
         now = datetime.datetime.now()
         self.text(now.strftime("%H:%M"), x, 24, 104, TEXT, True)
@@ -629,15 +849,131 @@ class App:
         state = {None: "Connecting", True: "Connected", False: "Can't connect"}[self.online]
         self.text("Inventory server", x, 108, 24, MUTED)
         self.text("{}  ({})".format(state, API), x + 240, 108, 24, width=w - 240)
-        self.button((x + w - 240, 156, 240, 72), "Connect a phone", lambda: self.go("Phone"),
-                    enabled=bool(PHONE_URL and TOKEN))
-        self.text("Touch test", x, 164, 32, TEXT, True)
-        self.text("Touch inside the box. A dot should appear under your finger.", x, 206, 24, MUTED)
-        box = pygame.Rect(x, 250, w, H - 290)
+        for i, (label, action, ready) in enumerate([
+                ("Wi-Fi", self.open_wifi, True), ("Speaker and mic", self.open_sound, True),
+                ("Connect a phone", lambda: self.go("Phone"), bool(PHONE_URL and TOKEN))]):
+            self.button((x + i * 256, 156, 240, 72), label, action, enabled=ready)
+        self.text("Touch test", x, 256, 32, TEXT, True)
+        self.text("Touch inside the box. A dot should appear under your finger.", x, 298, 24, MUTED)
+        box = pygame.Rect(x, 340, w, H - 380)
         pygame.draw.rect(self.screen, PANEL, box, border_radius=10)
         self.hits.append((box, lambda: self.dots.append(self.touch)))
         for dot in self.dots[-40:]:
             pygame.draw.circle(self.screen, ACCENT, dot, 14)
+
+    def heading(self, x, w, title, back):
+        self.text(title, x, 32, 40, TEXT, True)
+        self.button((x + w - 160, 28, 160, 64), "Back", lambda: self.go(back))
+
+    def page_wifi(self, x, w):
+        self.heading(x, w, "Wi-Fi", "Status")
+        self.button((x + w - 336, 28, 160, 64), "Search",
+                    lambda: self.ask_host("Looking for networks", "wifi_list", 45), enabled=not self.busy)
+        now = self.wifi.get("network")
+        self.text(self.busy or ("Connected to {}  ({})".format(now, self.wifi.get("address")) if now
+                                else "Not connected"), x, 108, 24, ACCENT if self.busy else MUTED, width=w)
+        networks = self.wifi.get("networks", [])
+        if not networks and not self.busy:
+            self.text("No networks found. Tap Search.", x, 200, 26, MUTED)
+        for n, network in enumerate(networks[self.pager(x, w, len(networks))]):
+            y, used = 158 + n * 84, network["name"] == now
+            pygame.draw.line(self.screen, RAISED, (x, y + 78), (x + w, y + 78))
+            self.text(network["name"], x, y + 8, 28, width=560)
+            self.text("{}% signal{}".format(network["signal"], "" if network["locked"] else ", no password"),
+                      x, y + 44, 21, MUTED)
+            if used:
+                self.text("In use", x + w - 244, y + 38, 24, ACCENT, True, "midright")
+            self.button((x + w - 220, y + 6, 220, 64), "New password" if used else "Choose",
+                        lambda c=network: self.choose_network(c), enabled=not self.busy)
+
+    def page_password(self, x, w):
+        name = self.network["name"]
+        self.heading(x, w, "Wi-Fi password", "Wifi")
+        self.text(self.busy or "For " + name, x, 100, 24, ACCENT if self.busy else MUTED, width=w - 180)
+        field = pygame.Rect(x, 140, w, 68)
+        pygame.draw.rect(self.screen, PANEL, field, border_radius=10)
+        pygame.draw.rect(self.screen, ACCENT, field, 2, 10)
+        shown = self.password if len(self.password) < 46 else "…" + self.password[-45:]
+        self.text(shown or ("Type the password" if self.network["locked"] else "No password needed"),
+                  field.x + 20, field.centery, 30, TEXT if shown else MUTED, anchor="midleft")
+        ready = not self.busy and (8 <= len(self.password) <= 63 or
+                                   not (self.network["locked"] or self.password))
+        self.button((x, 224, 300, 64), "Connect SARA", self.join, ready, enabled=ready)
+        self.button((x + 316, 224, 300, 64), "Save on the camera", self.save_on_camera, enabled=ready and bool(CAM))
+        self.text("Changing the router's password? First save", x + 636, 226, 18, MUTED)
+        self.text("the new one on the camera, then change the", x + 636, 248, 18, MUTED)
+        self.text("router, then connect SARA.", x + 636, 270, 18, MUTED)
+
+        def press(key):
+            self.password = (self.password + key)[:63]
+
+        def delete():
+            self.password = self.password[:-1]
+
+        def layout(kind):
+            self.keys = kind
+        kw, kh = 91, 76
+        for r, row in enumerate(SYMBOLS if self.keys == "#+=" else KEYS):
+            row = row.upper() if self.keys == "ABC" else row
+            left = x + (w - len(row) * (kw + 8)) // 2
+            for c, key in enumerate(row):
+                self.button((left + c * (kw + 8), 308 + r * (kh + 8), kw, kh), key, lambda k=key: press(k), size=30)
+        for i, kind in enumerate(("abc", "ABC", "#+=")):
+            self.button((x + i * 116, 644, 108, kh), kind, lambda k=kind: layout(k), kind == self.keys)
+        self.button((x + 650, 644, 160, kh), "Space", lambda: press(" "))
+        self.button((x + w - 166, 644, 166, kh), "Delete", delete)
+
+    def page_sound(self, x, w):
+        self.heading(x, w, "Speaker and mic", "Status")
+        self.button((x + w - 400, 28, 224, 64), "Find speakers",
+                    lambda: self.ask_host("Searching for 12 seconds. Put the speaker in pairing mode.",
+                                          "bluetooth_find", 60), enabled=not self.busy)
+        devices = self.devices or []
+        on = next((d for d in devices if d["connected"]), None)
+        self.text(self.busy or ("Connected to " + on["name"] if on else "No speaker connected"), x, 108, 24,
+                  ACCENT if self.busy else MUTED, width=w)
+        if not devices and not self.busy:
+            self.text("Put your Bluetooth speaker in pairing mode, then tap Find speakers.", x, 180, 26, MUTED)
+        for n, d in enumerate(devices[:4]):
+            y = 150 + n * 80
+            pygame.draw.line(self.screen, RAISED, (x, y + 74), (x + w, y + 74))
+            self.text(d["name"], x, y + 6, 28, width=520)
+            self.text(", ".join(["Connected" if d["connected"] else "Paired" if d["known"] else "New"] +
+                                (["microphone"] if d["mic"] else [] if d["audio"] else ["not a speaker"])),
+                      x, y + 42, 21, MUTED)
+            if d["known"]:
+                self.button((x + w - 356, y + 6, 140, 60), "Forget",
+                            lambda m=d["mac"]: self.ask_host("Forgetting it", "bluetooth_forget", mac=m),
+                            enabled=not self.busy)
+            self.button((x + w - 200, y + 6, 200, 60), "Connected" if d["connected"] else "Connect",
+                        lambda d=d: self.ask_host("Connecting to " + d["name"], "bluetooth_connect", 170,
+                                                  "Connected to " + d["name"], mac=d["mac"]),
+                        enabled=not self.busy and not d["connected"])
+        self.text("Test", x, 490, 32, TEXT, True)
+        ready = bool(on) and not self.busy
+        self.button((x + w - 240, 474, 240, 56), "Test 3.5 mm socket",
+                    lambda: self.ask_host("Playing on the 3.5 mm socket", "sound_wired", 60,
+                                          "Did you hear three notes?"), enabled=not self.busy, size=22)
+        self.button((x, 540, 300, 80), "Play a sound",
+                    lambda: self.ask_host("Playing a sound", "sound_tone", 60, "Did you hear three notes?"),
+                    ready, 26, ready)
+        self.button((x + 320, 540, 340, 80), "Record 5 seconds", self.record, ready, 26, ready)
+        self.button((x + 680, 540, w - 680, 80), "Play it again",
+                    lambda: self.ask_host("Playing it back", "sound_replay", 60), size=26,
+                    enabled=ready and self.level is not None)
+        self.text("Microphone level", x, 652, 24, MUTED)
+        bar = pygame.Rect(x + 220, 654, w - 220, 26)
+        pygame.draw.rect(self.screen, PANEL, bar, border_radius=8)
+        if self.level is not None:
+            if self.level:
+                pygame.draw.rect(self.screen, ACCENT, (bar.x, bar.y, max(16, bar.w * self.level // 100), bar.h),
+                                 border_radius=8)
+            self.text("Too quiet. Speak closer to the speaker." if self.level < 4
+                      else "The microphone hears you.", x + 220, 686, 22, WARN if self.level < 4 else TEXT)
+
+    def record(self):
+        self.level = None
+        self.ask_host("Recording. Keep talking until it plays back.", "sound_record", 60)
 
     def page_phone(self, x, w):
         self.text("Connect a phone", x, 32, 40, TEXT, True)

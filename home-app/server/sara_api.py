@@ -7,6 +7,10 @@ the original Jetson Nano. Settings (environment variables):
   SARA_HOST   address to listen on     (default 0.0.0.0)
   SARA_PORT   port                     (default 8080)
   SARA_TOKEN  shared secret; when set, every request must send it
+  SARA_HTTPS_PORT     also serve HTTPS here; phones only allow the microphone over HTTPS
+  SARA_PHONE_URL      the address phones use, put in the HTTPS certificate
+  SARA_BACKEND_URL    the main backend on the Jetson, which understands speech
+  SARA_BACKEND_TOKEN  its key
 """
 import datetime
 import hmac
@@ -15,9 +19,14 @@ import math
 import os
 import re
 import signal
+import socket
 import sqlite3
+import ssl
+import subprocess
 import sys
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -29,6 +38,8 @@ except ImportError:
 
 DB = os.environ.get("SARA_DB", "sara.db")
 TOKEN = os.environ.get("SARA_TOKEN", "")
+BACKEND = os.environ.get("SARA_BACKEND_URL", "").rstrip("/")
+BACKEND_TOKEN = os.environ.get("SARA_BACKEND_TOKEN", "")
 UNITS = ("pcs", "kg", "g", "L", "ml", "pack")
 FOOD_FACTS = os.environ.get("SARA_FOOD_FACTS", "https://world.openfoodfacts.org") + (
     "/api/v2/product/{}.json?fields=product_name,product_name_en,brands,quantity,categories_tags")
@@ -290,6 +301,32 @@ def finish_shopping(db, _body, entry_id):
     return {"ok": True}
 
 
+def relay_voice(_db, body):
+    """Passes one recorded command (a WAV file) to the backend and returns what it understood."""
+    if body[:4] != b"RIFF" or body[8:12] != b"WAVE":
+        raise ApiError(400, "Expected a WAV recording")
+    if not BACKEND:
+        raise ApiError(503, "The Jetson backend is not set up yet.")
+    request = urllib.request.Request(BACKEND + "/voice", body, {
+        "Content-Type": "audio/wav", "X-Sara-Token": BACKEND_TOKEN, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            answer = json.loads(response.read(100000).decode())
+        return {"text": str(answer.get("text") or ""), "reply": str(answer.get("reply") or "")}
+    except urllib.error.HTTPError as e:
+        sys.stderr.write("backend voice: HTTP {}\n".format(e.code))
+        raise ApiError(502, {401: "The Jetson backend refused SARA's key.",
+                             403: "The Jetson backend refused SARA's key.",
+                             404: "The Jetson backend can't understand speech yet.",
+                             405: "The Jetson backend can't understand speech yet."}.get(
+                                 e.code, "The Jetson backend could not process that. Try again."))
+    except socket.timeout:
+        raise ApiError(504, "The Jetson backend took too long. Try again.")
+    except (OSError, ValueError, AttributeError) as e:
+        sys.stderr.write("backend voice: {!r}\n".format(e))
+        raise ApiError(502, "Can't reach the Jetson backend.")
+
+
 def health(db, _body):
     return {"ok": True, "items": db.execute("SELECT COUNT(*) FROM products").fetchone()[0]}
 
@@ -301,10 +338,14 @@ ROUTES = [
     ("POST", r"/items/(\d+)/adjust", adjust_item),
     ("GET", r"/barcode/([0-9]{1,20})", look_up_barcode),
     ("POST", r"/scan/([0-9]{1,4})x([0-9]{1,4})", scan_picture),
+    ("POST", r"/voice", relay_voice),
     ("GET", r"/shopping", list_shopping),
     ("POST", r"/shopping", add_shopping),
     ("POST", r"/shopping/(\d+)/done", finish_shopping),
 ]
+
+
+RAW = (scan_picture, relay_voice)  # these take bytes, not JSON, and change nothing in the database
 
 
 # The phone page holds no data or keys, so it needs no token.
@@ -359,22 +400,22 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length", 0))
             except ValueError:
                 raise ApiError(400, "Bad length")
-            picture = self.path.startswith("/scan/")
-            if not 0 <= length <= (4000000 if picture else 10000):
+            raw = self.path == "/voice" or self.path.startswith("/scan/")
+            if not 0 <= length <= (4000000 if raw else 10000):
                 raise ApiError(413, "Request too large")
             body = self.rfile.read(length)
             try:
-                body = body if picture else json.loads(body.decode() or "{}")
+                body = body if raw else json.loads(body.decode() or "{}")
             except ValueError:
                 raise ApiError(400, "Invalid JSON")
-            if not picture and not isinstance(body, dict):
+            if not raw and not isinstance(body, dict):
                 raise ApiError(400, "Expected a JSON object")
         for verb, pattern, func in ROUTES:
             match = re.match("^" + pattern + "$", self.path)
             if verb == method and match:
                 db = connect()
                 try:
-                    db.execute("BEGIN IMMEDIATE" if method == "POST" and func is not scan_picture else "BEGIN")
+                    db.execute("BEGIN IMMEDIATE" if method == "POST" and func not in RAW else "BEGIN")
                     result = func(db, body, *[g if func is look_up_barcode else int(g) for g in match.groups()])
                     db.execute("COMMIT")
                     return result
@@ -389,6 +430,36 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if not isinstance(error, OSError):  # a phone that hangs up or distrusts the certificate
+            sys.stderr.write("error: {!r}\n".format(error))
+
+
+def serve_https(address, port):
+    """The same service with a home-made certificate, kept next to the database."""
+    base = os.path.join(os.path.dirname(os.path.abspath(DB)), "https")
+    cert, key = base + "-cert.pem", base + "-key.pem"
+    host = urllib.parse.urlsplit(os.environ.get("SARA_PHONE_URL", "")).hostname or "sara.local"
+    named = base + "-host.txt"
+    if not os.path.exists(cert) or not os.path.exists(named) or open(named).read() != host:
+        kind = "IP" if re.match(r"^[\d.]+$", host) else "DNS"
+        old = os.umask(0o077)
+        subprocess.check_call(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                               "ec_paramgen_curve:prime256v1", "-nodes", "-days", "3650", "-subj", "/CN=SARA",
+                               "-addext", "subjectAltName={}:{}".format(kind, host),
+                               "-keyout", key, "-out", cert], stderr=subprocess.DEVNULL)
+        with open(named, "w") as f:
+            f.write(host)
+        os.umask(old)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server = Server((address, port), Handler)
+    # The handshake waits for the request's own thread, so one slow phone can't block the others.
+    server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print("Also on HTTPS port {}".format(port), flush=True)
+
 
 def main():
     db = connect()
@@ -397,6 +468,11 @@ def main():
     db.close()
     address = (os.environ.get("SARA_HOST", "0.0.0.0"), int(os.environ.get("SARA_PORT", "8080")))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if os.environ.get("SARA_HTTPS_PORT"):
+        try:
+            serve_https(address[0], int(os.environ["SARA_HTTPS_PORT"]))
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            sys.stderr.write("HTTPS is off: {!r}\n".format(e))  # everything else still works
     print("SARA API on {}:{}, database {}".format(address[0], address[1], DB), flush=True)
     Server(address, Handler).serve_forever()
 

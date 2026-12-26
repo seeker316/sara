@@ -12,7 +12,8 @@
 * { box-sizing:border-box; margin:0 }
 [hidden] { display:none !important }
 body { background:var(--bg); color:var(--text); font:17px/1.4 system-ui,sans-serif; padding:0 16px 104px; max-width:640px; margin:auto }
-header { display:flex; justify-content:space-between; align-items:baseline; padding:18px 0 14px }
+header { display:flex; gap:12px; align-items:center; padding:14px 0 } header h1 { flex:1 }
+.said { font-size:21px; margin:6px 0 20px; overflow-wrap:anywhere } #talkButton { width:100%; min-height:72px; font-size:21px; margin:20px 0 }
 h1 { font-size:26px } header span, .muted { color:var(--muted); font-size:15px }
 h2 { font-size:21px; margin:4px 0 14px }
 button, .button { font:inherit; font-weight:600; color:var(--text); background:var(--raised); border:0; border-radius:10px; min-height:48px; padding:0 16px; display:inline-flex; align-items:center; justify-content:center; cursor:pointer }
@@ -33,7 +34,7 @@ nav > * { flex:1; max-width:200px; padding:0 6px } nav [aria-current=true] { box
 </style>
 </head>
 <body>
-<header><h1>SARA</h1><span id="state">Connecting</span></header>
+<header><h1>SARA</h1><span id="state">Connecting</span><button class="main" id="talkOpen">Talk</button></header>
 <main>
   <section id="inventory"><h2>Inventory</h2><div id="items"></div></section>
   <section id="shopping" hidden><h2>Shopping</h2><div id="buy"></div></section>
@@ -50,6 +51,11 @@ nav > * { flex:1; max-width:200px; padding:0 6px } nav [aria-current=true] { box
       <div class="actions"><button type="button" id="cancel">Cancel</button><button class="main" id="save">Save</button></div>
     </form>
   </section>
+  <section id="talk" hidden>
+    <h2 id="talkTitle" role="status">Talk to SARA</h2><p class="muted" id="talkHint"></p>
+    <button class="main" id="talkButton">Start</button>
+    <div id="heard" hidden><p class="muted">You said</p><p class="said" id="said"></p><p class="muted">SARA</p><p class="said" id="answer"></p></div>
+  </section>
   <section id="locked" hidden><h2>Connect this phone</h2><p>On SARA's screen, open Status and tap Connect a phone. Then scan the code with this phone's camera.</p></section>
 </main>
 <nav id="nav">
@@ -63,7 +69,7 @@ const $ = id => document.getElementById(id);
 const UNITS = ["pcs","kg","g","L","ml","pack"], STEP = {pcs:1,kg:.5,g:100,L:.5,ml:100,pack:1};
 const TYPES = ["Vegetables","Fruit","Dairy","Drinks","Grains","Spices","Snacks","Household","Other"];
 const SHELF = [["No expiry",""],["3 days",3],["1 week",7],["1 month",30],["6 months",180]];
-const key = new URLSearchParams(location.hash.slice(1)).get("k");
+const opened = new URLSearchParams(location.hash.slice(1)), key = opened.get("k");
 if (key) { localStorage.setItem("sara", key); history.replaceState(null, "", location.pathname); }
 let page = "inventory", toastTimer;
 for (const u of UNITS) $("unit").add(new Option(u));
@@ -72,18 +78,19 @@ for (const [label, days] of SHELF) $("shelf").add(new Option(label, days));
 
 function toast(text) { $("toast").textContent = text; $("toast").hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").hidden = true, 4000); }
 function show(next) {
+  if (next !== "talk") dropTalk();
   page = next;
-  for (const id of ["inventory","shopping","add","locked"]) $(id).hidden = id !== next;
-  $("nav").hidden = next === "locked";
+  for (const id of ["inventory","shopping","add","talk","locked"]) $(id).hidden = id !== next;
+  $("nav").hidden = $("talkOpen").hidden = next === "locked";
   for (const b of document.querySelectorAll("[data-page]")) b.setAttribute("aria-current", b.dataset.page === next);
   scrollTo(0, 0);
 }
-async function api(path, body) {
+async function api(path, body, wait = 15000) {
   const raw = body instanceof Uint8Array;
   let reply;
   try {
     reply = await fetch(path, { method: body ? "POST" : "GET", headers: { "X-Sara-Token": localStorage.getItem("sara") || "" },
-      body: raw ? body : body && JSON.stringify({ ...body, source: "phone" }), signal: AbortSignal.timeout(15000) });
+      body: raw ? body : body && JSON.stringify({ ...body, source: "phone" }), signal: AbortSignal.timeout(wait) });
   } catch { $("state").textContent = "Offline"; throw new Error("Can't reach SARA. Is this phone on the home Wi-Fi?"); }
   if (reply.status === 401) { show("locked"); throw new Error("This phone is not connected to SARA."); }
   const data = await reply.json();
@@ -172,11 +179,71 @@ $("form").onsubmit = guard(async e => {
     await refresh(); show("inventory"); toast(name + " added");
   } finally { $("save").disabled = false; }
 });
+// ---- Talk: record until tapped again, then send one WAV file ----
+const TALK_LIMIT = 15000;
+let turn = null;  // the command in progress; replaced or cleared to drop it
+function talkText(title, hint, button) { $("talkTitle").textContent = title; $("talkHint").textContent = hint; $("talkButton").textContent = button; $("talkButton").disabled = !button; if (!button) $("talkButton").textContent = "Please wait"; }
+function endTalk(t) { clearTimeout(t.timer); t.stream?.getTracks().forEach(track => track.stop()); if (turn === t) turn = null; }
+function dropTalk() { if (turn) endTalk(turn); }
+// 16-bit mono at 16 kHz: what speech models expect, and only 32 KB a second.
+async function toWav(blob) {
+  const context = new OfflineAudioContext(1, 1, 16000);
+  const sound = await context.decodeAudioData(await blob.arrayBuffer());
+  const mix = new OfflineAudioContext(1, Math.max(1, Math.ceil(sound.duration * 16000)), 16000), source = mix.createBufferSource();
+  source.buffer = sound; source.connect(mix.destination); source.start();
+  const samples = (await mix.startRendering()).getChannelData(0), wav = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const word = (at, s) => [...s].forEach((c, i) => wav.setUint8(at + i, c.charCodeAt(0)));
+  word(0, "RIFF"); wav.setUint32(4, 36 + samples.length * 2, true); word(8, "WAVEfmt "); wav.setUint32(16, 16, true);
+  wav.setUint16(20, 1, true); wav.setUint16(22, 1, true); wav.setUint32(24, 16000, true); wav.setUint32(28, 32000, true);
+  wav.setUint16(32, 2, true); wav.setUint16(34, 16, true); word(36, "data"); wav.setUint32(40, samples.length * 2, true);
+  samples.forEach((v, i) => wav.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 32767, true));
+  return [new Uint8Array(wav.buffer), sound.duration, samples.reduce((top, v) => Math.max(top, Math.abs(v)), 0)];
+}
+async function talk() {
+  if (turn) { if (turn.recorder?.state === "recording") turn.recorder.stop(); return; }
+  const t = turn = {};
+  $("heard").hidden = true;
+  try {
+    talkText("Starting the microphone", "Allow the microphone if Chrome asks.", "");
+    try { t.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+    catch (e) { throw new Error(e.name === "NotFoundError" ? "This phone has no microphone available." : "The microphone is blocked. Allow it in Chrome's settings for this page."); }
+    if (turn !== t) return endTalk(t);
+    const parts = [];
+    t.recorder = new MediaRecorder(t.stream);
+    const finished = new Promise(done => { t.recorder.onstop = done; });
+    t.recorder.ondataavailable = e => parts.push(e.data);
+    t.recorder.start();
+    t.timer = setTimeout(() => t.recorder.state === "recording" && t.recorder.stop(), TALK_LIMIT);
+    talkText("Listening. Speak now.", "Tap Done when you finish.", "Done");
+    await finished;
+    t.stream.getTracks().forEach(track => track.stop());
+    if (turn !== t) return;
+    talkText("Working it out", "Sending what you said to SARA.", "");
+    const [wav, seconds, peak] = await toWav(new Blob(parts, { type: t.recorder.mimeType }));
+    if (seconds < .5 || peak < .01) throw new Error("I didn't hear anything. Try again.");
+    const answer = await api("/voice", wav, 60000);
+    if (turn !== t) return;
+    if (!answer.text) throw new Error("I didn't catch that. Try again.");
+    $("said").textContent = answer.text; $("answer").textContent = answer.reply || "Done"; $("heard").hidden = false;
+    talkText("Talk to SARA", "", "Talk again");
+    refresh().catch(() => {});
+  } catch (e) { if (turn === t) talkText("That didn't work", e.message, "Try again"); }
+  finally { endTalk(t); }
+}
+$("talkOpen").onclick = () => {
+  if (!window.isSecureContext) {  // phones only allow the microphone on the HTTPS address
+    location.href = `https://${location.hostname}:8443/phone#k=${encodeURIComponent(localStorage.getItem("sara") || "")}&talk=1`;
+    return;
+  }
+  if (page !== "talk") { show("talk"); $("heard").hidden = true; talkText("Talk to SARA", "Try: add two litres of milk.", "Start"); }
+};
+$("talkButton").onclick = talk;
 $("byHand").onclick = () => fill({});
 $("cancel").onclick = () => show("inventory");
 for (const b of document.querySelectorAll("[data-page]")) b.onclick = guard(async () => { show(b.dataset.page); await refresh(); });
-document.onvisibilitychange = guard(async () => { if (!document.hidden && page !== "locked") await refresh(); });
+document.onvisibilitychange = guard(async () => { if (document.hidden) dropTalk(); if (page === "talk" && document.hidden) talkText("Talk to SARA", "", "Start"); if (!document.hidden && page !== "locked") await refresh(); });
 show("inventory"); guard(refresh)();
+if (opened.get("talk")) $("talkOpen").click();
 setInterval(() => { if (!document.hidden && (page === "inventory" || page === "shopping")) refresh().catch(() => {}); }, 15000);
 </script>
 </body>

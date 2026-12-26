@@ -16,6 +16,7 @@ done
 apt-get update
 apt-get install -y docker.io docker-compose
 systemctl enable --now docker
+host/setup.sh
 docker compose version >/dev/null 2>&1 && compose="docker compose" || compose="docker-compose"
 $compose build
 $compose up -d

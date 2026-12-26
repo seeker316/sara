@@ -55,7 +55,44 @@ To change the camera software later, edit `camera/sara_cam/sara_cam.ino` and run
 The Pi's `~/sara/.env` also needs these two lines. The token is required.
 
     SARA_TOKEN=<a long random secret>
-    SARA_PHONE_URL=http://<the Pi's Wi-Fi address>:8080/phone
+    SARA_PHONE_URL=https://<the Pi's Wi-Fi address>:8443/phone
 
 On SARA's screen, open Status, tap "Connect a phone" and scan the code. Reserve the Pi's
-Wi-Fi address in the router. Traffic is not encrypted, so never open port 8080 to the internet.
+Wi-Fi address in the router. The HTTPS certificate is home-made, so Chrome warns
+once: tap Advanced, then Proceed. Never open ports 8080 or 8443 to the internet.
+
+## Wi-Fi, speaker and microphone
+
+`host/` holds a small service that runs on the Pi itself, outside Docker. The screen uses it
+under Status > Wi-Fi and Status > Speaker and mic. `update.sh` installs it.
+Its messages: `journalctl -u sara-host -u bluealsa -f`
+
+To change the router's Wi-Fi password without losing the camera:
+1. In Status > Wi-Fi, tap "New password", type the new one, and tap "Save on the camera".
+2. Change it in the router.
+3. On the same page, type it again and tap "Connect SARA".
+
+## Camera log
+
+`camera/logs.sh` shows the camera's log over Wi-Fi. The camera tries the saved Wi-Fi first, then
+the one built in from `secrets.h`. `CAMERA_IP` in `secrets.h` gives it a fixed address.
+
+## Talk
+
+Talk records one command (15 seconds at most) on the screen's microphone or on a phone and sends it
+through the Pi's API to the Jetson backend. The Pi's `~/sara/.env` needs:
+
+    SARA_BACKEND_URL=http://<Jetson address>:8000
+    SARA_BACKEND_TOKEN=<the backend's SARA_API_TOKEN>
+
+The backend must answer this request within 45 seconds:
+
+    POST /voice
+    X-Sara-Token: <key>
+    Content-Type: audio/wav        16-bit mono; 16000 Hz from phones and USB microphones,
+                                   8000 Hz from a Bluetooth speaker
+
+    200 {"text": "add two litres of milk", "reply": "Added 2 L of milk."}
+
+`text` is what was said (empty if nothing was understood). `reply` is what SARA shows.
+Recordings are never written to disk on the Pi.

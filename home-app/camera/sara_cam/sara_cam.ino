@@ -2,19 +2,23 @@
 //   GET  /capture        a fresh 1600x1200 JPEG photo
 //   GET  /status         signal strength, uptime, light and software version
 //   POST /light?on=1     bright LED on (0 = off); it goes off by itself when unused
+//   GET  /log?from=0     recent log text; the X-Log-Next header is the next "from"
+//   POST /wifi           save a second Wi-Fi: name on line 1, password on line 2 (empty = forget)
 //   POST /update         new software over Wi-Fi (the body is the .bin file)
 //   GET  :81/stream      live 640x480 video as a multipart JPEG stream
 //                        (?size=svga for 800x600, which suits barcodes best;
 //                        ?size=sxga for 1280x1024, the sharpest and slowest)
 // Every request must send the header X-Sara-Token.
+#include <stdarg.h>
 #include <WiFi.h>
+#include <Preferences.h>
 #include <Update.h>
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include "esp_timer.h"
 #include "secrets.h"
 
-#define VERSION "5"
+#define VERSION "8"
 const int LIGHT = 4, RED_LED = 33;         // the red LED is on when its pin is LOW
 const uint32_t LIGHT_LIMIT_MS = 60000;     // the bright LED gets hot
 const uint32_t FRAME_MS = 100;             // at most 10 live frames a second
@@ -23,6 +27,70 @@ SemaphoreHandle_t cameraLock;
 volatile bool lightOn = false, restartSoon = false;
 volatile uint32_t lightUsed = 0;
 framesize_t photoSize = FRAMESIZE_UXGA;
+const uint32_t WIFI_TRY_MS = 20000;        // then try the other saved network
+
+// The newest log text, kept in memory for GET /log. It is lost at a restart.
+char logText[4096];
+uint32_t logEnd = 0;  // bytes written since the start
+SemaphoreHandle_t logLock;
+volatile int wifiReason = 0;
+
+void note(const char *format, ...) {
+  char line[200];
+  int n = snprintf(line, sizeof(line), "[%lu.%lu] ", millis() / 1000, millis() / 100 % 10);
+  va_list args;
+  va_start(args, format);
+  vsnprintf(line + n, sizeof(line) - n - 1, format, args);
+  va_end(args);
+  strcat(line, "\n");
+  Serial.print(line);
+  xSemaphoreTake(logLock, portMAX_DELAY);
+  for (char *c = line; *c; c++) logText[logEnd++ % sizeof(logText)] = *c;
+  xSemaphoreGive(logLock);
+}
+
+// Survives restarts but not a power cut, so the log can show restarts that nobody saw.
+RTC_NOINIT_ATTR uint32_t historyMark, restarts;
+RTC_NOINIT_ATTR uint8_t history[8];
+RTC_NOINIT_ATTR uint8_t reached;  // how far the last start got: 1 begun, 2 camera on, 3 joining, 4 online
+
+void noteRestart() {
+  if (historyMark != 0x5A2A0001) {
+    historyMark = 0x5A2A0001;
+    restarts = 0;
+    reached = 0;
+    memset(history, 0, sizeof(history));
+  }
+  int reason = esp_reset_reason();
+  memmove(history + 1, history, sizeof(history) - 1);
+  history[0] = reason;
+  // Reasons: 1 power on, 3 software restart, 4 crash, 5-7 stuck, 9 power dipped too low.
+  note("SARA camera starting, version " VERSION ", restart reason %d", reason);
+  note("Restart %lu since power on. Reasons, newest first: %d %d %d %d %d %d %d %d. Last start got to step %d",
+       restarts++, history[0], history[1], history[2], history[3], history[4], history[5], history[6],
+       history[7], reached);
+  reached = 1;
+}
+
+// The saved network is tried first, then the one built in from secrets.h.
+String savedName, savedPassword;
+bool useSaved = false;
+
+void loadWifi() {
+  Preferences store;
+  store.begin("wifi", true);  // read only
+  savedName = store.getString("name", "");
+  savedPassword = store.getString("password", "");
+  store.end();
+}
+
+void joinWifi() {
+  if (savedName.isEmpty()) useSaved = false;
+  note("Joining Wi-Fi: %s network", useSaved ? "saved" : "built-in");
+  if (millis() > WIFI_TRY_MS) WiFi.disconnect();  // nothing to leave at the start
+  if (useSaved) WiFi.begin(savedName.c_str(), savedPassword.c_str());
+  else WiFi.begin(WIFI_NAME, WIFI_PASSWORD);
+}
 
 void setLight(bool on) {
   lightOn = on;
@@ -86,6 +154,7 @@ esp_err_t capture(httpd_req_t *req) {
     result = httpd_resp_send(req, (const char *)photo->buf, photo->len);
     esp_camera_fb_return(photo);
   } else {
+    note("Photo failed: the camera returned nothing");
     result = fail(req, "The camera did not return a photo");
   }
   setSize(before);
@@ -106,6 +175,8 @@ esp_err_t stream(httpd_req_t *req) {
   httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
   esp_err_t result = ESP_OK;
   int misses = 0;
+  uint32_t sent = 0, opened = millis();
+  note("Video started, %u wide", (unsigned)width);
   while (result == ESP_OK && misses < 20 && !restartSoon) {
     uint32_t started = millis();
     if (!xSemaphoreTake(cameraLock, pdMS_TO_TICKS(5000))) break;
@@ -120,6 +191,7 @@ esp_err_t stream(httpd_req_t *req) {
       result = httpd_resp_send_chunk(req, head, n);
       if (result == ESP_OK) result = httpd_resp_send_chunk(req, (const char *)frame->buf, frame->len);
       if (result == ESP_OK) result = httpd_resp_send_chunk(req, "\r\n", 2);
+      if (result == ESP_OK) sent++;
     } else {
       misses++;
     }
@@ -133,6 +205,8 @@ esp_err_t stream(httpd_req_t *req) {
     setSize(photoSize);
     xSemaphoreGive(cameraLock);
   }
+  uint32_t ran = max(1UL, (millis() - opened) / 1000);
+  note("Video ended after %lu s, %lu frames, %lu missed at the end", ran, sent, (uint32_t)misses);
   return ESP_FAIL;  // closes the connection
 }
 
@@ -142,16 +216,64 @@ esp_err_t light(httpd_req_t *req) {
   httpd_req_get_url_query_str(req, query, sizeof(query));
   httpd_query_key_value(query, "on", value, sizeof(value));
   setLight(strcmp(value, "1") == 0);
+  note("Light %s", lightOn ? "on" : "off");
   return httpd_resp_sendstr(req, lightOn ? "on" : "off");
 }
 
 esp_err_t status(httpd_req_t *req) {
   if (!allowed(req)) return ESP_OK;
-  char text[120];
-  snprintf(text, sizeof(text), "{\"version\":\"%s\",\"signal_dbm\":%d,\"uptime_s\":%lu,\"light\":%s}",
-           VERSION, WiFi.RSSI(), millis() / 1000, lightOn ? "true" : "false");
+  char text[200];
+  snprintf(text, sizeof(text), "{\"version\":\"%s\",\"signal_dbm\":%d,\"uptime_s\":%lu,\"light\":%s,\"saved_wifi\":%s}",
+           VERSION, WiFi.RSSI(), millis() / 1000, lightOn ? "true" : "false", savedName.isEmpty() ? "false" : "true");
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_sendstr(req, text);
+}
+
+esp_err_t readLog(httpd_req_t *req) {
+  if (!allowed(req)) return ESP_OK;
+  char query[24] = "", from[12] = "0";
+  httpd_req_get_url_query_str(req, query, sizeof(query));
+  httpd_query_key_value(query, "from", from, sizeof(from));
+  static char copy[sizeof(logText)];  // this server handles one request at a time
+  xSemaphoreTake(logLock, portMAX_DELAY);
+  uint32_t end = logEnd, start = strtoul(from, NULL, 10);
+  if (start > end) start = 0;  // the camera restarted since the last read
+  if (end - start > sizeof(logText)) start = end - sizeof(logText);
+  for (uint32_t i = start; i < end; i++) copy[i - start] = logText[i % sizeof(logText)];
+  xSemaphoreGive(logLock);
+  char next[12];
+  snprintf(next, sizeof(next), "%lu", end);
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_set_hdr(req, "X-Log-Next", next);
+  return httpd_resp_send(req, copy, end - start);
+}
+
+// Only saves it. The camera stays where it is, and tries the saved network when it next has to join.
+esp_err_t saveWifi(httpd_req_t *req) {
+  if (!allowed(req)) return ESP_OK;
+  char body[128] = "";
+  if (req->content_len >= sizeof(body)) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Too long");
+  size_t got = 0;
+  while (got < req->content_len) {
+    int n = httpd_req_recv(req, body + got, req->content_len - got);
+    if (n <= 0) return ESP_FAIL;
+    got += n;
+  }
+  char *line = strchr(body, '\n');
+  if (line) *line = 0;
+  const char *password = line ? line + 1 : "";
+  size_t name = strlen(body), secret = strlen(password);
+  if (name > 32 || (name && secret && (secret < 8 || secret > 63)) || (!name && secret))
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Wrong name or password length");
+  Preferences store;
+  bool ok = store.begin("wifi", false);
+  if (ok && name) ok = store.putString("name", body) == name && store.putString("password", password) == secret;
+  else if (ok) store.clear();
+  store.end();
+  if (!ok) return fail(req, "Could not save it");
+  loadWifi();
+  note(name ? "A second Wi-Fi was saved" : "The saved Wi-Fi was forgotten");
+  return httpd_resp_sendstr(req, "saved");
 }
 
 esp_err_t update(httpd_req_t *req) {
@@ -170,6 +292,7 @@ esp_err_t update(httpd_req_t *req) {
     left -= n;
   }
   if (!Update.end()) return fail(req, "The file is damaged");
+  note("New software received");
   httpd_resp_sendstr(req, "Updated, restarting");
   restartSoon = true;
   return ESP_OK;
@@ -187,7 +310,7 @@ bool startCamera() {
   c.ledc_channel = LEDC_CHANNEL_0;
   c.pixel_format = PIXFORMAT_JPEG;
   bool memory = psramFound();
-  Serial.printf("Extra memory (PSRAM): %s\n", memory ? "yes" : "no");
+  note("Extra memory (PSRAM): %s", memory ? "yes" : "no");
   photoSize = memory ? FRAMESIZE_UXGA : FRAMESIZE_SVGA;
   c.frame_size = photoSize;  // buffers are sized for this, the largest we use
   c.fb_location = memory ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
@@ -195,7 +318,7 @@ bool startCamera() {
   c.grab_mode = memory ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
   c.jpeg_quality = 12;
   esp_err_t error = esp_camera_init(&c);
-  if (error != ESP_OK) Serial.printf("Camera failed: 0x%x\n", error);
+  if (error != ESP_OK) note("Camera failed: 0x%x", error);
   return error == ESP_OK;
 }
 
@@ -210,12 +333,15 @@ void serve(httpd_handle_t server, const char *path, httpd_method_t method, esp_e
 void startServers() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.stack_size = 8192;
+  config.max_uri_handlers = 10;
   config.lru_purge_enable = true;
   httpd_handle_t control = NULL, video = NULL;
   if (httpd_start(&control, &config) == ESP_OK) {
     serve(control, "/capture", HTTP_GET, capture);
     serve(control, "/status", HTTP_GET, status);
     serve(control, "/light", HTTP_POST, light);
+    serve(control, "/log", HTTP_GET, readLog);
+    serve(control, "/wifi", HTTP_POST, saveWifi);
     serve(control, "/update", HTTP_POST, update);
   }
   // Video has its own server, so photos and the light keep working during live view.
@@ -226,7 +352,9 @@ void startServers() {
 
 void setup() {
   Serial.begin(115200);
-  Serial.println("\nSARA camera starting, version " VERSION);
+  logLock = xSemaphoreCreateMutex();
+  noteRestart();
+  loadWifi();  // before the camera starts: reading flash while it runs can crash the chip
   cameraLock = xSemaphoreCreateMutex();
   bool ok = startCamera();
   pinMode(LIGHT, OUTPUT);
@@ -237,25 +365,40 @@ void setup() {
     delay(5000);
     ESP.restart();
   }
-  Serial.println("Camera ready");
+  reached = 2;
+  note("Camera ready");
   WiFi.mode(WIFI_STA);
   WiFi.setHostname("sara-cam");
   WiFi.setSleep(false);
-  WiFi.begin(WIFI_NAME, WIFI_PASSWORD);
+#ifdef CAMERA_IP  // a fixed address, outside the range the router hands out
+  WiFi.config(IPAddress(CAMERA_IP), IPAddress(ROUTER_IP), IPAddress(255, 255, 255, 0));
+#endif
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) { wifiReason = info.wifi_sta_disconnected.reason; },
+               ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  useSaved = true;
+  reached = 3;
+  joinWifi();
   startServers();
 }
 
 void loop() {
   static bool online = false;
-  static uint32_t lostAt = 0;
+  static uint32_t lostAt = 0, triedAt = 0;
   bool now = WiFi.status() == WL_CONNECTED;
-  if (now && !online) Serial.println("Wi-Fi connected, address " + WiFi.localIP().toString());
-  if (!now && online) Serial.println("Wi-Fi lost, reconnecting");
-  if (now) lostAt = millis();
+  if (now) reached = 4;
+  if (now && !online) note("Wi-Fi connected, address %s, signal %d", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  if (!now && online) note("Wi-Fi lost, reason %d", wifiReason);
+  if (now) lostAt = triedAt = millis();
+  if (!now && millis() - triedAt > WIFI_TRY_MS) {
+    note("No Wi-Fi yet, reason %d", wifiReason);
+    useSaved = !useSaved;
+    joinWifi();
+    triedAt = millis();
+  }
   online = now;
   digitalWrite(RED_LED, now ? HIGH : LOW);  // red light means no Wi-Fi
   if (lightOn && millis() - lightUsed > LIGHT_LIMIT_MS) setLight(false);
-  if (restartSoon || millis() - lostAt > 60000) {
+  if (restartSoon || millis() - lostAt > 100000) {
     delay(1000);
     ESP.restart();
   }
