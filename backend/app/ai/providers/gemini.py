@@ -1,0 +1,76 @@
+"""Google Gemini, through the official google-genai SDK.
+
+models.yaml options:
+  structured: true      # enforce the JSON Schema (response_json_schema); false = JSON mode only
+  temperature: 0
+  max_output_tokens: 8192
+  retries: 3            # extra attempts on 429 / 5xx / network errors (waits 2, 4, 8 s)
+"""
+
+import time
+from typing import Any, Optional
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+
+from app.ai.base import ImageInput, Provider, ProviderError, RawResponse, Usage
+
+_OK_FINISH = {"STOP", "FINISH_REASON_UNSPECIFIED", None}
+_RETRY_CODES = {429, 500, 502, 503, 504}
+
+
+class GeminiProvider(Provider):
+    sleep = staticmethod(time.sleep)  # replaced in tests
+
+    def __init__(self, spec, api_key: Optional[str], http_client: Any = None):
+        super().__init__(spec, api_key, http_client)
+        self.client = http_client or genai.Client(api_key=api_key)
+
+    def _call(self, contents: list[Any], config: dict[str, Any]) -> Any:
+        retries = int(self.options.get("retries", 3))
+        for attempt in range(retries + 1):
+            last = attempt == retries
+            try:
+                return self.client.models.generate_content(
+                    model=self.spec.model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**config),
+                )
+            except genai_errors.APIError as exc:
+                if exc.code not in _RETRY_CODES or last:
+                    raise ProviderError(f"Gemini error {exc.code}: {exc.message}") from exc
+            except Exception as exc:  # network problems surface as httpx errors
+                if last:
+                    raise ProviderError(f"Gemini request failed: {exc}") from exc
+            self.sleep(2 ** (attempt + 1))
+        raise AssertionError("unreachable")
+
+    def generate(self, prompt: str, images: list[ImageInput], schema: dict) -> RawResponse:
+        config: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "temperature": self.options.get("temperature", 0),
+        }
+        if self.options.get("structured", True):
+            config["response_json_schema"] = schema
+        if "max_output_tokens" in self.options:
+            config["max_output_tokens"] = self.options["max_output_tokens"]
+
+        contents: list[Any] = [types.Part.from_bytes(data=img.data, mime_type=img.mime_type) for img in images]
+        contents.append(prompt)
+        response = self._call(contents, config)
+
+        finish = None
+        if response.candidates:
+            reason = response.candidates[0].finish_reason
+            finish = getattr(reason, "value", reason)
+        usage = Usage()
+        meta = response.usage_metadata
+        if meta is not None:
+            usage = Usage(
+                input_tokens=meta.prompt_token_count or 0,
+                output_tokens=(meta.candidates_token_count or 0) + (meta.thoughts_token_count or 0),
+            )
+        text = response.text or ""
+        return RawResponse(text=text, usage=usage, stop_reason=finish,
+                           ok=finish in _OK_FINISH and bool(text))

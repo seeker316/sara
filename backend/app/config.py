@@ -1,17 +1,28 @@
 """Runtime settings, read from environment variables prefixed with SARA_ (or a .env file)."""
 
+import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Optional
 
+from dotenv import dotenv_values
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ENV_FILES = (".env", "../.env")
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="SARA_",
-        env_file=(".env", "../.env"),
+        env_file=ENV_FILES,
         extra="ignore",
     )
+
+    # AI model registry. If unset: models.yaml, else models.example.yaml (here or one folder up).
+    models_file: Optional[Path] = None
+    # Photos are shrunk to this longest side before being sent to an AI model.
+    ai_image_max_side: int = 2000
+    ai_max_upload_mb: int = 20
 
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data
@@ -43,7 +54,29 @@ class Settings(BaseSettings):
         ):
             folder.mkdir(parents=True, exist_ok=True)
 
+    def resolve_models_file(self) -> Path:
+        if self.models_file is not None:
+            return self.models_file
+        for candidate in ("models.yaml", "../models.yaml", "models.example.yaml", "../models.example.yaml"):
+            path = Path(candidate)
+            if path.is_file():
+                return path
+        raise FileNotFoundError("No models.yaml or models.example.yaml found; set SARA_MODELS_FILE")
+
 
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def get_secret(name: str) -> Optional[str]:
+    """Read a secret (e.g. GEMINI_API_KEY) from the environment, then from .env files."""
+    value = os.environ.get(name)
+    if value:
+        return value
+    for env_file in ENV_FILES:
+        if Path(env_file).is_file():
+            value = dotenv_values(env_file).get(name)
+            if value:
+                return value
+    return None

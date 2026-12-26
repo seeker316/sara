@@ -21,3 +21,6 @@ dist/
 # local secrets kept in the project folder
 token.txt
 *.token
+
+# test photos (private, never committed)
+test_images/
