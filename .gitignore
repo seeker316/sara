@@ -1,0 +1,23 @@
+# secrets and local config
+.env
+models.yaml
+
+# SARA data: databases, photos, training archive
+data/
+*.db
+*.db-wal
+*.db-shm
+backend/eval/labelled/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# local secrets kept in the project folder
+token.txt
+*.token
