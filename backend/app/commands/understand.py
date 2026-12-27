@@ -17,7 +17,7 @@ from app.ai.base import Provider
 from app.ai.extract import ModelCall, prompt_template, run_structured
 from app.ai.schema import CATEGORIES
 from app.db.models import Person, Product, ShoppingItem
-from app.inventory.service import inventory_summary, stock_by_owner
+from app.inventory.service import inventory_summary, shopping_label, stock_by_owner
 from app.inventory.units import format_quantity
 
 MAX_OTHER_PRODUCTS = 150  # known products not in stock that the model is shown, newest first
@@ -39,6 +39,8 @@ class ActionKind(str, Enum):
     set_warning = "set_warning"
     add_person = "add_person"
     ask_low = "ask_low"
+    set_voice = "set_voice"
+    set_model = "set_model"
     undo = "undo"
     confirm = "confirm"
     cancel = "cancel"
@@ -59,13 +61,21 @@ class Action(BaseModel):
     note: Optional[str] = None
     person: Optional[str] = None  # whose it is or who it's for: a name, or "me" for the speaker
     period_days: Optional[float] = None  # set_routine: amount is used every this many days; set_warning: days
-    personal: Optional[bool] = None  # set_personal: true = each person has their own, false = shared
+    personal: Optional[bool] = None  # set_personal: true = each person has their own, false = shared;
+    # add_stock: true = just theirs ("for me" and yes, it is mine), false = for everyone
+    use_for: Optional[str] = None  # set_model: commands, listening or photos
 
     @field_validator("category")
     @classmethod
     def _known_category(cls, value: Optional[str]) -> Optional[str]:
         value = (value or "").strip().lower()
         return value if value in CATEGORIES else None
+
+    @field_validator("use_for")
+    @classmethod
+    def _known_use(cls, value: Optional[str]) -> Optional[str]:
+        value = (value or "").strip().lower()
+        return value if value in ("commands", "listening", "photos") else None
 
     @field_validator("name", "brand", "unit", "pack_unit", "note", "person")
     @classmethod
@@ -101,9 +111,10 @@ ACTIONS_SCHEMA: dict = {
             "person": _nullable("string"),
             "period_days": _nullable("number"),
             "personal": _nullable("boolean"),
+            "use_for": _nullable("string"),
         },
         "required": ["kind", "product_id", "name", "brand", "amount", "unit", "fraction", "pack_size", "pack_unit",
-                     "category", "note", "person", "period_days", "personal"],
+                     "category", "note", "person", "period_days", "personal", "use_for"],
         "additionalProperties": False,
     }}},
     "required": ["actions"],
@@ -145,7 +156,7 @@ def describe_household(session: Session) -> dict[str, str]:
                       + (" (personal)" if product.personal else ""))
         if len(others) >= MAX_OTHER_PRODUCTS:
             break
-    shopping = [entry.name + (f" ({entry.quantity_note})" if entry.quantity_note else "")
+    shopping = [shopping_label(entry, session.get(Person, entry.for_id) if entry.for_id is not None else None)
                 for entry in session.exec(select(ShoppingItem).where(col(ShoppingItem.done_at).is_(None))
                                           .order_by(ShoppingItem.created_at)).all()]
     return {"stock": "\n".join(stock) or "(nothing)", "products": "\n".join(others) or "(none)",
@@ -154,7 +165,8 @@ def describe_household(session: Session) -> dict[str, str]:
 
 def build_command_prompt(text: str, english: Optional[str], household: dict[str, str],
                          today: Optional[date] = None, waiting: Optional[str] = None,
-                         speaker: Optional[str] = None, earlier: Optional[tuple[str, str]] = None) -> str:
+                         speaker: Optional[str] = None, earlier: Optional[tuple[str, str]] = None,
+                         switchable: str = "(none)") -> str:
     """`waiting`: the question SARA asked and is waiting on ("Add 2 L of Milk? Say yes or no.").
     `earlier`: a request that SARA had to ask back about, and its question ("bought soap",
     "Whose Dove Soap is it?"), so "Raj's" can finish it."""
@@ -167,15 +179,16 @@ def build_command_prompt(text: str, english: Optional[str], household: dict[str,
                         "with this answer. If it is a new request instead, ignore the earlier one.\n")
     return prompt_template("command.md").format(
         today=(today or date.today()).strftime("%A %d %B %Y"), text=text, english=english_line,
-        waiting=waiting_line, categories=", ".join(CATEGORIES), speaker=speaker or "not known",
+        waiting=waiting_line, categories=", ".join(CATEGORIES), speaker=speaker or "not known", switchable=switchable,
         schema=json.dumps(ACTIONS_SCHEMA, separators=(",", ":")), **household)
 
 
 def understand(provider: Provider, session: Session, text: str, english: Optional[str] = None,
                waiting: Optional[str] = None, speaker: Optional[str] = None,
-               earlier: Optional[tuple[str, str]] = None) -> tuple[list[Action], ModelCall]:
-    """The actions a command asks for (text only, no audio)."""
+               earlier: Optional[tuple[str, str]] = None, switchable: str = "(none)") -> tuple[list[Action], ModelCall]:
+    """The actions a command asks for (text only, no audio). `switchable`: the voices and models
+    that can be chosen, as text for the prompt."""
     prompt = build_command_prompt(text, english, describe_household(session), waiting=waiting, speaker=speaker,
-                                  earlier=earlier)
+                                  earlier=earlier, switchable=switchable)
     result, call = run_structured(provider, [], prompt, ACTIONS_SCHEMA, Understood)
     return result.actions, call

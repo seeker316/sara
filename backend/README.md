@@ -129,6 +129,39 @@ SARA works out when each thing runs out, without writing anything in the backgro
   with `/voice` and `/voice/text`, e.g. from a phone that belongs to one person. Then "my soap"
   is theirs. When it isn't clear whose something is, SARA asks ("Whose Dove Soap is it?") and
   the next answer ("Raj's", "mera") finishes the request.
+- **"For me" on something shared.** "Add a juice for me" when juice is shared (or new) asks
+  "Juice is shared by everyone. Should it be just yours?": yes makes it personal and yours, no
+  adds it to the shared stock, "cancel" drops it. The reply's `yes_means` and `no_means` say what
+  the HMI's ✓ and ✗ do (`POST /voice/{id}/cancel?drop=true` cancels).
+- **The shopping list** is one list; each entry can be for someone (`for_id`, "Juice (for
+  Prateek)", shown in `label`). A personal product can be on it once per person, and buying
+  someone's ticks off only their entry.
+- **People** can be renamed (`PATCH /people/{id}`) and deleted (`DELETE /people/{id}`,
+  `?give_to=` hands their stock to someone else). These should need a login later.
+
+The HMI side of all this is in [docs/hmi-people-and-stock.md](../docs/hmi-people-and-stock.md).
+
+## Speech and switching
+
+Every reply can be spoken. Each answer from `/voice`, `/voice/text` and the confirm and cancel
+buttons has a `speech_url`: `GET` it for a WAV of the reply, in the voice in use. It is made on
+the Jetson as soon as the reply is ready, so it is usually waiting by the time the HMI asks.
+`POST /speak` with `{"text": "..."}` speaks anything else. Units are read as words ("2 L" is
+"2 litres", "₹45/kg" is "45 rupees per kilogram").
+
+- **Voices** are listed in `models.yaml` under `voices:` (`GET /voices`). Engines: `piper`
+  (local, on the Jetson, about 3× faster than real time there) and `openai_speech` (any
+  OpenAI-compatible `/audio/speech` API). Without a `voices:` section there is one voice,
+  `sara` (Piper, en_US-lessac-medium). Piper voice files go in `data/voices` (on the Jetson,
+  `/srv/sara/config/voices`): `python -m piper_tts.download_voices --download-dir <folder>
+  en_US-lessac-medium hi_IN-priyamvada-medium`.
+- **Switching.** The voice and the models for commands, listening and photos can be changed
+  while SARA runs: `GET /settings` shows each choice, where it comes from (`set`, `env` or
+  `default`) and the options; `PUT /settings` with `{"voice": "sara-hindi"}` or
+  `{"command_model": null}` (back to the .env choice) changes them. By voice: "switch to the
+  Hindi voice", "use the fast model for photos". Undo works for both.
+- Spoken replies are kept in `data/speech` up to `SARA_SPEECH_CACHE_MB` (50 MB), so the same
+  reply isn't made twice.
 
 ## Try grocery photos from the terminal
 

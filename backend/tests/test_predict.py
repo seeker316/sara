@@ -205,7 +205,7 @@ def test_people_and_personal_products_by_voice(client, fake_ai):
     assert say(client, fake_ai, act("finished", "soap", person="raj")) == \
         "Marked Raj's Dove Soap as finished. Added it to the shopping list."
     [entry] = client.get("/shopping").json()
-    assert entry["quantity_note"] == "for Raj"
+    assert (entry["for_name"], entry["label"]) == ("Raj", "Dove Soap (for Raj)")
     assert ask(client, fake_ai, act("use", "soap", amount=1, unit="pcs", person="Amit"))["reply"] == \
         'I don\'t know Amit yet. Say "add Amit" first.'
     assert ask(client, fake_ai, act("use", "soap", amount=1, unit="pcs", person="me"))["reply"] == \

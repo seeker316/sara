@@ -1,11 +1,35 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlmodel import Session, select
+"""The household. Renaming and deleting someone are open to anyone with the API token for now;
+they should need a login later (planned with the rest of the security work)."""
 
-from app.api.schemas import PersonCreate, PersonRead
-from app.db.models import Person
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, update
+from sqlmodel import Session, SQLModel, col, select
+
+from app.api.schemas import PersonCreate, PersonDeleted, PersonRead
+from app.db.models import Person, Routine, ShoppingItem, StockLot
 from app.db.session import get_session
 
 router = APIRouter(prefix="/people", tags=["people"])
+
+
+def _get(session: Session, person_id: int) -> Person:
+    person = session.get(Person, person_id)
+    if person is None:
+        raise HTTPException(404, "Person not found")
+    return person
+
+
+def _clean(name: str) -> str:
+    return " ".join(name.split())
+
+
+def _taken(session: Session, name: str, but: int | None = None) -> bool:
+    query = select(Person).where(func.lower(Person.name) == name.lower())
+    if but is not None:
+        query = query.where(Person.id != but)
+    return session.exec(query).first() is not None
 
 
 @router.get("", response_model=list[PersonRead])
@@ -15,11 +39,60 @@ def list_people(session: Session = Depends(get_session)):
 
 @router.post("", response_model=PersonRead, status_code=201)
 def create_person(body: PersonCreate, session: Session = Depends(get_session)):
-    name = body.name.strip()
-    if session.exec(select(Person).where(Person.name == name)).first():
+    name = _clean(body.name)
+    if _taken(session, name):
         raise HTTPException(409, f"'{name}' already exists")
     person = Person(name=name)
     session.add(person)
     session.commit()
     session.refresh(person)
     return person
+
+
+@router.patch("/{person_id}", response_model=PersonRead)
+def rename_person(person_id: int, body: PersonCreate, session: Session = Depends(get_session)):
+    """Rename someone. Everything of theirs follows (it is stored by id, not by name)."""
+    person = _get(session, person_id)
+    name = _clean(body.name)
+    if _taken(session, name, but=person.id):
+        raise HTTPException(409, f"'{name}' already exists")
+    person.name = name
+    session.add(person)
+    session.commit()
+    session.refresh(person)
+    return person
+
+
+@router.delete("/{person_id}", response_model=PersonDeleted)
+def delete_person(person_id: int, give_to: Optional[int] = Query(None, description="Give their personal "
+                                                                   "stock to this person instead of nobody"),
+                  session: Session = Depends(get_session)):
+    """Remove someone from the household. Their personal stock stays, belonging to nobody (say or
+    set whose it is) or to `give_to`; their routines go, their shopping-list entries become
+    everyone's, and their name is taken off the history (who bought, used or said what). Can't be
+    undone."""
+    person = _get(session, person_id)
+    if give_to is not None and (give_to == person.id or session.get(Person, give_to) is None):
+        raise HTTPException(422, "give_to must be someone else in the household")
+    stock = session.exec(select(func.count()).select_from(StockLot).where(
+        StockLot.owner_id == person.id, col(StockLot.finished_at).is_(None))).one()
+    routines = session.exec(select(Routine).where(Routine.person_id == person.id)).all()
+    entries = session.exec(select(func.count()).select_from(ShoppingItem).where(
+        ShoppingItem.for_id == person.id, col(ShoppingItem.done_at).is_(None))).one()
+    for routine in routines:
+        session.delete(routine)
+    if give_to is not None:
+        session.execute(update(StockLot).where(StockLot.owner_id == person.id).values(owner_id=give_to))
+    session.flush()
+    # every other reference to them (owner, who did it, whose it is) becomes empty
+    for table in SQLModel.metadata.sorted_tables:
+        for fk in table.foreign_keys:
+            if fk.column.table.name == "person" and table.name != "routine":
+                session.execute(update(table).where(fk.parent == person.id).values({fk.parent.name: None}))
+    heir = session.get(Person, give_to) if give_to is not None else None
+    deleted = PersonDeleted(deleted=person.name, stock_lots=stock, given_to=heir.name if heir else None,
+                            routines_removed=len(routines),
+                            list_entries_for_everyone=entries)
+    session.delete(person)
+    session.commit()
+    return deleted

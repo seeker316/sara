@@ -9,13 +9,14 @@ from sqlmodel import Session
 
 from app import __version__
 from app.api import (ai, camera, drafts, intake, inventory, people, predict, products, purchases, shopping,
-                     stores, voice)
+                     speech, stores, voice)
 from app.api.auth import require_token
 from app.config import get_settings
 from app.db.migrate import upgrade
 from app.db.session import get_engine
 from app.inventory.service import StockError
 from app.inventory.units import UnitError
+from app.speech.base import SpeechError
 
 
 def _show_sara_logs() -> None:
@@ -47,6 +48,11 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="SARA backend", version=__version__, lifespan=lifespan)
 
 
+@app.exception_handler(SpeechError)
+async def _speech_error(_request: Request, exc: SpeechError):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
 @app.exception_handler(UnitError)
 @app.exception_handler(StockError)
 async def _value_error(_request: Request, exc: ValueError):
@@ -60,5 +66,5 @@ def health():
 
 # Everything except /health needs the token (when one is configured).
 for module in (people, stores, products, inventory, shopping, drafts, purchases, predict, camera, ai, intake,
-               voice):
+               voice, speech):
     app.include_router(module.router, dependencies=[Depends(require_token)])

@@ -33,6 +33,11 @@ Actions (one for each thing asked; several when several things were asked):
 - add_person: someone new in the household ("add Raj", "Raj lives here too"): person = the name.
 - ask_low: what is running low or needs buying soon ("what's running out?", "kya khatam hone
   wala hai?"). "When will the rice run out?" is ask_stock for rice.
+- set_voice: switch SARA's voice ("switch to the Hindi voice", "talk in the other voice"):
+  name = the voice id from the list below.
+- set_model: switch the AI model ("use Claude for commands", "use the fast model to read
+  photos"): name = the model id from the list below; use_for = commands (understanding what is
+  said; the default), listening (turning speech into text) or photos.
 - undo: undo the last change ("undo", "that was wrong").
 - confirm / cancel: only to answer SARA's question below (yes / no).
 - unclear: not something SARA can do, or you can't tell what was meant.
@@ -58,7 +63,11 @@ Rules:
 8. person: whose it is or who it is for, only when said: a name from the people below ("Raj's
    soap", "soap for Raj", "Raj ka sabun"), or "me" when the speaker means themselves ("my soap",
    "mine", "mera"). Who bought something doesn't make it theirs. For add_person, the new name.
-9. Set the fields that don't apply to null.
+   For add_stock and list_add, "juice for me" is person "me"; SARA asks itself whether a shared
+   product should become theirs.
+9. personal: for set_personal; for add_stock, true only when it was said to be just theirs
+   ("just mine", "sirf mera", "it's mine, not shared"), false only when said to be for everyone.
+10. Set the fields that don't apply to null.
 
 People in the household: {people}
 
@@ -70,6 +79,9 @@ Other known products (id: product, measured in):
 
 Shopping list:
 {shopping}
+
+Voices and models that can be chosen:
+{switchable}
 
 Reply with JSON only, matching this JSON Schema:
 {schema}

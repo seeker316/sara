@@ -117,12 +117,12 @@ def test_asks_back_instead_of_guessing(client, fake_ai, toothpaste):
 
 
 def test_shopping_list_by_voice(client, fake_ai, toothpaste):
-    assert say(client, fake_ai, act("list_add", "bread", note="brown")) == "Added Bread to the shopping list."
-    assert say(client, fake_ai, act("list_add", "bread")) == "Bread is already on the shopping list."
+    assert say(client, fake_ai, act("list_add", "bread", note="brown")) == "Added Bread (brown) to the shopping list."
+    assert say(client, fake_ai, act("list_add", "bread")) == "Bread (brown) is already on the shopping list."
     assert say(client, fake_ai, act("list_add", "toothpaste", product_id=toothpaste["id"])) == \
         "Added Colgate Toothpaste to the shopping list."
     assert say(client, fake_ai, act("ask_list")) == "Shopping list: Bread (brown), Colgate Toothpaste."
-    assert say(client, fake_ai, act("list_remove", "bread")) == "Took Bread off the shopping list."
+    assert say(client, fake_ai, act("list_remove", "bread")) == "Took Bread (brown) off the shopping list."
     assert say(client, fake_ai, act("list_remove", "onions")) == "Onions isn't on the shopping list."
     assert shopping(client) == ["Colgate Toothpaste"]
 
@@ -176,7 +176,8 @@ def test_buttons_and_expiry(client, fake_ai, monkeypatch):
     first = ask(client, fake_ai, act("list_add", "eggs"))
     done = client.post(f"/voice/{first['command_id']}/confirm").json()
     assert done == {"command_id": first["command_id"], "status": "done",
-                    "reply": "Added Eggs to the shopping list.", "actions": done["actions"]}
+                    "reply": "Added Eggs to the shopping list.", "actions": done["actions"],
+                    "speech_url": done["speech_url"]}
     again = client.post(f"/voice/{first['command_id']}/confirm")
     assert again.status_code == 409 and again.json()["detail"] == "That was already done."
     assert client.post("/voice/999/confirm").status_code == 404

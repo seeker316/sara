@@ -8,6 +8,7 @@ from typing import Optional
 from sqlmodel import Session, col, select
 
 from app.db.models import (
+    Person,
     Product,
     ShoppingItem,
     StockEvent,
@@ -66,14 +67,30 @@ def add_lot(
         StockEvent(lot_id=lot.id, kind=StockEventKind.purchase, amount=quantity,
                    person_id=person_id, note=note, at=now)
     )
-    for entry in session.exec(select(ShoppingItem).where(
-            ShoppingItem.product_id == product.id, col(ShoppingItem.done_at).is_(None))):
+    for entry in open_entries_for(session, product, lot.owner_id):
         entry.done_at = now
         session.add(entry)
     if commit:
         session.commit()
         session.refresh(lot)
     return lot
+
+
+def open_entries_for(session: Session, product: Product, owner_id: Optional[int]) -> list[ShoppingItem]:
+    """The open shopping-list entries that buying this product (for `owner_id`) ticks off. For a
+    personal product only that person's entries and those for nobody in particular; for a shared
+    product all of them."""
+    entries = session.exec(select(ShoppingItem).where(
+        ShoppingItem.product_id == product.id, col(ShoppingItem.done_at).is_(None))).all()
+    if not product.personal:
+        return list(entries)
+    return [e for e in entries if e.for_id is None or e.for_id == owner_id]
+
+
+def shopping_label(entry: ShoppingItem, whose: Optional[Person]) -> str:
+    """How an entry is shown and said: "Juice (2 L, for Prateek)"."""
+    details = [d for d in (entry.quantity_note, f"for {whose.name}" if whose else None) if d]
+    return entry.name + (f" ({', '.join(details)})" if details else "")
 
 
 def _require_active(lot: StockLot) -> None:
