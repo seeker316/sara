@@ -40,6 +40,7 @@ class StockEventKind(str, Enum):
     use = "use"
     set_remaining = "set_remaining"
     finish = "finish"
+    remove = "remove"  # taken out of stock without being used (added by mistake, thrown away)
 
 
 class Person(SQLModel, table=True):
@@ -324,6 +325,7 @@ class VoiceCommand(SQLModel, table=True):
     person_id: Optional[int] = Field(default=None, foreign_key="person.id")  # who spoke, if known
     text: str  # what was said, as transcribed
     english: Optional[str] = None
+    language: Optional[str] = None  # the language spoken ("en", "hi", "hi-en"): replies are said in it
     actions: Optional[str] = None  # JSON: the model's actions, as understood
     reply: str = ""
     # done (carried out, or nothing to do), pending (waiting for yes/no), cancelled or expired

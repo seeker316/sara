@@ -160,8 +160,13 @@ the Jetson as soon as the reply is ready, so it is usually waiting by the time t
   `default`) and the options; `PUT /settings` with `{"voice": "sara-hindi"}` or
   `{"command_model": null}` (back to the .env choice) changes them. By voice: "switch to the
   Hindi voice", "use the fast model for photos". Undo works for both.
+- **In the language spoken.** Spoken (or typed) Hindi and Hinglish get the reply said in Hindi,
+  by a voice whose `language` is `hi`: the command model puts the English reply into Devanagari
+  first (in the background; the screen keeps the English text). English stays English. If it
+  can't, the reply is said in English. A chosen Hindi voice always says replies in Hindi.
 - Spoken replies are kept in `data/speech` up to `SARA_SPEECH_CACHE_MB` (50 MB), so the same
-  reply isn't made twice.
+  reply isn't made twice. In Docker, mount a folder there (on the Jetson,
+  `./speech:/data/speech`); without one, a temporary folder is used and cleared on restart.
 
 ## Try grocery photos from the terminal
 

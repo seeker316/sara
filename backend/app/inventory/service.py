@@ -181,6 +181,45 @@ def use_product(
     return UseResult(used=wanted - max(left, 0.0), short=max(left, 0.0), lots=touched)
 
 
+def remove_stock(
+    session: Session,
+    product: Product,
+    lots: list[StockLot],
+    amount: Optional[float] = None,
+    *,
+    person_id: Optional[int] = None,
+    note: Optional[str] = None,
+    commit: bool = True,
+) -> float:
+    """Take stock away without it being used: added by mistake, thrown away, given away.
+    `amount` in base units (None: all of these lots), newest stock first. The lots shrink as if
+    that much was never bought, so the rate SARA learns isn't thrown off. Returns how much went."""
+    left = sum(lot.remaining for lot in lots) if amount is None else amount
+    if left <= 0:
+        raise StockError("Amount must be more than zero")
+    now, removed = utcnow(), 0.0
+    for lot in sorted(lots, key=lambda x: (as_utc(x.purchased_at), x.id or 0), reverse=True):
+        if left <= 1e-9:
+            break
+        take = min(left, lot.remaining)
+        if take <= 0:
+            continue
+        lot.quantity -= take
+        lot.remaining -= take
+        if lot.remaining <= 1e-9:
+            lot.remaining, lot.finished_at = 0.0, now
+        session.add(StockEvent(lot_id=lot.id, kind=StockEventKind.remove, amount=take,
+                               person_id=person_id, note=note, at=now))
+        session.add(lot)
+        left -= take
+        removed += take
+    if commit:
+        session.commit()
+    else:
+        session.flush()
+    return removed
+
+
 def set_remaining(
     session: Session,
     lot: StockLot,

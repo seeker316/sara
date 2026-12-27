@@ -11,8 +11,13 @@ Actions (one for each thing asked; several when several things were asked):
 - left: how much of something is left now ("half the toothpaste is left" = fraction 0.5,
   "about 500 g of rice left" = amount 500, unit "g").
 - finished: something has run out ("doodh khatam ho gaya", "we're out of eggs").
+- remove_stock: take something out of the stock without it being used: it was added by
+  mistake, thrown away or given away ("remove the milk from the inventory", "delete 2 eggs from
+  stock", "the bread was added by mistake", "doodh phek diya"). amount only if said (none =
+  all of it). Running out is finished; using some up is use.
 - list_add: put something on the shopping list ("add bread to the list", "we need onions").
-- list_remove: take something off the shopping list.
+- list_remove: take something off the shopping list ("remove bread from the list", "we don't
+  need onions any more").
 - ask_stock: a question about the stock ("how much rice is left?", "do we have eggs?";
   name null for "what do we have?").
 - ask_list: a question about the shopping list.
@@ -45,6 +50,9 @@ Actions (one for each thing asked; several when several things were asked):
 Rules:
 1. "Add X" with an amount, or "bought X", is add_stock. "Add X to the list", "we need X",
    "buy X", or "add X" with no amount and nothing bought, is list_add.
+   "Remove X" with "inventory", "stock", "pantry", "fridge" or "ghar mein" is remove_stock; with
+   "list" it is list_remove. A bare "remove X" is list_remove if X is on the shopping list below,
+   otherwise remove_stock.
 2. product_id: the id from the lists below when it is clearly the same product. Match Hindi
    and other names too ("doodh" is milk, "anda" is egg, "pyaaz" is onion, "chawal" is rice).
    Use null when it isn't listed or you can't tell which one. For use, left and finished,
@@ -68,6 +76,9 @@ Rules:
 9. personal: for set_personal; for add_stock, true only when it was said to be just theirs
    ("just mine", "sirf mera", "it's mine, not shared"), false only when said to be for everyone.
 10. Set the fields that don't apply to null.
+11. language: the language of what was said: "en" for English, "hi" for Hindi, also when it is
+    written in English letters or mixed with English ("do litre doodh aaya", "milk khatam ho
+    gaya"); another short code for other languages.
 
 People in the household: {people}
 

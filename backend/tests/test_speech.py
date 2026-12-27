@@ -88,6 +88,65 @@ def test_recording_made_again_when_dropped(client, fake_ai, monkeypatch):
     assert client.get(body["speech_url"]).status_code == 200 and len(FakeSpeech.said) == 2
 
 
+def test_speech_folder_not_writable(client, fake_ai):
+    """A container whose data folder can't be written: replies and speech still work, from a
+    temporary folder."""
+    from app.config import get_settings
+    get_settings().speech_cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    get_settings().speech_cache_dir.write_text("not a folder")  # so it can't be made
+    fake_ai.command = {"actions": [act("ask_list")]}
+    body = client.post("/voice/text", json={"text": "list"})
+    assert body.status_code == 200 and body.json()["speech_url"]
+    assert client.get(body.json()["speech_url"]).status_code == 200
+    assert client.post("/speak", json={"text": "hello"}).status_code == 200
+
+
+def test_hindi_spoken_gets_a_hindi_reply(client, fake_ai):
+    """Spoken Hindi: the screen shows the reply in English, the Hindi voice says it in Hindi."""
+    from helpers import wav
+    fake_ai.heard = {"text": "list mein kya hai", "english": "what is on the list", "language": "hi-en"}
+    fake_ai.command = {"actions": [act("ask_list")]}
+    fake_ai.said_in = {"spoken": "शॉपिंग लिस्ट खाली है।"}
+    body = client.post("/voice", content=wav(), headers={"Content-Type": "audio/wav"}).json()
+    assert body["reply"] == "The shopping list is empty." and body["language"] == "hi-en"
+    audio = client.get(body["speech_url"])
+    assert audio.status_code == 200 and audio.headers["x-sara-voice"] == "sara-hindi"
+    assert FakeSpeech.said == [("sara-hindi", "शॉपिंग लिस्ट खाली है।")]
+    asked = fake_ai.said_in_prompts[-1]
+    assert "Hindi" in asked and "Devanagari" in asked and '"The shopping list is empty."' in asked
+
+    # typed: the command model says what language it is; the yes/no answers follow it
+    fake_ai.command = {"actions": [act("add_stock", "milk", amount=2, unit="l")], "language": "hi"}
+    fake_ai.said_in = {"spoken": "2 लीटर दूध जोड़ूँ? हाँ या ना बोलिए।"}
+    body = client.post("/voice/text", json={"text": "do litre doodh aaya"}).json()
+    assert body["language"] == "hi" and body["pending"]
+    client.get(body["speech_url"])
+    assert FakeSpeech.said[-1] == ("sara-hindi", "2 लीटर दूध जोड़ूँ? हाँ या ना बोलिए।")
+    fake_ai.said_in = {"spoken": "2 लीटर दूध जोड़ दिया।"}
+    done = client.post(f"/voice/{body['command_id']}/confirm").json()
+    client.get(done["speech_url"])
+    assert FakeSpeech.said[-1] == ("sara-hindi", "2 लीटर दूध जोड़ दिया।")
+
+    # English stays English, without asking the model
+    asked_before = len(fake_ai.said_in_prompts)
+    fake_ai.command = {"actions": [act("ask_expiring")], "language": "en"}
+    body = client.post("/voice/text", json={"text": "what expires soon"}).json()
+    client.get(body["speech_url"])
+    assert FakeSpeech.said[-1][0] == "sara"
+    assert len(fake_ai.said_in_prompts) == asked_before
+
+
+def test_hindi_reply_falls_back_to_english(client, fake_ai):
+    fake_ai.command = {"actions": [act("ask_list")], "language": "hi"}
+    fake_ai.said_in = "not json"  # the model can't put it in Hindi
+    body = client.post("/voice/text", json={"text": "list batao"}).json()
+    assert client.get(body["speech_url"]).status_code == 200
+    assert FakeSpeech.said[-1] == ("sara", "The shopping list is empty.")
+    fake_ai.said_in = {"spoken": "शॉपिंग लिस्ट खाली है।"}  # not kept, so the next ask tries again
+    client.get(body["speech_url"])
+    assert FakeSpeech.said[-1] == ("sara-hindi", "शॉपिंग लिस्ट खाली है।")
+
+
 def test_speak_and_voices(client, fake_ai):
     audio = client.post("/speak", json={"text": "Hello, I am SARA. ₹56/kg", "voice": "sara-hindi"})
     assert audio.status_code == 200 and audio.headers["x-sara-voice"] == "sara-hindi"
@@ -132,7 +191,9 @@ def test_switch_by_voice(client, fake_ai):
     done = client.post("/voice/text", json={"text": "haan"}).json()
     assert done["reply"] == "Switched to the sara-hindi voice."
     client.get(done["speech_url"])
-    assert FakeSpeech.said[-1] == ("sara-hindi", "Switched to the sara-hindi voice.")  # said in the new voice
+    # said in the new voice, and so in Hindi
+    assert FakeSpeech.said[-1] == ("sara-hindi", "हिंदी में जवाब")
+    assert '"Switched to the sara-hindi voice."' in fake_ai.said_in_prompts[-1]
 
     fake_ai.command = {"actions": [act("set_model", name="other", use_for="photos")]}
     client.post("/voice/text", json={"text": "use the other model for photos"})

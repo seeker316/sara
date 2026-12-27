@@ -35,7 +35,7 @@ from app.db.models import (BaseUnit, Person, Product, Routine, ShoppingItem, Sto
                            VoiceCommand, as_utc, utcnow)
 from app.ingest.catalog import find_product
 from app.inventory.service import (ANY_OWNER, StockError, add_lot, expiring_lots, finish_one, inventory_summary,
-                                   open_entries_for, set_remaining, shopping_label, use_product)
+                                   open_entries_for, remove_stock, set_remaining, shopping_label, use_product)
 from app.inventory.units import UnitError, format_quantity, normalize
 from app.predict.service import OUT, days_text, find_routine, forecast, needs_attention, save_routine
 
@@ -477,6 +477,31 @@ def _use(session: Session, action: Action, changes: Changes) -> Done:
     return Done(action.kind.value, message, True, product.id, display_name(product), plan=plan)
 
 
+def _remove_stock(session: Session, action: Action, changes: Changes) -> Done:
+    """Take something out of the stock without it being used ("remove the milk from the
+    inventory", "the bread was added by mistake", "threw away 2 eggs"): all of it unless an amount
+    is said. Not counted as use, and not put on the shopping list."""
+    product = resolve(session, action, in_stock_only=True)
+    if product is None or not _active_lots(session, product):
+        return Done(action.kind.value, f"I couldn't find {_said(action)} in stock.")
+    lots, person = _stock_of(session, action, product, changes)
+    if not lots:
+        return Done(action.kind.value, f"I couldn't find {_whose(person, product)} in stock.")
+    have = sum(lot.remaining for lot in lots)
+    amount = None
+    if action.amount is not None:
+        amount = min(_base_amount(product, action.amount, action.unit,
+                                  f"{display_name(product)} should I remove"), have)
+    changes.remember_lots(session, product)
+    removed = remove_stock(session, product, lots, amount, person_id=changes.speaker_id, note="voice", commit=False)
+    left = sum(lot.remaining for lot in lots)
+    name = _whose(person, product)
+    what = f"{'all ' if left <= 1e-9 else ''}{format_quantity(removed, product.base_unit)} of {name}"
+    rest = f"; {format_quantity(left, product.base_unit)} left." if left > 1e-9 else "; none left."
+    return Done(action.kind.value, f"Removed {what} from the stock{rest}", True, product.id,
+                display_name(product), plan=f"remove {what} from the stock")
+
+
 def _unit(product: Product, lot: StockLot) -> float:
     """One piece or pack, in base units; a whole lot when the pack size isn't known."""
     if product.base_unit == BaseUnit.pcs:
@@ -672,7 +697,10 @@ def _list_remove(session: Session, action: Action, changes: Changes) -> Done:
     person = _person(session, action.person, changes) if action.person else None
     entry = _find_entry(session, action, product, person.id if person else ANY_OWNER)
     if entry is None:
-        return Done(action.kind.value, f"{_cap(_said(action))} isn't on the shopping list.")
+        message = f"{_cap(_said(action))} isn't on the shopping list."
+        if product is not None and _active_lots(session, product):
+            message += f' To take it out of the stock, say "remove {_said(action)} from the stock".'
+        return Done(action.kind.value, message)
     changes.shopping_before.setdefault(str(entry.id), None)
     entry.done_at = utcnow()
     session.add(entry)
@@ -969,7 +997,7 @@ def _nothing_waiting(session: Session, action: Action, changes: Changes) -> Done
 
 _HANDLERS = {
     ActionKind.add_stock: _add_stock, ActionKind.use: _use, ActionKind.left: _set_left,
-    ActionKind.finished: _finished, ActionKind.list_add: _list_add, ActionKind.list_remove: _list_remove,
+    ActionKind.finished: _finished, ActionKind.remove_stock: _remove_stock, ActionKind.list_add: _list_add, ActionKind.list_remove: _list_remove,
     ActionKind.ask_stock: _ask_stock, ActionKind.ask_list: _ask_list, ActionKind.ask_expiring: _ask_expiring,
     ActionKind.set_pack: _set_pack, ActionKind.set_routine: _set_routine, ActionKind.set_personal: _set_personal,
     ActionKind.set_warning: _set_warning, ActionKind.add_person: _add_person, ActionKind.ask_low: _ask_low,
@@ -1049,6 +1077,7 @@ class Outcome:
     # when "no" is an answer rather than "cancel" (Done.ask): what each answer does, for buttons
     yes_means: Optional[str] = None  # "keep Juice as yours"
     no_means: Optional[str] = None  # "add Juice to the shared stock"
+    language: Optional[str] = None  # what to say the reply in (the language spoken), when known
 
     @property
     def pending(self) -> bool:
@@ -1057,7 +1086,8 @@ class Outcome:
 
 def carry_out(session: Session, text: str, english: Optional[str], actions: list[Action], *,
               confirm: bool = True, source: str = "voice", model_id: Optional[str] = None,
-              latency_ms: Optional[int] = None, speaker_id: Optional[int] = None, registry: Any = None) -> Outcome:
+              latency_ms: Optional[int] = None, speaker_id: Optional[int] = None, registry: Any = None,
+              language: Optional[str] = None) -> Outcome:
     """Do what was asked, or (confirm=True) check it and ask before changing anything. Logged.
     Not every change is asked about: something running out on time is saved straight away, and
     something that looks wrong ("finished" much sooner than usual) is always asked about.
@@ -1074,7 +1104,8 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
     asks = [d for _, d in results if d.changed and d.ask]
     # ask when confirming and something is unexpected, or when something looks wrong or is unclear
     ask_first = bool(checks) or bool(asks) or (confirm and any(not d.expected for _, d in results if d.changed))
-    command = VoiceCommand(source=source, text=text, english=english, model_id=model_id, latency_ms=latency_ms,
+    command = VoiceCommand(source=source, text=text, english=english, language=language, model_id=model_id,
+                           latency_ms=latency_ms,
                            actions=json.dumps([a.model_dump(mode="json") for a in actions]), person_id=speaker_id)
     yes_means = no_means = None
     if ask_first and changing:
@@ -1109,7 +1140,8 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
     session.add(command)
     session.commit()
     session.refresh(command)
-    return Outcome(reply=command.reply, done=done, command=command, yes_means=yes_means, no_means=no_means)
+    return Outcome(reply=command.reply, done=done, command=command, yes_means=yes_means, no_means=no_means,
+                   language=language)
 
 
 def _dump(actions: list[Action]) -> str:

@@ -111,11 +111,17 @@ class ScriptedProvider(Provider):
         self.bill = bill_answer([])
         self.heard = {"text": "", "english": "", "language": None}
         self.command = {"actions": []}  # a dict, or a string sent as it is (e.g. broken JSON)
+        self.said_in = {"spoken": "हिंदी में जवाब"}  # a reply put in another language (or a broken string)
+        self.said_in_prompts = []
         self.prompts = []
         self.images = []
         self.media = []
 
     def generate(self, prompt, images, schema):
+        if "voice of SARA" in prompt:  # a reply put in Hindi to be spoken, in the background: kept apart
+            self.said_in_prompts.append(prompt)
+            text = self.said_in if isinstance(self.said_in, str) else json.dumps(self.said_in)
+            return RawResponse(text, Usage(100, 50), "STOP")
         self.prompts.append(prompt)
         self.images.append(len(images))
         self.media.append([i.mime_type for i in images])
