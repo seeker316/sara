@@ -11,6 +11,36 @@
 
 default: gemini-flash-lite
 
+# Voices for speaking replies (GET /voices, ?voice=<id>, "switch to the Hindi voice").
+#   id            short name you use in SARA
+#   engine        piper (local) | openai_speech (OpenAI or a compatible server)
+#   voice         the engine's voice name; for piper, its files <voice>.onnx(.json) go in the
+#                 voices folder: python -m piper_tts.download_voices --download-dir data/voices <voice>
+#   options       engine settings, see app/speech/engines/<engine>.py
+default_voice: sara
+
+voices:
+  - id: sara
+    engine: piper
+    voice: en_US-lessac-medium
+    language: en
+    description: English, female, local (Piper)
+
+  - id: sara-hindi
+    engine: piper
+    voice: hi_IN-priyamvada-medium
+    language: hi
+    description: Hindi, female, local (Piper); best for replies in Hindi
+
+  # - id: openai-voice
+  #   engine: openai_speech
+  #   model: <speech model name>
+  #   voice: <voice name>
+  #   api_key_env: OPENAI_API_KEY
+  #   base_url: https://api.openai.com/v1   # or a compatible server, e.g. one at home
+  #   options:
+  #     instructions: warm, friendly, Indian English
+
 models:
   # Gemini model names checked against the API's model list on 2026-12-27.
   - id: gemini-flash

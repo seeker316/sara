@@ -6,7 +6,9 @@ writes anything, and writes without committing, so a whole command is saved or d
 
 With confirmation on (the default), a command that would change something is first run and
 rolled back: the reply asks "Add 2 L of Milk? Say yes or no." and the command waits as
-`pending`. "Yes" (spoken, typed, or a button) runs it for real; "no" drops it.
+`pending`. "Yes" (spoken, typed, or a button) runs it for real; "no" drops it. Some questions
+are either-or, and there "no" is an answer: "Juice is shared by everyone. Should it be just
+yours?" Yes makes it personal and yours; no adds it to the shared stock ("cancel" still drops it).
 
 Personal products (soap, shampoo) have stock per person: the owner is whoever it was said to be
 ("Raj's soap", "my soap"), else the speaker or the only person with stock; SARA asks "Whose
@@ -21,18 +23,19 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import func
 from sqlmodel import Session, SQLModel, col, select
 
+from app import choices
 from app.commands.understand import Action, ActionKind, display_name
 from app.config import get_settings
 from app.db.models import (BaseUnit, Person, Product, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot,
                            VoiceCommand, as_utc, utcnow)
 from app.ingest.catalog import find_product
 from app.inventory.service import (ANY_OWNER, StockError, add_lot, expiring_lots, finish_one, inventory_summary,
-                                   set_remaining, use_product)
+                                   open_entries_for, set_remaining, shopping_label, use_product)
 from app.inventory.units import UnitError, format_quantity, normalize
 from app.predict.service import OUT, days_text, find_routine, forecast, needs_attention, save_routine
 
@@ -59,6 +62,12 @@ class Done:
     plan: Optional[str] = None  # for changes: what will be done, e.g. "add 2 L of Milk"
     check: Optional[str] = None  # something that looks wrong, said before asking ("usually lasts 4 weeks...")
     expected: bool = False  # a change SARA saw coming (ran out on time): no need to ask
+    # a question whose "no" is an answer, not "cancel": "Juice is shared by everyone. Should it be
+    # just yours?" Yes runs `if_yes`, no runs `if_no` (this action changed accordingly)
+    ask: Optional[str] = None
+    if_yes: Optional[Action] = None
+    if_no: Optional[Action] = None
+    whose: Optional[str] = None  # for `ask`: "yours" or "Raj's"
 
 
 @dataclass
@@ -77,7 +86,9 @@ class Changes:
     people_created: list[int] = field(default_factory=list)
     routines_created: list[int] = field(default_factory=list)
     routines_before: dict[str, dict] = field(default_factory=dict)
+    settings_before: dict[str, Optional[str]] = field(default_factory=dict)
     speaker_id: Optional[int] = None  # who is speaking, if known (not saved with the changes)
+    registry: Any = None  # the models and voices, for switching them (not saved)
 
     def remember_lots(self, session: Session, product: Product, finished_too: bool = False) -> None:
         lots = _all_lots(session, product) if finished_too else _active_lots(session, product)
@@ -95,16 +106,16 @@ class Changes:
         self.routines_before.setdefault(str(routine.id), {
             "per_day": routine.per_day, "note": routine.note, "updated_at": _iso(routine.updated_at)})
 
-    def remember_shopping(self, session: Session, product: Product) -> int:
-        """Remember the product's open shopping-list entries; returns how many there are."""
-        entries = session.exec(select(ShoppingItem).where(
-            ShoppingItem.product_id == product.id, col(ShoppingItem.done_at).is_(None))).all()
+    def remember_shopping(self, session: Session, product: Product, owner_id: Optional[int] = None) -> int:
+        """Remember the open shopping-list entries that buying this (for `owner_id`) ticks off;
+        returns how many there are."""
+        entries = open_entries_for(session, product, owner_id)
         for entry in entries:
             self.shopping_before.setdefault(str(entry.id), None)
         return len(entries)
 
     def to_json(self) -> str:
-        return json.dumps({k: v for k, v in self.__dict__.items() if k != "speaker_id"})
+        return json.dumps({k: v for k, v in self.__dict__.items() if k not in ("speaker_id", "registry")})
 
 
 class NeedMore(Exception):
@@ -363,12 +374,38 @@ def _measure(session: Session, product: Product, size: float, base: BaseUnit, ch
 
 # ---------- the actions (each checks first, then writes without committing) ----------
 
+def _yours(person: Person, changes: Changes) -> str:
+    return "yours" if person.id == changes.speaker_id else f"{person.name}'s"
+
+
+def _ask_if_personal(session: Session, action: Action, product: Optional[Product],
+                     changes: Changes) -> Optional[tuple[Person, str]]:
+    """Bought "for me" / "for Raj", but the product is shared, or new: is it just theirs? Returns
+    the person and the question, or None when there's nothing to ask (no one was named, it is
+    already personal, or the answer was given: action.personal)."""
+    if not action.person or action.personal is not None or (product is not None and product.personal):
+        return None
+    person = _person(session, action.person, changes)
+    whose = _yours(person, changes)
+    name = display_name(product) if product else _cap(action.name or "that")
+    if product is None:
+        return person, f"{name} is new. Should it be just {whose}, or shared by everyone?"
+    return person, f"{name} is shared by everyone. Should it be just {whose}?"
+
+
 def _add_stock(session: Session, action: Action, changes: Changes) -> Done:
     if not action.name and action.product_id is None:
         raise NeedMore("What did you buy?")
     product = resolve(session, action)
     created = product is None
     pack = _pack_size(action)
+    asking = _ask_if_personal(session, action, product, changes)
+    if asking or action.personal is False:
+        owner = None  # shared, for now: "yes" makes it theirs
+    elif action.personal and action.person:
+        owner = _person(session, action.person, changes)
+    else:
+        owner = None if created else _owner_for_new(session, action, product, changes)
     if created:
         quantity, base = _new_amount(action, pack)
         product = Product(name=_cap(action.name), brand=action.brand, category=action.category, base_unit=base,
@@ -381,25 +418,39 @@ def _add_stock(session: Session, action: Action, changes: Changes) -> Done:
         quantity, base = _new_amount(action, pack)
         if base != pack[1]:
             raise NeedMore(f"How much {display_name(product)} did you buy?")
-        owner = _owner_for_new(session, action, product, changes)
         _measure(session, product, pack[0], pack[1], changes)
     else:
         if action.amount is None and not product.package_size and product.base_unit != BaseUnit.pcs:
             raise NeedMore(f"How much {display_name(product)} did you buy?")
         amount = 1.0 if action.amount is None else action.amount
         quantity = _base_amount(product, amount, action.unit, f"{display_name(product)} did you buy")
-        owner = _owner_for_new(session, action, product, changes)
-    if created:
-        owner = None
-    on_list = changes.remember_shopping(session, product)  # buying it ticks these off
+    made_personal = owner is not None and not product.personal
+    if made_personal:  # "yes, just mine"
+        if not created:
+            changes.remember_product(product)
+        product.personal = True
+        session.add(product)
+        session.flush()
+    on_list = changes.remember_shopping(session, product, owner.id if owner else None)  # buying it ticks these off
     lot = add_lot(session, product, quantity, product.base_unit.value, note="voice", commit=False,
                   owner_id=owner.id if owner else None, person_id=changes.speaker_id)
     changes.lots_created.append(lot.id)
-    what = f"{format_quantity(quantity, product.base_unit)} of {display_name(product)}"
+    name = display_name(product)
+    what = f"{format_quantity(quantity, product.base_unit)} of {name}"
     new = " (new product)" if created else ""
     whose = f" for {owner.name}" if owner else ""
-    message = f"Added {what}{whose}{new}." + (" Ticked it off the shopping list." if on_list else "")
-    return Done(action.kind.value, message, True, product.id, display_name(product), plan=f"add {what}{whose}{new}")
+    shared = " to the shared stock" if action.personal is False else ""
+    message = f"Added {what}{whose}{shared}{new}."
+    if made_personal:
+        message += f" {name} is personal now."
+    message += " Ticked it off the shopping list." if on_list else ""
+    plan = f"add {what}{whose}{shared}{new}"
+    if asking is None:
+        return Done(action.kind.value, message, True, product.id, name, plan=plan)
+    person, question = asking
+    return Done(action.kind.value, message, True, product.id, name, plan=plan, ask=question,
+                if_yes=action.model_copy(update={"personal": True}),
+                if_no=action.model_copy(update={"personal": False}), whose=_yours(person, changes))
 
 
 def _use(session: Session, action: Action, changes: Changes) -> Done:
@@ -546,11 +597,10 @@ def _put_on_list(session: Session, product: Product, changes: Changes,
                  owner: Optional[Person] = None) -> tuple[str, str]:
     """Something ran out: put it on the shopping list (once; "for Raj" when it is personal).
     Returns the message and plan parts."""
-    if session.exec(select(ShoppingItem).where(ShoppingItem.product_id == product.id,
-                                               col(ShoppingItem.done_at).is_(None))).first():
+    if open_entries_for(session, product, owner.id if owner else None):
         return " It's on the shopping list.", ""
     entry = ShoppingItem(product_id=product.id, name=display_name(product), source="finished",
-                         quantity_note=f"for {owner.name}" if owner else None, added_by=changes.speaker_id)
+                         for_id=owner.id if owner and product.personal else None, added_by=changes.speaker_id)
     session.add(entry)
     session.flush()
     changes.shopping_created.append(entry.id)
@@ -562,8 +612,17 @@ def _open_entries(session: Session) -> list[ShoppingItem]:
                              .order_by(ShoppingItem.created_at)).all())
 
 
-def _find_entry(session: Session, action: Action, product: Optional[Product]) -> Optional[ShoppingItem]:
+def _label(session: Session, entry: ShoppingItem) -> str:
+    """"Juice (2 L, for Prateek)"."""
+    return shopping_label(entry, session.get(Person, entry.for_id) if entry.for_id is not None else None)
+
+
+def _find_entry(session: Session, action: Action, product: Optional[Product],
+                for_id: Any = ANY_OWNER) -> Optional[ShoppingItem]:
+    """The open entry meant. `for_id`: only one for that person (or for nobody in particular)."""
     entries = _open_entries(session)
+    if for_id is not ANY_OWNER:
+        entries = [e for e in entries if e.for_id is None or e.for_id == for_id]
     if product is not None:
         for entry in entries:
             if entry.product_id == product.id:
@@ -573,39 +632,54 @@ def _find_entry(session: Session, action: Action, product: Optional[Product]) ->
     return hits[0] if len(hits) == 1 else None
 
 
+def _list_for(session: Session, action: Action, product: Optional[Product], changes: Changes) -> Optional[Person]:
+    """Whose a shopping-list entry is: whoever it was said to be for ("juice for me", "Raj's soap");
+    for a personal product nobody named, the speaker. Otherwise nobody in particular."""
+    if action.person:
+        return _person(session, action.person, changes)
+    if product is not None and product.personal and changes.speaker_id is not None:
+        return session.get(Person, changes.speaker_id)
+    return None
+
+
 def _list_add(session: Session, action: Action, changes: Changes) -> Done:
     if not action.name and action.product_id is None:
         raise NeedMore("What should I add to the shopping list?")
     product = resolve(session, action)
-    existing = _find_entry(session, action, product)
+    person = _list_for(session, action, product, changes)
+    # a personal product can be on the list once per person; anything else once
+    existing = _find_entry(session, action, product,
+                           person.id if person and product is not None and product.personal else ANY_OWNER)
     name = display_name(product) if product else _cap(_said(action))
     if existing is not None:
-        return Done(action.kind.value, f"{existing.name} is already on the shopping list.",
+        return Done(action.kind.value, f"{_label(session, existing)} is already on the shopping list.",
                     product_id=product.id if product else None, product=name)
     note = action.note
     if note is None and action.amount is not None:
         note = f"{action.amount:g} {action.unit or ''}".strip()
     entry = ShoppingItem(product_id=product.id if product else None, name=name, quantity_note=note, source="voice",
-                         added_by=changes.speaker_id)
+                         for_id=person.id if person else None, added_by=changes.speaker_id)
     session.add(entry)
     session.flush()
     changes.shopping_created.append(entry.id)
-    detail = f" ({note})" if note else ""
-    return Done(action.kind.value, f"Added {name} to the shopping list.", True,
-                product.id if product else None, name, plan=f"add {name}{detail} to the shopping list")
+    label = shopping_label(entry, person)
+    return Done(action.kind.value, f"Added {label} to the shopping list.", True,
+                product.id if product else None, name, plan=f"add {label} to the shopping list")
 
 
 def _list_remove(session: Session, action: Action, changes: Changes) -> Done:
     product = resolve(session, action)
-    entry = _find_entry(session, action, product)
+    person = _person(session, action.person, changes) if action.person else None
+    entry = _find_entry(session, action, product, person.id if person else ANY_OWNER)
     if entry is None:
         return Done(action.kind.value, f"{_cap(_said(action))} isn't on the shopping list.")
     changes.shopping_before.setdefault(str(entry.id), None)
     entry.done_at = utcnow()
     session.add(entry)
     session.flush()
-    return Done(action.kind.value, f"Took {entry.name} off the shopping list.", True, entry.product_id, entry.name,
-                plan=f"take {entry.name} off the shopping list")
+    label = _label(session, entry)
+    return Done(action.kind.value, f"Took {label} off the shopping list.", True, entry.product_id, entry.name,
+                plan=f"take {label} off the shopping list")
 
 
 def _names(items: list[str]) -> str:
@@ -682,8 +756,7 @@ def _ask_list(session: Session, action: Action, changes: Changes) -> Done:
     entries = _open_entries(session)
     if not entries:
         return Done(action.kind.value, "The shopping list is empty.")
-    return Done(action.kind.value, "Shopping list: " + _names(
-        [e.name + (f" ({e.quantity_note})" if e.quantity_note else "") for e in entries]) + ".")
+    return Done(action.kind.value, "Shopping list: " + _names([_label(session, e) for e in entries]) + ".")
 
 
 def _ask_expiring(session: Session, action: Action, changes: Changes) -> Done:
@@ -846,6 +919,50 @@ def _add_person(session: Session, action: Action, changes: Changes) -> Done:
     return Done(action.kind.value, f"Added {name} to the household.", True, plan=f"add {name} to the household")
 
 
+_USES = {"commands": choices.COMMAND_MODEL, "listening": choices.SPEECH_MODEL, "photos": choices.PHOTO_MODEL}
+
+
+def _switch(session: Session, changes: Changes, key: str, value: str, plan: str, message: str) -> Done:
+    if choices.resolved(session, changes.registry, key) == value:
+        return Done(ActionKind.set_voice.value if key == choices.VOICE else ActionKind.set_model.value,
+                    f"Already using {value} for that." if key != choices.VOICE else f"I'm already using the {value} voice.")
+    changes.settings_before.setdefault(key, choices.stored(session, key))
+    choices.choose(session, changes.registry, key, value, commit=False)
+    kind = ActionKind.set_voice.value if key == choices.VOICE else ActionKind.set_model.value
+    return Done(kind, message, True, plan=plan)
+
+
+def _set_voice(session: Session, action: Action, changes: Changes) -> Done:
+    registry = changes.registry
+    ids = [v.id for v in registry.voice_specs()] if registry else []
+    if not action.name:
+        raise NeedMore("Which voice? I have " + _and(ids) + ".") if ids else NeedMore("Which voice?")
+    if action.name not in ids:
+        return Done(action.kind.value, f"I don't have a voice called {action.name}. I have " + _and(ids) + ".")
+    problem = registry.speech_engine(action.name).problem()
+    if problem:
+        return Done(action.kind.value, f"The {action.name} voice isn't ready yet.")
+    return _switch(session, changes, choices.VOICE, action.name, f"switch to the {action.name} voice",
+                   f"Switched to the {action.name} voice.")
+
+
+def _set_model(session: Session, action: Action, changes: Changes) -> Done:
+    registry = changes.registry
+    ids = [m.id for m in registry.specs()] if registry else []
+    use = action.use_for or "commands"
+    if not action.name:
+        raise NeedMore(f"Which model should I use for {use}? I have " + _and(ids) + ".")
+    if action.name not in ids:
+        return Done(action.kind.value, f"I don't have a model called {action.name}. I have " + _and(ids) + ".")
+    spec = registry.spec(action.name)
+    if registry.key_status(spec) is False:
+        return Done(action.kind.value, f"{action.name} needs {spec.api_key_env}, which isn't set up.")
+    if use == "listening" and not registry.can_listen(action.name):
+        return Done(action.kind.value, f"{action.name} can't listen to recordings.")
+    return _switch(session, changes, _USES[use], action.name, f"use {action.name} for {use}",
+                   f"Now using {action.name} for {use}.")
+
+
 def _nothing_waiting(session: Session, action: Action, changes: Changes) -> Done:
     return Done(action.kind.value, "There's nothing waiting for a yes or no.")
 
@@ -856,6 +973,7 @@ _HANDLERS = {
     ActionKind.ask_stock: _ask_stock, ActionKind.ask_list: _ask_list, ActionKind.ask_expiring: _ask_expiring,
     ActionKind.set_pack: _set_pack, ActionKind.set_routine: _set_routine, ActionKind.set_personal: _set_personal,
     ActionKind.set_warning: _set_warning, ActionKind.add_person: _add_person, ActionKind.ask_low: _ask_low,
+    ActionKind.set_voice: _set_voice, ActionKind.set_model: _set_model,
     ActionKind.confirm: _nothing_waiting, ActionKind.cancel: _nothing_waiting,
 }
 
@@ -928,6 +1046,9 @@ class Outcome:
     reply: str
     done: list[Done]
     command: VoiceCommand
+    # when "no" is an answer rather than "cancel" (Done.ask): what each answer does, for buttons
+    yes_means: Optional[str] = None  # "keep Juice as yours"
+    no_means: Optional[str] = None  # "add Juice to the shared stock"
 
     @property
     def pending(self) -> bool:
@@ -936,13 +1057,13 @@ class Outcome:
 
 def carry_out(session: Session, text: str, english: Optional[str], actions: list[Action], *,
               confirm: bool = True, source: str = "voice", model_id: Optional[str] = None,
-              latency_ms: Optional[int] = None, speaker_id: Optional[int] = None) -> Outcome:
+              latency_ms: Optional[int] = None, speaker_id: Optional[int] = None, registry: Any = None) -> Outcome:
     """Do what was asked, or (confirm=True) check it and ask before changing anything. Logged.
     Not every change is asked about: something running out on time is saved straight away, and
     something that looks wrong ("finished" much sooner than usual) is always asked about.
     `speaker_id`: who is speaking, when the device or request says; "my soap" is theirs."""
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=speaker_id)
+                      speaker_id=speaker_id, registry=registry)
     actions = _merge(actions)
     results = _run(session, actions, changes, questions_first=confirm)
     done = [d for _, d in results]
@@ -950,16 +1071,32 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
         done.append(Done(ActionKind.unclear.value, "Sorry, I can't do that yet." if text else ""))
     changing = [a for a, d in results if d.changed]
     checks = [d.check for _, d in results if d.changed and d.check]
-    # ask when confirming and something is unexpected, or when something looks wrong
-    ask_first = bool(checks) or (confirm and any(not d.expected for _, d in results if d.changed))
+    asks = [d for _, d in results if d.changed and d.ask]
+    # ask when confirming and something is unexpected, or when something looks wrong or is unclear
+    ask_first = bool(checks) or bool(asks) or (confirm and any(not d.expected for _, d in results if d.changed))
     command = VoiceCommand(source=source, text=text, english=english, model_id=model_id, latency_ms=latency_ms,
                            actions=json.dumps([a.model_dump(mode="json") for a in actions]), person_id=speaker_id)
+    yes_means = no_means = None
     if ask_first and changing:
         session.rollback()  # nothing is saved until "yes"
         answers = [d.message for d in done if not d.changed and d.message] + checks
         command.status = PENDING
-        command.pending_actions = json.dumps([a.model_dump(mode="json") for a in changing])
-        command.reply = _join(answers + [_question(done)])
+        if asks:  # "Juice is shared by everyone. Should it be just yours?": no is an answer too
+            pairs = [(a, d) for a, d in results if d.changed]
+            command.pending_actions = _dump([d.if_yes if d.ask else a for a, d in pairs])
+            command.if_no = _dump([d.if_no if d.ask else a for a, d in pairs])
+            it = "them" if len(asks) > 1 else "it"
+            whose = list(dict.fromkeys(d.whose for d in asks))
+            keep_as = f"as {whose[0]}" if len(whose) == 1 else "as said"
+            names = _and(list(dict.fromkeys(d.product for d in asks if d.product)))
+            yes_means, no_means = f"keep {names} {keep_as}", f"add {names} to the shared stock"
+            others = [d.plan for _, d in pairs if not d.ask and d.plan]
+            also = [f"I'll also {_and(others)}."] if others else []
+            command.reply = _join(answers + [d.ask for d in asks] + also
+                                  + [f"Say yes to keep {it} {keep_as}, or no to share {it}."])
+        else:
+            command.pending_actions = _dump(changing)
+            command.reply = _join(answers + [_question(done)])
         done = [Done(d.kind, d.plan, d.changed, d.product_id, d.product, d.plan) if d.changed else d for d in done]
     else:
         if not changing:
@@ -972,15 +1109,19 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
     session.add(command)
     session.commit()
     session.refresh(command)
-    return Outcome(reply=command.reply, done=done, command=command)
+    return Outcome(reply=command.reply, done=done, command=command, yes_means=yes_means, no_means=no_means)
+
+
+def _dump(actions: list[Action]) -> str:
+    return json.dumps([a.model_dump(mode="json") for a in actions])
 
 
 # ---------- yes / no ----------
 
 _YES = {"yes", "yeah", "yep", "yup", "ya", "haan", "han", "haa", "haanji", "hanji", "ha", "ok", "okay", "okey",
         "theek", "thik", "sahi", "correct", "right", "confirm", "confirmed", "sure", "bilkul", "done"}
-_NO = {"no", "nope", "nah", "nahi", "nahin", "nai", "na", "mat", "cancel", "galat", "wrong", "undo",
-       "stop", "chhodo", "rehne", "rahne"}
+_STOP = {"cancel", "undo", "stop", "chhodo", "rehne", "rahne"}  # "no" to everything, even an either-or
+_NO = {"no", "nope", "nah", "nahi", "nahin", "nai", "na", "mat", "galat", "wrong"} | _STOP
 _FILLER = {"please", "it", "that", "ji", "bhai", "sara", "hai", "kar", "karo", "kardo", "do", "de", "dena",
            "go", "ahead", "add", "ho", "is", "the", "thank", "thanks", "you"}
 
@@ -995,6 +1136,11 @@ def yes_or_no(text: str) -> Optional[bool]:
     if any(w in _YES for w in words) and all(w in _YES or w in _FILLER for w in words):
         return True
     return None
+
+
+def stops(text: Optional[str]) -> bool:
+    """Whether a "no" means drop everything ("cancel", "stop", "rehne do"), not "no" to the question."""
+    return bool(text) and any(w in _STOP for w in re.findall(r"[a-z]+", text.lower()))
 
 
 def pending_command(session: Session, max_age_seconds: float) -> Optional[VoiceCommand]:
@@ -1022,11 +1168,15 @@ def recent_question(session: Session, max_age_seconds: float) -> Optional[tuple[
     return last.text, last.reply
 
 
-def confirm_command(session: Session, command: VoiceCommand) -> Outcome:
-    """Yes: run the waiting command for real (it is checked again, as things may have changed)."""
-    actions = [Action.model_validate(a) for a in json.loads(command.pending_actions or "[]")]
+def confirm_command(session: Session, command: VoiceCommand, registry: Any = None, answer: bool = True) -> Outcome:
+    """Yes: run the waiting command for real (it is checked again, as things may have changed).
+    answer=False: "no" to a question whose no is an answer (VoiceCommand.if_no): run that instead."""
+    if not answer and command.if_no is None:
+        return cancel_command(session, command)
+    chosen = command.pending_actions if answer else command.if_no
+    actions = [Action.model_validate(a) for a in json.loads(chosen or "[]")]
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=command.person_id)
+                      speaker_id=command.person_id, registry=registry)
     done = [d for _, d in _run(session, actions, changes)]
     _finish_changes(session, changes)
     command.status = DONE
@@ -1099,6 +1249,8 @@ def undo_last(session: Session) -> str:
             product.personal = before.get("personal", product.personal)
             product.lead_days = before.get("lead_days", product.lead_days)
             session.add(product)
+    for key, value in changes.get("settings_before", {}).items():
+        choices.put_back(session, key, value)
     for routine_id in changes.get("routines_created", []):
         routine = session.get(Routine, routine_id)
         if routine is not None:
@@ -1117,7 +1269,8 @@ def undo_last(session: Session) -> str:
             lot.remaining_at = _time(before["remaining_at"])
             lot.opened_at = _time(before["opened_at"])
             lot.finished_at = _time(before["finished_at"])
-            lot.owner_id = before.get("owner_id", lot.owner_id)
+            owner_id = before.get("owner_id", lot.owner_id)
+            lot.owner_id = owner_id if owner_id is None or session.get(Person, owner_id) else None  # deleted since
             session.add(lot)
     for lot_id in lots_created:
         lot = session.get(StockLot, lot_id)

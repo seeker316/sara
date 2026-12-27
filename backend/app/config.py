@@ -59,6 +59,16 @@ class Settings(BaseSettings):
     # Run-out prediction: warn when something has this many days left (per product: lead_days).
     alert_days: int = 3
 
+    # Speaking: the default voice (an id from the voices in models.yaml), the photo model (empty =
+    # the default model), where Piper voice files are (empty = data/voices, else voices/ next to
+    # models.yaml), and how much spoken audio to keep for phrases said again.
+    voice: Optional[str] = None
+    photo_model: Optional[str] = None
+    voices_dir: Optional[Path] = None
+    speech_cache_mb: int = 50
+    # Start making the spoken reply as soon as the text reply is sent, so it's ready when asked.
+    speak_ahead: bool = True
+
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data
     #   database/context.db  compact context for prompts (built in a later step)
@@ -94,6 +104,24 @@ class Settings(BaseSettings):
             self.dataset_dir / "receipts",
         ):
             folder.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def speech_cache_dir(self) -> Path:
+        return self.data_dir / "speech"
+
+    def resolve_voices_dir(self) -> Path:
+        """Piper voice files: SARA_VOICES_DIR, else data/voices, else voices/ next to models.yaml
+        (on the Jetson, /config/voices: the config folder is already shared with the container)."""
+        if self.voices_dir is not None:
+            return self.voices_dir
+        own = self.data_dir / "voices"
+        if own.is_dir():
+            return own
+        try:
+            beside = self.resolve_models_file().parent / "voices"
+        except FileNotFoundError:
+            return own
+        return beside if beside.is_dir() else own
 
     def resolve_models_file(self) -> Path:
         if self.models_file is not None:

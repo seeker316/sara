@@ -1,0 +1,171 @@
+"""SARA speaking: replies as audio, voices, the cache, switching voices and models (by API and
+by voice)."""
+
+import io
+import os
+import time
+import wave
+from pathlib import Path
+
+import pytest
+from helpers import FakeSource, FakeSpeech, ScriptedProvider, act, use_fakes
+
+from app.ai.registry import ModelSpec
+from app.speech.spoken import spoken
+
+VOICES = Path(__file__).resolve().parents[1] / "data" / "voices"
+
+
+@pytest.fixture
+def fake_ai():
+    from app.main import app
+    provider = ScriptedProvider([])
+    registry = use_fakes(app, provider, [FakeSource()], models=[
+        ModelSpec(id="other", provider="fake", model="other-1", description="another model")])
+    provider.registry = registry
+    yield provider
+    app.dependency_overrides.clear()
+
+
+def wait_for(condition, seconds=5.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_spoken_words():
+    assert spoken("Add 2 L of Milk? Say yes or no.") == "Add 2 litres of Milk? Say yes or no."
+    assert spoken("Used 500 ml; 1 L left, 1 pcs, 12 pcs") == "Used 500 millilitres; 1 litre left, 1 piece, 12 pieces"
+    assert spoken("2.5 kg and 200 g") == "2.5 kilos and 200 grams"
+    assert spoken("Milk: cheapest at Blinkit, ₹56/L; ₹1,250 and ₹1") == \
+        "Milk: cheapest at Blinkit, 56 rupees per litre; 1250 rupees and 1 rupee"
+    assert spoken("A 2 good thing, gl") == "A 2 good thing, gl"
+
+
+def test_reply_comes_with_its_speech(client, fake_ai):
+    fake_ai.command = {"actions": [act("ask_list")]}
+    body = client.post("/voice/text", json={"text": "what's on the list"}).json()
+    assert body["reply"] == "The shopping list is empty." and body["speech_url"].startswith("/speech/")
+    assert wait_for(lambda: FakeSpeech.said)  # started with the reply, before it was asked for
+    assert FakeSpeech.said == [("sara", "The shopping list is empty.")]
+    audio = client.get(body["speech_url"])
+    assert audio.status_code == 200 and audio.headers["content-type"] == "audio/wav"
+    assert audio.headers["x-sara-voice"] == "sara" and audio.headers["x-sara-cached"] == "true"
+    with wave.open(io.BytesIO(audio.content)) as w:
+        assert w.getnframes() == 8000
+    # the same words again come from the cache
+    body = client.post("/voice/text", json={"text": "what's on the list"}).json()
+    assert client.get(body["speech_url"]).status_code == 200 and len(FakeSpeech.said) == 1
+
+    # units are read out in full; the screen keeps the short form
+    fake_ai.command = {"actions": [act("add_stock", "milk", amount=2, unit="l")]}
+    body = client.post("/voice/text", json={"text": "do litre doodh"}).json()
+    assert body["reply"] == "Add 2 L of Milk (new product)? Say yes or no."
+    client.get(body["speech_url"])
+    assert FakeSpeech.said[-1] == ("sara", "Add 2 litres of Milk (new product)? Say yes or no.")
+    # a spoken "no" gets its own words spoken, not the question again
+    body = client.post("/voice/text", json={"text": "nahi"}).json()
+    client.get(body["speech_url"])
+    assert FakeSpeech.said[-1] == ("sara", "Cancelled, nothing changed.")
+
+    assert client.get("/speech/" + "0" * 32).status_code == 404
+    assert client.get("/speech/not-a-key").status_code == 404
+
+
+def test_recording_made_again_when_dropped(client, fake_ai, monkeypatch):
+    monkeypatch.setenv("SARA_SPEAK_AHEAD", "false")
+    from app.config import get_settings
+    get_settings.cache_clear()
+    fake_ai.command = {"actions": [act("ask_expiring")]}
+    body = client.post("/voice/text", json={"text": "kya expire hoga"}).json()
+    assert FakeSpeech.said == []  # not ahead: only when asked
+    assert client.get(body["speech_url"]).headers["x-sara-cached"] == "false"
+    for wav in (get_settings().speech_cache_dir).glob("*.wav"):
+        os.remove(wav)
+    assert client.get(body["speech_url"]).status_code == 200 and len(FakeSpeech.said) == 2
+
+
+def test_speak_and_voices(client, fake_ai):
+    audio = client.post("/speak", json={"text": "Hello, I am SARA. ₹56/kg", "voice": "sara-hindi"})
+    assert audio.status_code == 200 and audio.headers["x-sara-voice"] == "sara-hindi"
+    assert FakeSpeech.said == [("sara-hindi", "Hello, I am SARA. 56 rupees per kilo")]
+    assert client.post("/speak", json={"text": "hi", "voice": "nope"}).status_code == 404
+    broken = client.post("/speak", json={"text": "hi", "voice": "broken"})
+    assert broken.status_code == 503 and broken.json()["detail"] == "voice file missing"
+    assert client.post("/speak", json={"text": "x" * 1001}).status_code == 422
+
+    voices = {v["id"]: v for v in client.get("/voices").json()}
+    assert voices["sara"]["default"] and voices["sara"]["in_use"] and voices["sara"]["ready"]
+    assert not voices["broken"]["ready"] and voices["broken"]["problem"] == "voice file missing"
+
+
+def test_switch_voice_and_models_by_api(client, fake_ai):
+    settings = client.get("/settings").json()
+    assert settings["voice"] == {"value": "sara", "source": "default", "options": ["sara", "sara-hindi", "broken"]}
+    assert settings["command_model"]["value"] == "fake" and settings["command_model"]["options"] == ["fake", "other"]
+
+    changed = client.put("/settings", json={"voice": "sara-hindi", "photo_model": "other"}).json()
+    assert changed["voice"]["value"] == "sara-hindi" and changed["voice"]["source"] == "set"
+    assert changed["photo_model"]["value"] == "other" and changed["command_model"]["source"] == "default"
+    assert [v["id"] for v in client.get("/voices").json() if v["in_use"]] == ["sara-hindi"]
+    fake_ai.command = {"actions": [act("ask_list")]}
+    body = client.post("/voice/text", json={"text": "list"}).json()
+    client.get(body["speech_url"])
+    assert FakeSpeech.said[-1][0] == "sara-hindi"
+
+    bad = client.put("/settings", json={"voice": "sara", "command_model": "nope"})
+    assert bad.status_code == 422 and "nope" in bad.json()["detail"]
+    assert client.get("/settings").json()["voice"]["value"] == "sara-hindi"  # nothing changed
+    assert client.put("/settings", json={"voice": None}).json()["voice"]["source"] == "default"
+
+
+def test_switch_by_voice(client, fake_ai):
+    fake_ai.prompts.clear()
+    fake_ai.command = {"actions": [act("set_voice", name="sara-hindi")]}
+    body = client.post("/voice/text", json={"text": "switch to the Hindi voice"}).json()
+    assert body["reply"] == "Switch to the sara-hindi voice? Say yes or no."
+    assert "- sara-hindi: Hindi" in fake_ai.prompts[0] and "- sara: English (speaking now)" in fake_ai.prompts[0]
+    assert "- fake: " in fake_ai.prompts[0] and "(used for commands, listening, photos)" in fake_ai.prompts[0]
+    done = client.post("/voice/text", json={"text": "haan"}).json()
+    assert done["reply"] == "Switched to the sara-hindi voice."
+    client.get(done["speech_url"])
+    assert FakeSpeech.said[-1] == ("sara-hindi", "Switched to the sara-hindi voice.")  # said in the new voice
+
+    fake_ai.command = {"actions": [act("set_model", name="other", use_for="photos")]}
+    client.post("/voice/text", json={"text": "use the other model for photos"})
+    assert client.post("/voice/text", json={"text": "yes"}).json()["reply"] == "Now using other for photos."
+    assert client.get("/settings").json()["photo_model"]["value"] == "other"
+
+    fake_ai.command = {"actions": [act("set_voice", name="broken")]}
+    assert client.post("/voice/text", json={"text": "x"}).json()["reply"] == "The broken voice isn't ready yet."
+    fake_ai.command = {"actions": [act("set_voice", name="robot")]}
+    assert client.post("/voice/text", json={"text": "x"}).json()["reply"] == \
+        "I don't have a voice called robot. I have sara, sara-hindi and broken."
+    fake_ai.command = {"actions": [act("set_voice", name="sara-hindi")]}
+    assert client.post("/voice/text", json={"text": "x"}).json()["reply"] == "I'm already using the sara-hindi voice."
+
+    # undo puts each back
+    fake_ai.command = {"actions": [act("undo")]}
+    assert client.post("/voice/text", json={"text": "undo"}).json()["reply"] == "Undone: Now using other for photos."
+    assert client.get("/settings").json()["photo_model"]["source"] == "default"
+    client.post("/voice/text", json={"text": "undo"})
+    assert client.get("/settings").json()["voice"]["value"] == "sara"
+
+
+@pytest.mark.skipif(not (VOICES / "en_US-lessac-medium.onnx").is_file(), reason="Piper voice not downloaded")
+def test_piper_speaks(client, monkeypatch):
+    """The real local voice (needs data/voices/en_US-lessac-medium.onnx)."""
+    from app.ai.registry import get_registry
+    from app.config import get_settings
+    monkeypatch.setenv("SARA_VOICES_DIR", str(VOICES))
+    get_settings.cache_clear()
+    get_registry.cache_clear()
+    audio = client.post("/speak", json={"text": "Add 2 L of Milk? Say yes or no.", "voice": "sara"})
+    assert audio.status_code == 200, audio.text
+    assert 1.5 < float(audio.headers["x-sara-seconds"]) < 5
+    with wave.open(io.BytesIO(audio.content)) as w:
+        assert w.getframerate() == 22050 and w.getnchannels() == 1
+    get_registry.cache_clear()

@@ -1,0 +1,189 @@
+"""Making speech: what to say -> a WAV, with a cache and speaking ahead.
+
+- **Cache.** Each recording is kept under data/speech/, named by the voice and the words, so
+  "Say yes or no." or "Cancelled, nothing changed." is made once. The oldest go when the
+  folder is over SARA_SPEECH_CACHE_MB.
+- **Ahead.** When a voice command is answered, its reply starts being spoken right away
+  (SARA_SPEAK_AHEAD), so it's usually ready by the time the touch screen asks for it. Asking
+  while it's still being made waits for that same job instead of starting another.
+- **By key.** Each answer names its recording (`speech_url`: /speech/<key>); the words and
+  voice are kept beside it, so it can be made again if it was dropped from the cache.
+- One job queue for all of it, so the Jetson's CPU isn't overrun.
+"""
+
+import hashlib
+import json
+import logging
+import os
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from app.ai.registry import ModelRegistry
+from app.config import get_settings
+from app.speech.base import SpeechError, wav_seconds
+from app.speech.spoken import spoken
+
+log = logging.getLogger("sara.speech")
+
+MAX_CHARS = 1000
+WAIT_SECONDS = 60
+
+
+@dataclass
+class Speech:
+    wav: bytes
+    voice_id: str
+    seconds: Optional[float]
+    cached: bool  # made earlier (or ahead), not for this request
+    latency_ms: int
+
+
+class Speaker:
+    def __init__(self, workers: int = 1):
+        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="speech")
+        self._lock = threading.Lock()
+        self._jobs: dict[str, Future] = {}
+
+    @staticmethod
+    def _key(registry: ModelRegistry, voice_id: str, words: str) -> str:
+        spec = registry.voice_spec(voice_id)
+        return hashlib.sha256(json.dumps([spec.model_dump(mode="json"), words]).encode()).hexdigest()[:32]
+
+    @staticmethod
+    def _file(key: str) -> Path:
+        return get_settings().speech_cache_dir / f"{key}.wav"
+
+    def _make(self, registry: ModelRegistry, voice_id: str, words: str, key: str) -> bytes:
+        started = time.perf_counter()
+        engine = registry.speech_engine(voice_id)
+        problem = engine.problem()
+        if problem:
+            raise SpeechError(problem)
+        wav = engine.synthesize(words)
+        log.info("speech voice=%s chars=%d seconds=%.1f latency_ms=%d", voice_id, len(words),
+                 wav_seconds(wav) or 0, (time.perf_counter() - started) * 1000)
+        path = self._file(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".part")
+        temporary.write_bytes(wav)
+        temporary.replace(path)
+        self._trim(path.parent)
+        return wav
+
+    def _trim(self, folder: Path) -> None:
+        limit = get_settings().speech_cache_mb * 1024 * 1024
+        files = sorted(folder.glob("*.wav"), key=lambda p: p.stat().st_mtime)
+        total = sum(p.stat().st_size for p in files)
+        while files and total > limit:
+            oldest = files.pop(0)
+            total -= oldest.stat().st_size
+            oldest.unlink(missing_ok=True)
+        week_ago = time.time() - 7 * 86400
+        for note in folder.glob("*.json"):  # words of recordings never asked for
+            if not note.with_suffix(".wav").exists() and note.stat().st_mtime < week_ago:
+                note.unlink(missing_ok=True)
+
+    def _job(self, registry: ModelRegistry, voice_id: str, words: str) -> tuple[str, Optional[Future], bool]:
+        """The cache key, the job making it (None when it's already in the cache), and whether
+        that job was already under way."""
+        key = self._key(registry, voice_id, words)
+        with self._lock:
+            if self._file(key).is_file():
+                return key, None, False
+            job = self._jobs.get(key)
+            if job is not None:
+                return key, job, True
+            job = self._pool.submit(self._make, registry, voice_id, words, key)
+            self._jobs[key] = job
+            job.add_done_callback(lambda _f: self._forget(key))
+            return key, job, False
+
+    def _forget(self, key: str) -> None:
+        with self._lock:
+            self._jobs.pop(key, None)
+
+    @staticmethod
+    def _words(text: str) -> str:
+        words = spoken(text)
+        if not words:
+            raise SpeechError("There's nothing to say")
+        if len(words) > MAX_CHARS:
+            raise SpeechError(f"That's too long to say (over {MAX_CHARS} characters)")
+        return words
+
+    def speak(self, registry: ModelRegistry, voice_id: str, text: str) -> Speech:
+        started = time.perf_counter()
+        words = self._words(text)
+        key, job, ahead = self._job(registry, voice_id, words)
+        if job is None:
+            path = self._file(key)
+            wav = path.read_bytes()
+            os.utime(path)  # recently used: kept longest
+            cached = True
+        else:
+            wav = job.result(timeout=WAIT_SECONDS)
+            cached = ahead
+        return Speech(wav=wav, voice_id=voice_id, seconds=wav_seconds(wav), cached=cached,
+                      latency_ms=int((time.perf_counter() - started) * 1000))
+
+    def prepare(self, registry: ModelRegistry, voice_id: str, text: str, ahead: bool = True) -> Optional[str]:
+        """A key for these words in this voice (for /speech/<key>), started now when `ahead`.
+        None when it can't be said; problems are logged, and reported when it's asked for."""
+        try:
+            words = self._words(text)
+            key = self._key(registry, voice_id, words)
+        except (SpeechError, KeyError) as exc:
+            log.info("nothing to speak: %s", exc)
+            return None
+        note = self._file(key).with_suffix(".json")
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text(json.dumps({"voice": voice_id, "words": words}))
+        if ahead and registry.speech_engine(voice_id).problem() is None:
+            _key, job, _ahead = self._job(registry, voice_id, words)
+            if job is not None:
+                job.add_done_callback(lambda f: f.exception() and log.warning("speaking ahead failed: %s",
+                                                                              f.exception()))
+        return key
+
+    def fetch(self, registry: ModelRegistry, key: str) -> Speech:
+        """The recording named by prepare(); made now if it isn't ready. KeyError if unknown."""
+        started = time.perf_counter()
+        path = self._file(key)
+        with self._lock:
+            job = self._jobs.get(key)
+        if job is None and path.is_file():
+            os.utime(path)
+            wav, cached = path.read_bytes(), True
+            voice_id = self._voice_of(key)
+        elif job is not None:
+            wav, cached = job.result(timeout=WAIT_SECONDS), True
+            voice_id = self._voice_of(key)
+        else:
+            note = path.with_suffix(".json")
+            if not note.is_file():
+                raise KeyError(key)
+            meta = json.loads(note.read_text())
+            return self.speak(registry, meta["voice"], meta["words"])
+        return Speech(wav=wav, voice_id=voice_id, seconds=wav_seconds(wav), cached=cached,
+                      latency_ms=int((time.perf_counter() - started) * 1000))
+
+    def _voice_of(self, key: str) -> str:
+        note = self._file(key).with_suffix(".json")
+        try:
+            return json.loads(note.read_text())["voice"]
+        except (OSError, ValueError, KeyError):
+            return ""
+
+
+_speaker: Optional[Speaker] = None
+
+
+def get_speaker() -> Speaker:
+    global _speaker
+    if _speaker is None:
+        _speaker = Speaker()
+    return _speaker

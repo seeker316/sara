@@ -139,6 +139,15 @@ class Routine(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+class Setting(SQLModel, table=True):
+    """A choice that can change while SARA runs ("voice": "sara-hindi", "command_model":
+    "claude-haiku"), set by voice or PUT /settings. It wins over the .env value."""
+
+    key: str = Field(primary_key=True)
+    value: str
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
 class ShoppingItem(SQLModel, table=True):
     """Something to buy. Linked to a product when known; free text otherwise ("birthday candles").
     Buying the product (new stock) ticks its open entry off automatically."""
@@ -148,7 +157,8 @@ class ShoppingItem(SQLModel, table=True):
     name: str  # the product's name when added, or the free text
     quantity_note: Optional[str] = None  # e.g. "2 kg", "the big pack"
     added_by: Optional[int] = Field(default=None, foreign_key="person.id")
-    source: str = "manual"  # manual, low_stock (prediction, later), ...
+    for_id: Optional[int] = Field(default=None, foreign_key="person.id")  # whose it is ("for Raj"); empty = everyone
+    source: str = "manual"  # manual, voice, finished (ran out), ...
     created_at: datetime = Field(default_factory=utcnow)
     done_at: Optional[datetime] = Field(default=None, index=True)
 
@@ -319,6 +329,9 @@ class VoiceCommand(SQLModel, table=True):
     # done (carried out, or nothing to do), pending (waiting for yes/no), cancelled or expired
     status: str = Field(default="done", index=True)
     pending_actions: Optional[str] = None  # JSON: the actions to run on "yes"
+    # JSON: the actions to run on "no", when "no" is an answer rather than "cancel" ("Juice is
+    # shared by everyone. Should it be just yours?": no adds it to the shared stock)
+    if_no: Optional[str] = None
     changed: bool = False  # whether anything in stock or the shopping list changed
     # JSON: rows created and values before the change, used by undo (app.commands.act)
     changes: Optional[str] = None

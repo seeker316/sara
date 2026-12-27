@@ -1,6 +1,8 @@
 """Shared test helpers: generated barcode photos and PDFs, a fake product database and a scripted AI model."""
 
+import io
 import json
+import wave
 from io import BytesIO
 from typing import Optional
 
@@ -10,6 +12,7 @@ from PIL import Image
 from app.ai.base import Provider, RawResponse, Usage
 from app.ai.registry import ModelRegistry, ModelSpec, ModelsConfig
 from app.barcode.lookup import BarcodeSource, LookupUnavailable, ProductFacts
+from app.speech.base import SpeechEngine, VoiceSpec
 
 
 def barcode_photo(*codes: str, fmt=zxingcpp.BarcodeFormat.EAN13, size=(1400, 1000)) -> bytes:
@@ -133,14 +136,44 @@ def act(kind, name=None, **fields):
     return action
 
 
-def use_fakes(app, provider, sources):
-    """Point the app at a scripted model and fake barcode sources (undo with dependency_overrides.clear())."""
+class FakeSpeech(SpeechEngine):
+    """A voice that 'speaks' a short WAV and remembers what it was asked to say."""
+
+    name = "fake"
+    said: list = []  # (voice id, words), shared by all fake voices
+
+    def problem(self):
+        return self.spec.options.get("problem")
+
+    def synthesize(self, text):
+        FakeSpeech.said.append((self.spec.id, text))
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\x00\x00" * 8000)  # half a second of silence
+        return buffer.getvalue()
+
+
+FAKE_VOICES = [VoiceSpec(id="sara", engine="fake", language="en", description="English"),
+               VoiceSpec(id="sara-hindi", engine="fake", language="hi", description="Hindi"),
+               VoiceSpec(id="broken", engine="fake", options={"problem": "voice file missing"})]
+
+
+def use_fakes(app, provider, sources, models=None):
+    """Point the app at a scripted model, fake voices and fake barcode sources (undo with
+    dependency_overrides.clear()). `models`: more model specs, all answered by the same provider."""
     from app.ai.registry import get_registry
     from app.barcode.lookup import get_barcode_sources
-    config = ModelsConfig.model_construct(default="fake", models=[provider.spec])
+    config = ModelsConfig.model_construct(default="fake", models=[provider.spec, *(models or [])],
+                                          voices=FAKE_VOICES, default_voice="sara")
     registry = ModelRegistry(config, secrets=lambda n: None, providers={"fake": lambda *a, **k: provider})
+    registry._engines["fake"] = FakeSpeech
+    FakeSpeech.said = []
     app.dependency_overrides[get_registry] = lambda: registry
     app.dependency_overrides[get_barcode_sources] = lambda: sources
+    return registry
 
 
 def wav(seconds=1.0, rate=16000, loud=True, frequency=440) -> bytes:

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from pydantic import BaseModel
 from sqlmodel import Session
 
+from app import choices
 from app.ai.registry import ModelRegistry, get_registry
 from app.api.ai import CallInfo, http_errors, read_uploads, split_bills
 from app.barcode.codes import normalize_code
@@ -49,7 +50,7 @@ def analyze(
         raise HTTPException(422, "Send at least one photo or bill")
     with http_errors():
         analysis = analyze_trip(
-            session, photos, bill_files, lambda: registry.provider(model), sources, hints=hints,
+            session, photos, bill_files, lambda: registry.provider(model or choices.chosen(session, choices.PHOTO_MODEL)), sources, hints=hints,
             single_item=single_item, image_max_side=settings.ai_image_max_side,
             bill_max_pages=settings.bill_max_pages,
         )

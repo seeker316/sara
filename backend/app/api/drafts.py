@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlmodel import Session, col, select
 
+from app import choices
 from app.ai.registry import ModelRegistry, get_registry
 from app.ai.schema import BillCharge
 from app.api.ai import http_errors, read_uploads, split_bills
@@ -287,7 +288,7 @@ def create_draft(
     if not photos and not bill_files:
         raise HTTPException(422, "Send at least one photo or bill")
     with http_errors():
-        analysis = analyze_trip(session, photos, bill_files, lambda: registry.provider(model), sources, hints=hints,
+        analysis = analyze_trip(session, photos, bill_files, lambda: registry.provider(model or choices.chosen(session, choices.PHOTO_MODEL)), sources, hints=hints,
                                 single_item=single_item, image_max_side=settings.ai_image_max_side,
                                 bill_max_pages=settings.bill_max_pages)
     analysis.result.warnings[:0] = notes
@@ -331,7 +332,7 @@ def add_bill(
         raise HTTPException(409, "This draft already has a bill; fix its lines instead")
     files = read_uploads(bills)
     with http_errors():
-        bill = analyze_bill(files, lambda: registry.provider(model), hints=hints,
+        bill = analyze_bill(files, lambda: registry.provider(model or choices.chosen(session, choices.PHOTO_MODEL)), hints=hints,
                             max_pages=settings.bill_max_pages, max_side=settings.ai_image_max_side)
     try:
         draft = service.add_bill(session, draft, settings.uploads_dir, files, bill)

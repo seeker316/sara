@@ -7,6 +7,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from sqlmodel import Session
 
+from app import choices
 from app.ai.registry import ModelRegistry, get_registry
 from app.api.ai import http_errors
 from app.api.drafts import DraftRead, to_read
@@ -108,7 +109,7 @@ def draft_from_camera(
     settings = get_settings()
     picture = _camera_call(lambda: camera.capture(light=light))
     with http_errors():
-        analysis = analyze_trip(session, [picture], [], lambda: registry.provider(model), sources, hints=hints,
+        analysis = analyze_trip(session, [picture], [], lambda: registry.provider(model or choices.chosen(session, choices.PHOTO_MODEL)), sources, hints=hints,
                                 single_item=single_item, image_max_side=settings.ai_image_max_side,
                                 bill_max_pages=settings.bill_max_pages)
     draft = draft_service.create_draft(session, settings.uploads_dir, [picture], analysis, hints=hints,

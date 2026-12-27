@@ -22,6 +22,16 @@ class PersonRead(_Read):
     name: str
 
 
+class PersonDeleted(BaseModel):
+    """What deleting someone changed. Their history (who bought or used what) stays, without the name."""
+
+    deleted: str  # the name
+    stock_lots: int  # their personal stock lots (in use), now nobody's, or given_to's
+    given_to: Optional[str] = None  # who got their stock, if anyone
+    routines_removed: int
+    list_entries_for_everyone: int  # shopping-list entries that were for them
+
+
 # stores
 class StoreCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
@@ -173,7 +183,8 @@ class ShoppingCreate(BaseModel):
     product_id: Optional[int] = None
     name: Optional[str] = Field(default=None, max_length=120, description="Free text when there's no product")
     quantity_note: Optional[str] = Field(default=None, max_length=60, examples=["2 kg"])
-    person_id: Optional[int] = None
+    person_id: Optional[int] = Field(default=None, description="Who added it")
+    for_id: Optional[int] = Field(default=None, description="Whose it is (\"for Raj\"); empty = everyone")
 
 
 class ShoppingRead(_Read):
@@ -181,8 +192,11 @@ class ShoppingRead(_Read):
     product_id: Optional[int]
     name: str
     quantity_note: Optional[str]
-    added_by: Optional[int]
-    source: str
+    added_by: Optional[int]  # who added it
+    for_id: Optional[int]  # whose it is; None = everyone
+    for_name: Optional[str] = None  # that person's name
+    label: str = ""  # to show or say: "Juice (2 L, for Prateek)"
+    source: str  # manual, voice, finished (ran out)
     created_at: datetime
     done_at: Optional[datetime]
 
