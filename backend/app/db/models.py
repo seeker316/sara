@@ -296,6 +296,9 @@ class VoiceCommand(SQLModel, table=True):
     english: Optional[str] = None
     actions: Optional[str] = None  # JSON: the model's actions, as understood
     reply: str = ""
+    # done (carried out, or nothing to do), pending (waiting for yes/no), cancelled or expired
+    status: str = Field(default="done", index=True)
+    pending_actions: Optional[str] = None  # JSON: the actions to run on "yes"
     changed: bool = False  # whether anything in stock or the shopping list changed
     # JSON: rows created and values before the change, used by undo (app.commands.act)
     changes: Optional[str] = None

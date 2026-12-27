@@ -2,7 +2,11 @@
 
 The HMI sends the raw recording as the request body (Content-Type: audio/wav, 16-bit mono,
 16 kHz, or 8 kHz from a Bluetooth speaker) and shows `text`, then `reply`. What was said is
-turned into actions (app.commands) and carried out: stock, the shopping list, questions, undo.
+turned into actions (app.commands): stock, the shopping list, questions, undo.
+
+Changes wait for a yes (SARA_VOICE_CONFIRM): the reply asks "Add 2 L of Milk? Say yes or no.",
+`pending` is true, and the next "yes" / "no" (spoken, typed, or POST /voice/{id}/confirm or
+/cancel from a button) decides. A new request instead of yes/no drops the waiting one.
 """
 
 import json
@@ -19,7 +23,9 @@ from app.ai.base import ProviderError
 from app.ai.extract import ExtractionFailedError
 from app.ai.registry import ModelRegistry, get_registry
 from app.api.ai import http_errors
-from app.commands.act import Outcome, carry_out, undo_last
+from app.commands.act import (CANCELLED, DONE, EXPIRED, PENDING, Outcome, cancel_command, carry_out,
+                              confirm_command, pending_command, undo_last, yes_or_no)
+from app.commands.understand import ActionKind
 from app.commands.understand import understand
 from app.config import get_settings
 from app.db.models import Product, Store, VoiceCommand
@@ -52,6 +58,8 @@ class VoiceResponse(BaseModel):
     latency_ms: Optional[int]  # speech and command together
     actions: list[ActionInfo] = []
     command_id: Optional[int] = None  # this command in GET /voice/history
+    pending: bool = False  # true: nothing changed yet; `reply` asks, and yes/no or the buttons decide
+    status: Optional[str] = None  # done, pending, cancelled, expired
 
 
 class TextCommand(BaseModel):
@@ -62,12 +70,22 @@ class UndoResponse(BaseModel):
     reply: str
 
 
+class DecisionResponse(BaseModel):
+    """The answer to a confirm or cancel button."""
+
+    command_id: int
+    status: str  # done or cancelled
+    reply: str  # what SARA did ("Added 2 L of Milk.") or "Cancelled, nothing changed."
+    actions: list[ActionInfo] = []
+
+
 class CommandRead(BaseModel):
     id: int
     source: str
     text: str
     english: Optional[str]
     reply: str
+    status: str
     changed: bool
     actions: list[dict]
     model_id: Optional[str]
@@ -99,17 +117,35 @@ async def _read_body(request: Request) -> bytes:
 
 def act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str],
            source: str) -> tuple[Optional[Outcome], int]:
-    """Understand and carry out a command. A failing model doesn't lose what was heard: the
-    reply says so instead. Returns the outcome and the command model's latency."""
+    """Understand and carry out a command, or answer the question SARA is waiting on. A failing
+    model doesn't lose what was heard: the reply says so instead. Returns the outcome and the
+    command model's latency (0 when no model was needed)."""
+    settings = get_settings()
+    waiting = pending_command(session, settings.voice_confirm_seconds)
+    if waiting is not None:
+        answer = yes_or_no(text)
+        if answer is None and english:
+            answer = yes_or_no(english)
+        if answer is not None:
+            log.info("command %d %s by voice (no model)", waiting.id, "confirmed" if answer else "cancelled")
+            return (confirm_command if answer else cancel_command)(session, waiting), 0
     try:
-        actions, call = understand(registry.provider(get_settings().command_model), session, text, english)
+        actions, call = understand(registry.provider(settings.command_model), session, text, english,
+                                   waiting=waiting.reply if waiting else None)
     except (ProviderError, ExtractionFailedError) as exc:
         log.warning("command not understood: %s", exc)
         return None, 0
-    outcome = carry_out(session, text, english, actions, source=source, model_id=call.model_id,
-                        latency_ms=call.latency_ms)
-    log.info("command model=%s actions=%s latency_ms=%d changed=%s", call.model_id,
-             [a.kind.value for a in actions], call.latency_ms, outcome.command.changed)
+    kinds = {a.kind for a in actions}
+    if waiting is not None:
+        if ActionKind.confirm in kinds:
+            return confirm_command(session, waiting), call.latency_ms
+        if kinds & {ActionKind.cancel, ActionKind.undo}:
+            return cancel_command(session, waiting), call.latency_ms
+        cancel_command(session, waiting)  # a new request replaces the one waiting for yes/no
+    outcome = carry_out(session, text, english, actions, confirm=settings.voice_confirm, source=source,
+                        model_id=call.model_id, latency_ms=call.latency_ms)
+    log.info("command model=%s actions=%s latency_ms=%d status=%s changed=%s", call.model_id,
+             [a.kind.value for a in actions], call.latency_ms, outcome.command.status, outcome.command.changed)
     return outcome, call.latency_ms
 
 
@@ -159,6 +195,7 @@ async def voice(
         model_id=heard.call.model_id if heard.call else None,
         latency_ms=None if speech_ms is None else speech_ms + command_ms,
         actions=_actions(outcome), command_id=outcome.command.id if outcome else None,
+        pending=bool(outcome and outcome.pending), status=outcome.command.status if outcome else None,
     )
 
 
@@ -173,7 +210,39 @@ async def text_command(body: TextCommand, session: Session = Depends(get_session
         outcome, latency = await run_in_threadpool(act_on, session, registry, text, None, "text")
     return VoiceResponse(text=text, reply=outcome.reply if outcome else NOT_UNDERSTOOD, english=text, language=None,
                          seconds=None, model_id=None, latency_ms=latency, actions=_actions(outcome),
-                         command_id=outcome.command.id if outcome else None)
+                         command_id=outcome.command.id if outcome else None,
+                         pending=bool(outcome and outcome.pending),
+                         status=outcome.command.status if outcome else None)
+
+
+def _waiting(session: Session, command_id: int) -> VoiceCommand:
+    command = session.get(VoiceCommand, command_id)
+    if command is None:
+        raise HTTPException(404, "No such command")
+    if command.status == PENDING:
+        pending_command(session, get_settings().voice_confirm_seconds)  # expires it if it is too old
+        session.refresh(command)
+    message = {DONE: "That was already done.", CANCELLED: "That was already cancelled.",
+               EXPIRED: "That waited too long and was dropped. Please say it again."}
+    if command.status != PENDING:
+        raise HTTPException(409, message.get(command.status, "That isn't waiting for a yes or no."))
+    return command
+
+
+@router.post("/{command_id}/confirm", response_model=DecisionResponse)
+def confirm(command_id: int, session: Session = Depends(get_session)):
+    """Yes, for a command waiting for confirmation (the ✓ button). The same as saying "yes"."""
+    outcome = confirm_command(session, _waiting(session, command_id))
+    return DecisionResponse(command_id=command_id, status=outcome.command.status, reply=outcome.reply,
+                            actions=_actions(outcome))
+
+
+@router.post("/{command_id}/cancel", response_model=DecisionResponse)
+def cancel(command_id: int, session: Session = Depends(get_session)):
+    """No, for a command waiting for confirmation (the ✗ button). The same as saying "no"."""
+    outcome = cancel_command(session, _waiting(session, command_id))
+    return DecisionResponse(command_id=command_id, status=outcome.command.status, reply=outcome.reply,
+                            actions=_actions(outcome))
 
 
 @router.post("/undo", response_model=UndoResponse)
@@ -186,6 +255,7 @@ def undo(session: Session = Depends(get_session)):
 def history(limit: int = Query(20, ge=1, le=200), session: Session = Depends(get_session)):
     """Recent commands, newest first: what was said, understood and done."""
     commands = session.exec(select(VoiceCommand).order_by(col(VoiceCommand.id).desc()).limit(limit)).all()
-    return [CommandRead(id=c.id, source=c.source, text=c.text, english=c.english, reply=c.reply, changed=c.changed,
+    return [CommandRead(id=c.id, source=c.source, text=c.text, english=c.english, reply=c.reply, status=c.status,
+                        changed=c.changed,
                         actions=json.loads(c.actions or "[]"), model_id=c.model_id, created_at=c.created_at,
                         undone_at=c.undone_at) for c in commands]

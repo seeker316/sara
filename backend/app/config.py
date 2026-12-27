@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     voice_max_seconds: float = 30
     # The model that turns what was said into actions (text only; empty = the default model).
     command_model: Optional[str] = None
+    # Ask "Add 2 L of Milk? Say yes or no." before changing stock or the shopping list, and how
+    # long such a question waits for the answer.
+    voice_confirm: bool = True
+    voice_confirm_seconds: float = 120
 
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data

@@ -53,15 +53,22 @@ def test_voice_hears_and_acts(client, fake_ai, toothpaste):
     response = _say(client, wav(2))
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["text"] == "do litre doodh add karo" and body["reply"] == "Added 2 L of Milk (new product)."
+    assert body["text"] == "do litre doodh add karo"
+    assert body["reply"] == "Add 2 L of Milk (new product)? Say yes or no." and body["pending"]
     assert body["english"] == "add 2 litres of milk" and body["language"] == "hi-en"
     assert body["seconds"] == 2 and body["model_id"] == "fake" and body["latency_ms"] is not None
     assert body["actions"][0]["kind"] == "add_stock" and body["actions"][0]["changed"] and body["command_id"]
+    assert client.get("/inventory").json() == []  # waits for yes
     heard_prompt, command_prompt = fake_ai.prompts
     assert "ears of SARA" in heard_prompt and "Colgate" in heard_prompt and "Blinkit" in heard_prompt
     assert fake_ai.media == [["audio/wav"], []]  # the recording went to the speech model; the command is text
     assert "do litre doodh add karo" in command_prompt and "add 2 litres of milk" in command_prompt
     assert f"{toothpaste['id']}: Colgate Toothpaste, g, pack of 150 g" in command_prompt
+
+    fake_ai.heard = {"text": "haan", "english": "yes", "language": "hi"}
+    yes = _say(client, wav(1)).json()
+    assert yes["text"] == "haan" and yes["reply"] == "Added 2 L of Milk (new product)." and not yes["pending"]
+    assert yes["command_id"] == body["command_id"] and len(fake_ai.prompts) == 3  # no command model for yes
     milk = [line for line in client.get("/inventory").json() if line["name"] == "Milk"]
     assert milk and milk[0]["base_unit"] == "ml" and milk[0]["remaining"] == 2000
 

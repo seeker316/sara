@@ -27,7 +27,7 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Stock | `GET /inventory`, `GET /inventory/expiring`, `POST /inventory/products/{id}/use`, `/inventory/lots/...` |
 | Lists | `GET/POST /shopping`, `POST /shopping/{id}/done` |
 | Catalog | `/products`, `GET /barcodes/{code}`, `POST /barcodes/scan`, `/people`, `/stores` |
-| Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/undo`, `GET /voice/history` |
+| Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
 | AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models) |
 
 With `SARA_API_TOKEN` set, every endpoint except `/health` needs the header `X-Sara-Token`.
@@ -73,9 +73,17 @@ answers `{"text": ..., "reply": ...}`, e.g. `"do litre doodh aaya"` and `"Added 
     stock changed since.
 
   When something is missing ("How much ghee did you buy?") or unknown, `reply` asks instead of
-  guessing. An unknown product that was bought is created. `actions` lists what was done.
+  guessing. An unknown product that was bought is created; "one bottle of milk is 1 litre" gives
+  a product counted in pieces its size (its stock is converted). `actions` lists what was done.
+- **Confirming.** Anything that would change stock or the shopping list waits for a yes: the
+  reply asks "Add 2 L of Milk? Say yes or no.", `pending` is true and nothing is saved yet. The
+  next "yes / haan / theek hai" or "no / nahi / cancel" decides (short answers are recognised
+  without a model), as do `POST /voice/{command_id}/confirm` and `/cancel` for on-screen
+  buttons. Saying something else instead drops the waiting command, and so does waiting
+  longer than `SARA_VOICE_CONFIRM_SECONDS` (120). Questions answer straight away.
+  `SARA_VOICE_CONFIRM=false` acts without asking.
 - **Other endpoints.** `POST /voice/text` takes a typed command (`{"text": "used 3 eggs"}`) and
-  answers the same way. `POST /voice/undo` undoes the last change. `GET /voice/history` lists
+  answers the same way (confirming included). `POST /voice/undo` undoes the last change. `GET /voice/history` lists
   recent commands with what was understood and done. `POST /voice?act=false` only transcribes.
 
 Recordings are not stored. The command log keeps the words and actions, so a local phrase

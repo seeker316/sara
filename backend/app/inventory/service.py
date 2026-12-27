@@ -120,6 +120,7 @@ def use_product(
     *,
     person_id: Optional[int] = None,
     note: Optional[str] = None,
+    commit: bool = True,
 ) -> UseResult:
     """Use some of a product without picking a lot: whatever expires first goes first,
     then the oldest purchase."""
@@ -144,9 +145,12 @@ def use_product(
         session.add(lot)
         touched.append(lot)
         left -= take
-    session.commit()
-    for lot in touched:
-        session.refresh(lot)
+    if commit:
+        session.commit()
+        for lot in touched:
+            session.refresh(lot)
+    else:
+        session.flush()
     return UseResult(used=wanted - max(left, 0.0), short=max(left, 0.0), lots=touched)
 
 
@@ -160,6 +164,7 @@ def set_remaining(
     unit: Optional[str] = None,
     person_id: Optional[int] = None,
     note: Optional[str] = None,
+    commit: bool = True,
 ) -> StockLot:
     """Correct what's left, either as a fraction of the pack (0.5 = half) or an amount."""
     _require_active(lot)
@@ -178,8 +183,7 @@ def set_remaining(
     session.add(StockEvent(lot_id=lot.id, kind=StockEventKind.set_remaining,
                            amount=lot.remaining, person_id=person_id, note=note, at=now))
     session.add(lot)
-    session.commit()
-    session.refresh(lot)
+    _save(session, lot, commit)
     return lot
 
 
@@ -189,6 +193,7 @@ def finish(
     *,
     person_id: Optional[int] = None,
     note: Optional[str] = None,
+    commit: bool = True,
 ) -> StockLot:
     _require_active(lot)
     now = utcnow()
@@ -196,9 +201,17 @@ def finish(
     session.add(StockEvent(lot_id=lot.id, kind=StockEventKind.finish,
                            person_id=person_id, note=note, at=now))
     session.add(lot)
-    session.commit()
-    session.refresh(lot)
+    _save(session, lot, commit)
     return lot
+
+
+def _save(session: Session, lot: StockLot, commit: bool) -> None:
+    """Commit now, or only flush so the caller can commit (or roll back) several changes as one."""
+    if commit:
+        session.commit()
+        session.refresh(lot)
+    else:
+        session.flush()
 
 
 @dataclass

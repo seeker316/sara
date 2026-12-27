@@ -1,4 +1,5 @@
-"""Voice commands: what was said turned into changes to stock and the shopping list, and undo."""
+"""Voice commands: what was said turned into changes to stock and the shopping list, confirming
+them first, and undo."""
 
 from datetime import date
 
@@ -17,12 +18,23 @@ def fake_ai():
     app.dependency_overrides.clear()
 
 
-def say(client, fake_ai, *actions, text="something"):
-    """Type a command; the scripted model 'understands' it as the given actions. Returns the reply."""
+def ask(client, fake_ai, *actions, text="something") -> dict:
+    """Type a command; the scripted model 'understands' it as the given actions."""
     fake_ai.command = {"actions": list(actions)}
     response = client.post("/voice/text", json={"text": text})
     assert response.status_code == 200, response.text
-    return response.json()["reply"]
+    return response.json()
+
+
+def say(client, fake_ai, *actions, text="something"):
+    """Type a command and say "yes" if SARA asks to confirm. Returns what SARA finally replied."""
+    body = ask(client, fake_ai, *actions, text=text)
+    if body["pending"]:
+        assert body["reply"].endswith("? Say yes or no."), body["reply"]
+        confirmed = client.post("/voice/text", json={"text": "yes"}).json()
+        assert not confirmed["pending"] and confirmed["command_id"] == body["command_id"]
+        return confirmed["reply"]
+    return body["reply"]
 
 
 def stock(client) -> dict[str, float]:
@@ -63,6 +75,7 @@ def test_stock_from_voice(client, fake_ai, toothpaste):
 
     history = client.get("/voice/history").json()
     assert history[0]["reply"] == reply and history[0]["source"] == "text" and history[0]["changed"]
+    assert history[0]["status"] == "done"
     assert [a["kind"] for a in history[0]["actions"]] == ["use", "list_add"]
 
 
@@ -126,3 +139,132 @@ def test_command_prompt_shows_the_household(client, fake_ai, toothpaste):
     text = build_command_prompt("doodh khatam", "the milk is finished",
                                 {"stock": "-", "products": "-", "shopping": "-"}, today=date(2026, 12, 27))
     assert "Sunday 27 December 2026" in text and 'In English: "the milk is finished"' in text
+
+
+# ---------- confirming first ----------
+
+def test_changes_wait_for_yes(client, fake_ai, toothpaste):
+    body = ask(client, fake_ai, act("add_stock", "milk", amount=2, unit="l"), act("list_add", "bread"),
+               act("ask_list"))
+    assert body["pending"] and body["status"] == "pending"
+    assert body["reply"] == ("The shopping list is empty. Add 2 L of Milk (new product) and add Bread to the "
+                             "shopping list? Say yes or no.")
+    assert [a["message"] for a in body["actions"] if a["changed"]] == ["add 2 L of Milk (new product)",
+                                                                       "add Bread to the shopping list"]
+    assert stock(client) == {} and shopping(client) == []  # nothing yet
+    assert client.get("/products", params={"q": "milk"}).json() == []
+
+    prompts = len(fake_ai.prompts)
+    yes = client.post("/voice/text", json={"text": "Haan, theek hai"}).json()
+    assert yes["reply"] == "Added 2 L of Milk (new product). Added Bread to the shopping list."
+    assert yes["status"] == "done" and not yes["pending"]
+    assert len(fake_ai.prompts) == prompts  # yes/no needs no model
+    assert stock(client) == {"Milk": 2000} and shopping(client) == ["Bread"]
+    assert client.post("/voice/undo").json()["reply"].startswith("Undone: Added 2 L of Milk")
+    assert stock(client) == {} and shopping(client) == []
+
+    # no: nothing changes, and there is nothing to undo
+    ask(client, fake_ai, act("add_stock", "toothpaste", product_id=toothpaste["id"], amount=1, unit="pack"))
+    no = client.post("/voice/text", json={"text": "nahi"}).json()
+    assert no["reply"] == "Cancelled, nothing changed." and no["status"] == "cancelled"
+    assert stock(client) == {}
+    assert client.post("/voice/undo").json()["reply"] == "There's nothing to undo."
+    assert [c["status"] for c in client.get("/voice/history").json()[:2]] == ["cancelled", "done"]
+
+
+def test_buttons_and_expiry(client, fake_ai, monkeypatch):
+    first = ask(client, fake_ai, act("list_add", "eggs"))
+    done = client.post(f"/voice/{first['command_id']}/confirm").json()
+    assert done == {"command_id": first["command_id"], "status": "done",
+                    "reply": "Added Eggs to the shopping list.", "actions": done["actions"]}
+    again = client.post(f"/voice/{first['command_id']}/confirm")
+    assert again.status_code == 409 and again.json()["detail"] == "That was already done."
+    assert client.post("/voice/999/confirm").status_code == 404
+
+    second = ask(client, fake_ai, act("list_add", "onions"))
+    assert client.post(f"/voice/{second['command_id']}/cancel").json()["reply"] == "Cancelled, nothing changed."
+    assert shopping(client) == ["Eggs"]
+
+    # a new request instead of yes/no replaces the waiting one
+    third = ask(client, fake_ai, act("list_add", "jam"))
+    fourth = ask(client, fake_ai, act("list_add", "butter"))
+    assert client.post(f"/voice/{third['command_id']}/confirm").status_code == 409
+    assert client.post("/voice/text", json={"text": "yes"}).json()["reply"] == "Added Butter to the shopping list."
+    assert shopping(client) == ["Butter", "Eggs"] and fourth["pending"]  # the list is alphabetical
+
+    # too old: dropped
+    from app.config import get_settings
+    monkeypatch.setenv("SARA_VOICE_CONFIRM_SECONDS", "0")
+    get_settings.cache_clear()
+    late = ask(client, fake_ai, act("list_add", "salt"))
+    expired = client.post(f"/voice/{late['command_id']}/confirm")
+    assert expired.status_code == 409 and "waited too long" in expired.json()["detail"]
+    assert "salt" not in " ".join(shopping(client)).lower()
+
+
+def test_longer_answers_go_to_the_model(client, fake_ai):
+    ask(client, fake_ai, act("list_add", "tea"))
+    fake_ai.prompts.clear()
+    fake_ai.command = {"actions": [act("confirm")]}
+    body = client.post("/voice/text", json={"text": "haan bhai jaldi se kar do please"}).json()
+    assert body["reply"] == "Added Tea to the shopping list."
+    [prompt] = fake_ai.prompts
+    assert 'SARA just asked: "Add Tea to the shopping list? Say yes or no."' in prompt
+    # with nothing waiting, a yes just says so
+    fake_ai.command = {"actions": [act("confirm")]}
+    assert client.post("/voice/text", json={"text": "yes"}).json()["reply"] == "There's nothing waiting for a yes or no."
+
+
+def test_confirmation_can_be_turned_off(client, fake_ai, monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setenv("SARA_VOICE_CONFIRM", "false")
+    get_settings.cache_clear()
+    body = ask(client, fake_ai, act("list_add", "rice"))
+    assert not body["pending"] and body["reply"] == "Added Rice to the shopping list."
+
+
+def test_yes_or_no_words():
+    from app.commands.act import yes_or_no
+    for text in ["yes", "Haan.", "haan ji", "theek hai", "OK, go ahead", "sahi hai", "yes please", "Yeah, add it"]:
+        assert yes_or_no(text) is True, text
+    for text in ["no", "Nahi.", "cancel", "mat karo", "no, that's wrong", "rehne do"]:
+        assert yes_or_no(text) is False, text
+    for text in ["", "add milk", "yes add 2 litres of milk and bread too", "haan aur bread bhi"]:
+        assert yes_or_no(text) is None, text
+
+
+# ---------- sizes of packs and bottles ----------
+
+def test_bottle_sizes(client, fake_ai):
+    # bought by the bottle, size unknown: counted in pieces
+    assert say(client, fake_ai, act("add_stock", "milk", amount=4, unit="pack")) == "Added 4 pcs of Milk (new product)."
+    say(client, fake_ai, act("use", "milk", amount=1, unit="pcs"))
+    assert say(client, fake_ai, act("add_stock", "milk", amount=2, unit="l")) == \
+        'Milk is counted in pieces. How big is one? Say, for example, "one bottle of Milk is 1 litre".'
+    # "one bottle of milk is 1 litre": converted, history included
+    assert say(client, fake_ai, act("set_pack", "milk", pack_size=1, pack_unit="l")) == \
+        "Noted: one Milk is 1 L. Milk is now measured in ml; 3 L in stock."
+    assert stock(client) == {"Milk": 3000}
+    assert say(client, fake_ai, act("add_stock", "milk", amount=2, unit="pack")) == "Added 2 L of Milk."
+    assert say(client, fake_ai, act("use", "milk", amount=500, unit="ml")) == "Used 500 ml of Milk; 4.5 L left."
+    # undo the use, the purchase, then the conversion
+    for _ in range(3):
+        client.post("/voice/undo")
+    assert stock(client) == {"Milk": 3}
+    milk = client.get("/products", params={"q": "milk"}).json()[0]
+    assert milk["base_unit"] == "pcs" and milk["package_size"] is None
+
+    # a new product with its size said: "1 bottle of water, 2 litres"
+    assert say(client, fake_ai, act("add_stock", "water", amount=1, unit="pack", pack_size=2, pack_unit="l")) == \
+        "Added 2 L of Water (new product)."
+    assert say(client, fake_ai, act("add_stock", "water", amount=3, unit="pack")) == "Added 6 L of Water."
+    # an existing product counted in pieces, bought with its size
+    assert say(client, fake_ai, act("add_stock", "milk", amount=2, unit="pack", pack_size=500, pack_unit="ml")) == \
+        "Added 1 L of Milk."
+    assert stock(client)["Milk"] == 2500  # the 3 bottles became 500 ml each
+
+
+def test_something_unknown_ran_out(client, fake_ai):
+    assert say(client, fake_ai, act("finished", "coffee")) == "Coffee isn't in stock. Added it to the shopping list."
+    assert say(client, fake_ai, act("finished", "coffee")) == "Coffee isn't in stock. It's on the shopping list."
+    assert shopping(client) == ["Coffee"]
