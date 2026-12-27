@@ -137,7 +137,7 @@ def test_command_prompt_shows_the_household(client, fake_ai, toothpaste):
     assert f"{toothpaste['id']}: Colgate Toothpaste, 150 g left" in prompt
     assert "Bread" in prompt and "{" not in prompt.split("JSON Schema:")[0]  # no placeholder left unfilled
     text = build_command_prompt("doodh khatam", "the milk is finished",
-                                {"stock": "-", "products": "-", "shopping": "-"}, today=date(2026, 12, 27))
+                                {"stock": "-", "products": "-", "shopping": "-", "people": "-"}, today=date(2026, 12, 27))
     assert "Sunday 27 December 2026" in text and 'In English: "the milk is finished"' in text
 
 

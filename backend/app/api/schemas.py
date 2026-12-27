@@ -45,6 +45,9 @@ class ProductCreate(BaseModel):
     aliases: list[str] = Field(default_factory=list, description="Other names, e.g. as printed on bills")
     shelf_life_days: Optional[int] = Field(default=None, ge=0, le=3650,
                                            description="How long it usually keeps; sets expiry dates")
+    personal: bool = Field(default=False, description="Each person has their own (soap); default shared")
+    lead_days: Optional[int] = Field(default=None, ge=0, le=365,
+                                     description="Warn this many days before it runs out; empty = default")
 
 
 class ProductUpdate(BaseModel):
@@ -54,6 +57,8 @@ class ProductUpdate(BaseModel):
     barcode: Optional[str] = None
     package_size: Optional[str] = None
     shelf_life_days: Optional[int] = Field(default=None, ge=0, le=3650)
+    personal: Optional[bool] = None
+    lead_days: Optional[int] = Field(default=None, ge=0, le=365)
 
 
 class ProductRead(_Read):
@@ -66,6 +71,8 @@ class ProductRead(_Read):
     package_size: Optional[float]
     package_size_display: Optional[str] = None
     shelf_life_days: Optional[int] = None
+    personal: bool = False
+    lead_days: Optional[int] = None
     aliases: list[str] = []
 
 
@@ -81,7 +88,8 @@ class LotCreate(BaseModel):
     store_id: Optional[int] = None
     purchased_at: Optional[datetime] = None
     expires_on: Optional[date] = Field(default=None, description="Printed date; empty = from shelf life")
-    person_id: Optional[int] = None
+    person_id: Optional[int] = Field(default=None, description="Who bought or added it")
+    owner_id: Optional[int] = Field(default=None, description="Personal products: whose it is (the user)")
     note: Optional[str] = None
 
 
@@ -96,12 +104,14 @@ class LotRead(_Read):
     expires_on: Optional[date]
     opened_at: Optional[datetime]
     finished_at: Optional[datetime]
+    owner_id: Optional[int] = None
 
 
 class UseRequest(BaseModel):
     amount: float = Field(gt=0)
     unit: str
     person_id: Optional[int] = None
+    owner_id: Optional[int] = Field(default=None, description="Personal products: use this person's stock")
     note: Optional[str] = None
 
 
@@ -118,6 +128,13 @@ class FinishRequest(BaseModel):
     note: Optional[str] = None
 
 
+class OwnerStock(BaseModel):
+    owner_id: Optional[int]  # None: stock nobody has claimed yet
+    owner: Optional[str]
+    remaining: float
+    remaining_display: str
+
+
 class InventoryItem(BaseModel):
     product_id: int
     name: str
@@ -130,6 +147,8 @@ class InventoryItem(BaseModel):
     oldest_purchase: datetime
     next_expiry: Optional[date]
     on_shopping_list: bool
+    personal: bool = False
+    owners: list[OwnerStock] = Field(default_factory=list, description="Personal products: stock per person")
 
 
 class UseResultRead(BaseModel):
@@ -166,3 +185,56 @@ class ShoppingRead(_Read):
     source: str
     created_at: datetime
     done_at: Optional[datetime]
+
+
+# prediction
+class RoutineSet(BaseModel):
+    """How fast it is used: `amount` `unit` every `every_days` days ("1 l" every 1 day,
+    "1 pack" every 21 days)."""
+    product_id: int
+    person_id: Optional[int] = Field(default=None, description="Personal products: whose; empty = the household")
+    amount: float = Field(gt=0, examples=[1])
+    unit: str = Field(examples=["l", "g", "pcs", "pack"])
+    every_days: float = Field(default=1, gt=0, le=3650)
+    note: Optional[str] = Field(default=None, max_length=200, examples=["2 people, twice a day"])
+
+
+class RoutineRead(BaseModel):
+    id: int
+    product_id: int
+    name: str
+    person_id: Optional[int]
+    person: Optional[str]
+    per_day: float
+    per_day_display: str  # e.g. "1 L a day", "1 pc every 21 days"
+    note: Optional[str]
+    updated_at: datetime
+
+
+class ForecastRead(BaseModel):
+    product_id: int
+    name: str
+    brand: Optional[str]
+    personal: bool
+    owner_id: Optional[int]
+    owner: Optional[str]
+    base_unit: BaseUnit
+    remaining: float  # last confirmed
+    estimated: float  # today
+    estimated_display: str
+    in_stock: bool
+    per_day: Optional[float]
+    routine_per_day: Optional[float]
+    learned_per_day: Optional[float]
+    samples: int
+    days_left: Optional[float]
+    runs_out_on: Optional[date]
+    lead_days: int
+    status: str = Field(description="ok, low, out or unknown (no rate yet)")
+    on_shopping_list: bool
+    message: str  # e.g. "Raj's Dove Soap: about 2 days left"
+
+
+class AlertRead(ForecastRead):
+    where_to_buy: Optional[str] = None  # e.g. "Milk: cheapest at Blinkit, ₹56/L; ..."
+    cheapest_store: Optional[str] = None

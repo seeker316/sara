@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     voice_confirm: bool = True
     voice_confirm_seconds: float = 120
 
+    # Run-out prediction: warn when something has this many days left (per product: lead_days).
+    alert_days: int = 3
+
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data
     #   database/context.db  compact context for prompts (built in a later step)

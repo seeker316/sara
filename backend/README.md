@@ -25,6 +25,7 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Prices | `GET /products/{id}/where-to-buy`, `GET /products/{id}/prices`, `POST /prices` (a price seen, not bought) |
 | Camera | `GET /camera/photo`, `GET /camera/stream`, `POST /camera/scan`, `POST /camera/draft`, `POST /camera/light` |
 | Stock | `GET /inventory`, `GET /inventory/expiring`, `POST /inventory/products/{id}/use`, `/inventory/lots/...` |
+| Prediction | `GET /predictions`, `GET /alerts`, `GET/PUT /routines`, `DELETE /routines/{id}` |
 | Lists | `GET/POST /shopping`, `POST /shopping/{id}/done` |
 | Catalog | `/products`, `GET /barcodes/{code}`, `POST /barcodes/scan`, `/people`, `/stores` |
 | Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
@@ -68,7 +69,11 @@ answers `{"text": ..., "reply": ...}`, e.g. `"do litre doodh aaya"` and `"Added 
   - stock: bought ("2 packs of Maggi aaye"), used, how much is left ("half the toothpaste is
     left"), finished (it then goes on the shopping list);
   - the shopping list: add, take off;
-  - questions: what's in stock, how much of something, the shopping list, what expires soon;
+  - questions: what's in stock, how much of something (and how many days it lasts), the
+    shopping list, what expires soon, what is running low;
+  - how fast things go ("we drink 1 litre of milk a day", "a soap lasts me 3 weeks"), personal
+    or shared ("soap is personal"), when to warn ("tell me 5 days before the rice runs out"),
+    and people ("add Raj");
   - undo ("undo", "cancel that"): puts back exactly what the last command changed, unless that
     stock changed since.
 
@@ -82,6 +87,12 @@ answers `{"text": ..., "reply": ...}`, e.g. `"do litre doodh aaya"` and `"Added 
   buttons. Saying something else instead drops the waiting command, and so does waiting
   longer than `SARA_VOICE_CONFIRM_SECONDS` (120). Questions answer straight away.
   `SARA_VOICE_CONFIRM=false` acts without asking.
+- **Asking only when it matters.** "It's finished" ends one piece or pack, not everything
+  bought together. When it runs out about when SARA expected (from its routine and history),
+  it is saved without asking. When it is much sooner than usual, SARA says so first: "Just
+  checking: one Dove Soap usually lasts Raj about 4 weeks, but this one was bought 10 days
+  ago. Mark Raj's current Dove Soap as finished? Say yes or no." That check is asked even with
+  `SARA_VOICE_CONFIRM=false`. Without a usual rate yet, the ordinary yes/no applies.
 - **Other endpoints.** `POST /voice/text` takes a typed command (`{"text": "used 3 eggs"}`) and
   answers the same way (confirming included). `POST /voice/undo` undoes the last change. `GET /voice/history` lists
   recent commands with what was understood and done. `POST /voice?act=false` only transcribes.
@@ -95,6 +106,29 @@ curl -H "X-Sara-Token: $SARA_API_TOKEN" -H "Content-Type: audio/wav" \
 curl -H "X-Sara-Token: $SARA_API_TOKEN" -H "Content-Type: application/json" \
      -d '{"text": "what is on the shopping list"}' http://<jetson>:8000/voice/text
 ```
+
+## Prediction and profiles
+
+SARA works out when each thing runs out, without writing anything in the background:
+
+- **Rate.** A routine that was told (by voice, or `PUT /routines` with an amount, unit and
+  `every_days`) blended with the rate learned from the stock itself: how much was used, from the
+  purchases and every "used", "half left" and "finished", over the time it took. With little
+  history the routine counts most; each pack used shifts the weight to what was learned.
+- **Today.** The last confirmed amount minus the rate times the days since. `GET /predictions`
+  gives that, the days left and the run-out date for each product, with a status: `ok`, `low`
+  (within its warning time: the product's `lead_days`, else `SARA_ALERT_DAYS`, 3), `out`, or
+  `unknown` (no rate yet). `GET /alerts` lists what is low or out, most urgent first, with the
+  cheapest store from your own purchases.
+- **Personal products.** A product marked `personal` (soap, shampoo) has stock per person: each
+  lot has an `owner_id`, the person who uses it, not necessarily who bought it. Predictions,
+  routines and alerts are then per person, so the right person can be told later.
+  `GET /inventory` lists each person's stock under `owners`; `?person_id=` on `/predictions`
+  and `/alerts` shows shared products and that person's own.
+- **Who is speaking.** Send the `X-Sara-Person` header (or `?person=`), a person's name or id,
+  with `/voice` and `/voice/text`, e.g. from a phone that belongs to one person. Then "my soap"
+  is theirs. When it isn't clear whose something is, SARA asks ("Whose Dove Soap is it?") and
+  the next answer ("Raj's", "mera") finishes the request.
 
 ## Try grocery photos from the terminal
 

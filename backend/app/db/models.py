@@ -75,6 +75,10 @@ class Product(SQLModel, table=True):
     package_size: Optional[float] = None
     # How many days it usually keeps after buying; new stock gets an expiry date from this.
     shelf_life_days: Optional[int] = None
+    # Personal (soap, shampoo): each person has their own stock and rate. Shared otherwise.
+    personal: bool = False
+    # Warn this many days before it runs out (empty = SARA_ALERT_DAYS).
+    lead_days: Optional[int] = None
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -118,6 +122,21 @@ class StockLot(SQLModel, table=True):
     expires_on: Optional[date] = Field(default=None, index=True)  # printed date, or from shelf life
     opened_at: Optional[datetime] = None
     finished_at: Optional[datetime] = Field(default=None, index=True)
+    # Whose it is, for personal products (the person who uses it, not who bought it).
+    owner_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+
+
+class Routine(SQLModel, table=True):
+    """How fast a product is used, as told ("we drink 1 L of milk a day", "a soap lasts me 3
+    weeks"). For a personal product, one per person; otherwise person_id is empty (the household).
+    Prediction blends this with the rate learned from the stock history."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    product_id: int = Field(foreign_key="product.id", index=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id")
+    per_day: float  # base units a day
+    note: Optional[str] = None  # as told, e.g. "2 people, twice a day"
+    updated_at: datetime = Field(default_factory=utcnow)
 
 
 class ShoppingItem(SQLModel, table=True):
@@ -292,6 +311,7 @@ class VoiceCommand(SQLModel, table=True):
 
     id: Optional[int] = Field(default=None, primary_key=True)
     source: str = "voice"  # voice (HMI or phone recording) or text (typed)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id")  # who spoke, if known
     text: str  # what was said, as transcribed
     english: Optional[str] = None
     actions: Optional[str] = None  # JSON: the model's actions, as understood

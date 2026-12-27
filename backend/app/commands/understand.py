@@ -1,8 +1,8 @@
 """What a command asks for: the words that were said in, actions SARA can carry out out.
 
-The model sees what SARA knows (products in stock, other products, the shopping list) and
-picks products by id, so "doodh" can become the Amul milk that is in the fridge. Carrying the
-actions out is app.commands.act; nothing here changes the database.
+The model sees what SARA knows (people, products in stock and whose they are, other products,
+the shopping list) and picks products by id, so "doodh" can become the Amul milk that is in the
+fridge. Carrying the actions out is app.commands.act; nothing here changes the database.
 """
 
 import json
@@ -16,8 +16,8 @@ from sqlmodel import Session, col, select
 from app.ai.base import Provider
 from app.ai.extract import ModelCall, prompt_template, run_structured
 from app.ai.schema import CATEGORIES
-from app.db.models import Product, ShoppingItem
-from app.inventory.service import inventory_summary
+from app.db.models import Person, Product, ShoppingItem
+from app.inventory.service import inventory_summary, stock_by_owner
 from app.inventory.units import format_quantity
 
 MAX_OTHER_PRODUCTS = 150  # known products not in stock that the model is shown, newest first
@@ -34,6 +34,11 @@ class ActionKind(str, Enum):
     ask_list = "ask_list"
     ask_expiring = "ask_expiring"
     set_pack = "set_pack"
+    set_routine = "set_routine"
+    set_personal = "set_personal"
+    set_warning = "set_warning"
+    add_person = "add_person"
+    ask_low = "ask_low"
     undo = "undo"
     confirm = "confirm"
     cancel = "cancel"
@@ -52,6 +57,9 @@ class Action(BaseModel):
     pack_unit: Optional[str] = None
     category: Optional[str] = None
     note: Optional[str] = None
+    person: Optional[str] = None  # whose it is or who it's for: a name, or "me" for the speaker
+    period_days: Optional[float] = None  # set_routine: amount is used every this many days; set_warning: days
+    personal: Optional[bool] = None  # set_personal: true = each person has their own, false = shared
 
     @field_validator("category")
     @classmethod
@@ -59,7 +67,7 @@ class Action(BaseModel):
         value = (value or "").strip().lower()
         return value if value in CATEGORIES else None
 
-    @field_validator("name", "brand", "unit", "pack_unit", "note")
+    @field_validator("name", "brand", "unit", "pack_unit", "note", "person")
     @classmethod
     def _clean(cls, value: Optional[str]) -> Optional[str]:
         value = " ".join((value or "").split())
@@ -90,9 +98,12 @@ ACTIONS_SCHEMA: dict = {
             "pack_unit": _nullable("string"),
             "category": _nullable("string"),
             "note": _nullable("string"),
+            "person": _nullable("string"),
+            "period_days": _nullable("number"),
+            "personal": _nullable("boolean"),
         },
         "required": ["kind", "product_id", "name", "brand", "amount", "unit", "fraction", "pack_size", "pack_unit",
-                     "category", "note"],
+                     "category", "note", "person", "period_days", "personal"],
         "additionalProperties": False,
     }}},
     "required": ["actions"],
@@ -110,41 +121,61 @@ def _pack(product: Product) -> str:
     return ", counted in pieces, size unknown" if product.base_unit.value == "pcs" else ""
 
 
+def _owners(product: Product, per_owner: dict[Optional[int], float], names: dict[int, str]) -> str:
+    parts = [f"{names.get(owner_id, 'no owner yet') if owner_id is not None else 'no owner yet'} "
+             f"{format_quantity(amount, product.base_unit)}" for owner_id, amount in per_owner.items()]
+    return f" (personal: {', '.join(parts)})" if parts else " (personal)"
+
+
 def describe_household(session: Session) -> dict[str, str]:
-    """The stock, other products and shopping list as short text lines for the prompt."""
+    """The people, stock, other products and shopping list as short text lines for the prompt."""
     lines = inventory_summary(session)
+    by_owner = stock_by_owner(session)
+    names = {p.id: p.name for p in session.exec(select(Person).order_by(Person.name)).all()}
     in_stock = {line.product.id for line in lines}
     stock = [f"{line.product.id}: {display_name(line.product)}, "
-             f"{format_quantity(line.remaining, line.product.base_unit)} left{_pack(line.product)}" for line in lines]
+             f"{format_quantity(line.remaining, line.product.base_unit)} left{_pack(line.product)}"
+             + (_owners(line.product, by_owner.get(line.product.id, {}), names) if line.product.personal else "")
+             for line in lines]
     others = []
     for product in session.exec(select(Product).order_by(col(Product.id).desc())).all():
         if product.id in in_stock:
             continue
-        others.append(f"{product.id}: {display_name(product)}, {product.base_unit.value}{_pack(product)}")
+        others.append(f"{product.id}: {display_name(product)}, {product.base_unit.value}{_pack(product)}"
+                      + (" (personal)" if product.personal else ""))
         if len(others) >= MAX_OTHER_PRODUCTS:
             break
     shopping = [entry.name + (f" ({entry.quantity_note})" if entry.quantity_note else "")
                 for entry in session.exec(select(ShoppingItem).where(col(ShoppingItem.done_at).is_(None))
                                           .order_by(ShoppingItem.created_at)).all()]
     return {"stock": "\n".join(stock) or "(nothing)", "products": "\n".join(others) or "(none)",
-            "shopping": "\n".join(shopping) or "(empty)"}
+            "shopping": "\n".join(shopping) or "(empty)", "people": ", ".join(names.values()) or "(nobody yet)"}
 
 
 def build_command_prompt(text: str, english: Optional[str], household: dict[str, str],
-                         today: Optional[date] = None, waiting: Optional[str] = None) -> str:
-    """`waiting`: the question SARA asked and is waiting on ("Add 2 L of Milk? Say yes or no.")."""
+                         today: Optional[date] = None, waiting: Optional[str] = None,
+                         speaker: Optional[str] = None, earlier: Optional[tuple[str, str]] = None) -> str:
+    """`waiting`: the question SARA asked and is waiting on ("Add 2 L of Milk? Say yes or no.").
+    `earlier`: a request that SARA had to ask back about, and its question ("bought soap",
+    "Whose Dove Soap is it?"), so "Raj's" can finish it."""
     english_line = f'\nIn English: "{english}"' if english and english != text else ""
     waiting_line = (f'\nSARA just asked: "{waiting}" If what was said answers that, use confirm (yes) or '
                     "cancel (no); if it is a new request instead, ignore the question.\n" if waiting else "")
+    if earlier and not waiting:
+        waiting_line = (f'\nJust before, someone said "{earlier[0]}" and SARA asked back: "{earlier[1]}" If what '
+                        "is said now answers that question, give the actions for that earlier request, completed "
+                        "with this answer. If it is a new request instead, ignore the earlier one.\n")
     return prompt_template("command.md").format(
         today=(today or date.today()).strftime("%A %d %B %Y"), text=text, english=english_line,
-        waiting=waiting_line, categories=", ".join(CATEGORIES),
+        waiting=waiting_line, categories=", ".join(CATEGORIES), speaker=speaker or "not known",
         schema=json.dumps(ACTIONS_SCHEMA, separators=(",", ":")), **household)
 
 
 def understand(provider: Provider, session: Session, text: str, english: Optional[str] = None,
-               waiting: Optional[str] = None) -> tuple[list[Action], ModelCall]:
+               waiting: Optional[str] = None, speaker: Optional[str] = None,
+               earlier: Optional[tuple[str, str]] = None) -> tuple[list[Action], ModelCall]:
     """The actions a command asks for (text only, no audio)."""
-    prompt = build_command_prompt(text, english, describe_household(session), waiting=waiting)
+    prompt = build_command_prompt(text, english, describe_household(session), waiting=waiting, speaker=speaker,
+                                  earlier=earlier)
     result, call = run_structured(provider, [], prompt, ACTIONS_SCHEMA, Understood)
     return result.actions, call
