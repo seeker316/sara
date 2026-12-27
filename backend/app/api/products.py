@@ -105,6 +105,8 @@ def create_product(body: ProductCreate, session: Session = Depends(get_session))
         base_unit=body.base_unit,
         package_size=_package_size(body.package_size, body.base_unit),
         shelf_life_days=body.shelf_life_days,
+        personal=body.personal,
+        lead_days=body.lead_days,
     )
     session.add(product)
     session.flush()
@@ -138,6 +140,8 @@ def update_product(product_id: int, body: ProductUpdate, session: Session = Depe
         _check_barcode_free(session, changes["barcode"], exclude_id=product.id)
     if "package_size" in changes:
         changes["package_size"] = _package_size(changes["package_size"], product.base_unit)
+    if changes.get("personal", False) is None:
+        del changes["personal"]  # it's either personal or shared
     for field, value in changes.items():
         setattr(product, field, value)
     session.add(product)

@@ -1,5 +1,6 @@
 """Stock operations: add a purchase, record use, correct what's left, mark finished."""
 
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -22,6 +23,9 @@ class StockError(ValueError):
     pass
 
 
+ANY_OWNER = object()  # use_product: any person's stock (the default)
+
+
 def add_lot(
     session: Session,
     product: Product,
@@ -33,10 +37,12 @@ def add_lot(
     expires_on: Optional[date] = None,
     person_id: Optional[int] = None,
     note: Optional[str] = None,
+    owner_id: Optional[int] = None,
     commit: bool = True,
 ) -> StockLot:
     """New stock. Without a printed expiry date, the product's shelf life sets one.
-    Buying a product also ticks off its open shopping-list entry."""
+    Buying a product also ticks off its open shopping-list entry. `person_id` is who did it;
+    `owner_id`, for a personal product, whose it is (the user, not necessarily the buyer)."""
     quantity = convert_to(amount, unit, product.base_unit)
     if quantity <= 0:
         raise UnitError("Quantity must be more than zero")
@@ -52,6 +58,7 @@ def add_lot(
         remaining_at=now,
         purchased_at=bought,
         expires_on=expires_on,
+        owner_id=owner_id if product.personal else None,
     )
     session.add(lot)
     session.flush()
@@ -120,17 +127,20 @@ def use_product(
     *,
     person_id: Optional[int] = None,
     note: Optional[str] = None,
+    owner_id: object = ANY_OWNER,
     commit: bool = True,
 ) -> UseResult:
     """Use some of a product without picking a lot: whatever expires first goes first,
-    then the oldest purchase."""
+    then the oldest purchase. For a personal product, `owner_id` limits it to that person's stock
+    (None: the stock nobody has claimed yet)."""
     wanted = convert_to(amount, unit, product.base_unit)
     if wanted <= 0:
         raise UnitError("Amount must be more than zero")
+    query = select(StockLot).where(StockLot.product_id == product.id, col(StockLot.finished_at).is_(None))
+    if product.personal and owner_id is not ANY_OWNER:
+        query = query.where(col(StockLot.owner_id).is_(None) if owner_id is None else StockLot.owner_id == owner_id)
     lots = session.exec(
-        select(StockLot)
-        .where(StockLot.product_id == product.id, col(StockLot.finished_at).is_(None))
-        .order_by(col(StockLot.expires_on).is_(None), StockLot.expires_on, StockLot.purchased_at, StockLot.id)
+        query.order_by(col(StockLot.expires_on).is_(None), StockLot.expires_on, StockLot.purchased_at, StockLot.id)
     ).all()
     if not lots:
         raise StockError(f"No {product.name} in stock")
@@ -205,6 +215,32 @@ def finish(
     return lot
 
 
+def finish_one(
+    session: Session,
+    lot: StockLot,
+    unit: float,
+    *,
+    person_id: Optional[int] = None,
+    note: Optional[str] = None,
+    commit: bool = True,
+) -> StockLot:
+    """One piece or pack of a lot has run out ("the soap is finished" when 3 were bought
+    together); the rest stays. `unit` is one piece or pack in base units. A lot with one (or
+    less) left is finished whole."""
+    _require_active(lot)
+    packs = math.ceil(lot.remaining / unit - 1e-9) if unit > 0 else 1
+    if packs <= 1:
+        return finish(session, lot, person_id=person_id, note=note, commit=commit)
+    now = utcnow()
+    before = lot.remaining
+    _apply_remaining(lot, (packs - 1) * unit, now)
+    session.add(StockEvent(lot_id=lot.id, kind=StockEventKind.finish, amount=before - lot.remaining,
+                           person_id=person_id, note=note, at=now))
+    session.add(lot)
+    _save(session, lot, commit)
+    return lot
+
+
 def _save(session: Session, lot: StockLot, commit: bool) -> None:
     """Commit now, or only flush so the caller can commit (or roll back) several changes as one."""
     if commit:
@@ -246,6 +282,20 @@ def inventory_summary(session: Session) -> list[InventoryLine]:
         if lot.expires_on and (line.next_expiry is None or lot.expires_on < line.next_expiry):
             line.next_expiry = lot.expires_on
     return list(lines.values())
+
+
+def stock_by_owner(session: Session) -> dict[int, dict[Optional[int], float]]:
+    """Personal products in stock: product id -> {owner id (None = nobody yet): remaining}."""
+    rows = session.exec(
+        select(StockLot.product_id, StockLot.owner_id, StockLot.remaining)
+        .join(Product, StockLot.product_id == Product.id)
+        .where(col(StockLot.finished_at).is_(None), Product.personal == True)  # noqa: E712
+    ).all()
+    owners: dict[int, dict[Optional[int], float]] = {}
+    for product_id, owner_id, remaining in rows:
+        per = owners.setdefault(product_id, {})
+        per[owner_id] = per.get(owner_id, 0.0) + remaining
+    return owners
 
 
 def expiring_lots(session: Session, within_days: int, today: Optional[date] = None) -> list[tuple[StockLot, Product]]:

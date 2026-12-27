@@ -9,6 +9,7 @@ from app.api.schemas import (
     FinishRequest,
     InventoryItem,
     LotCreate,
+    OwnerStock,
     LotRead,
     RemainingRequest,
     UseRequest,
@@ -44,7 +45,16 @@ def _check_refs(session: Session, person_id: Optional[int] = None, store_id: Opt
 
 @router.get("", response_model=list[InventoryItem])
 def get_inventory(session: Session = Depends(get_session)):
-    """What's in stock now, one line per product."""
+    """What's in stock now, one line per product. Personal products also list each person's stock."""
+    by_owner = service.stock_by_owner(session)
+    names = {p.id: p.name for p in session.exec(select(Person)).all()}
+
+    def owners(product: Product) -> list[OwnerStock]:
+        per = by_owner.get(product.id, {})
+        return sorted((OwnerStock(owner_id=owner_id, owner=names.get(owner_id), remaining=amount,
+                                  remaining_display=format_quantity(amount, product.base_unit))
+                       for owner_id, amount in per.items()), key=lambda o: (o.owner is None, o.owner or ""))
+
     return [
         InventoryItem(
             product_id=line.product.id,
@@ -58,6 +68,8 @@ def get_inventory(session: Session = Depends(get_session)):
             oldest_purchase=line.oldest_purchase,
             next_expiry=line.next_expiry,
             on_shopping_list=line.on_shopping_list,
+            personal=line.product.personal,
+            owners=owners(line.product) if line.product.personal else [],
         )
         for line in service.inventory_summary(session)
     ]
@@ -82,8 +94,10 @@ def use_product(product_id: int, body: UseRequest, session: Session = Depends(ge
     if product is None:
         raise HTTPException(404, "Product not found")
     _check_refs(session, body.person_id)
+    _check_refs(session, body.owner_id)
     result = service.use_product(session, product, body.amount, body.unit,
-                                 person_id=body.person_id, note=body.note)
+                                 person_id=body.person_id, note=body.note,
+                                 owner_id=service.ANY_OWNER if body.owner_id is None else body.owner_id)
     return UseResultRead(used=result.used, used_display=format_quantity(result.used, product.base_unit),
                          short=result.short, lots=[lot_read(lot, product) for lot in result.lots])
 
@@ -110,10 +124,13 @@ def add_stock(body: LotCreate, session: Session = Depends(get_session)):
     if product is None:
         raise HTTPException(404, "Product not found")
     _check_refs(session, body.person_id, body.store_id)
+    _check_refs(session, body.owner_id)
+    if body.owner_id is not None and not product.personal:
+        raise HTTPException(422, f"{product.name} is shared; mark it personal to give stock an owner")
     lot = service.add_lot(
         session, product, body.amount, body.unit,
         store_id=body.store_id, purchased_at=body.purchased_at, expires_on=body.expires_on,
-        person_id=body.person_id, note=body.note,
+        person_id=body.person_id, owner_id=body.owner_id, note=body.note,
     )
     return lot_read(lot, product)
 

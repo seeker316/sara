@@ -7,6 +7,9 @@ turned into actions (app.commands): stock, the shopping list, questions, undo.
 Changes wait for a yes (SARA_VOICE_CONFIRM): the reply asks "Add 2 L of Milk? Say yes or no.",
 `pending` is true, and the next "yes" / "no" (spoken, typed, or POST /voice/{id}/confirm or
 /cancel from a button) decides. A new request instead of yes/no drops the waiting one.
+
+Who is speaking, when known, comes with the request: the X-Sara-Person header or ?person=
+(a name or person id, e.g. the phone's owner). Then "my soap" is theirs.
 """
 
 import json
@@ -14,9 +17,10 @@ import logging
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from app.ai.base import ProviderError
@@ -24,11 +28,11 @@ from app.ai.extract import ExtractionFailedError
 from app.ai.registry import ModelRegistry, get_registry
 from app.api.ai import http_errors
 from app.commands.act import (CANCELLED, DONE, EXPIRED, PENDING, Outcome, cancel_command, carry_out,
-                              confirm_command, pending_command, undo_last, yes_or_no)
+                              confirm_command, pending_command, recent_question, undo_last, yes_or_no)
 from app.commands.understand import ActionKind
 from app.commands.understand import understand
 from app.config import get_settings
-from app.db.models import Product, Store, VoiceCommand
+from app.db.models import Person, Product, Store, VoiceCommand
 from app.db.session import get_session
 from app.speech.transcribe import AudioError, transcribe
 
@@ -41,9 +45,9 @@ VOCABULARY_SIZE = 80
 
 
 class ActionInfo(BaseModel):
-    kind: str  # add_stock, use, left, finished, list_add, list_remove, ask_*, undo, unclear
+    kind: str  # add_stock, use, left, finished, list_add, list_remove, set_*, add_person, ask_*, undo, unclear
     message: str
-    changed: bool  # whether stock or the shopping list changed
+    changed: bool  # whether anything changed (stock, the list, routines, people)
     product_id: Optional[int]
     product: Optional[str]
 
@@ -106,6 +110,21 @@ def vocabulary(session: Session, limit: int = VOCABULARY_SIZE) -> list[str]:
     return words[:limit]
 
 
+def speaker(session: Session, header: Optional[str], query: Optional[str]) -> Optional[Person]:
+    """Who is speaking, from ?person= or the X-Sara-Person header: a person id or name."""
+    said = (query or header or "").strip()
+    if not said:
+        return None
+    person = session.get(Person, int(said)) if said.isdigit() else session.exec(
+        select(Person).where(func.lower(Person.name) == said.lower())).first()
+    if person is None:
+        raise HTTPException(404, f"No person '{said}'; add them with POST /people")
+    return person
+
+
+_PERSON_QUERY = Query(None, description="Who is speaking: a person's name or id (or the X-Sara-Person header)")
+
+
 async def _read_body(request: Request) -> bytes:
     body = bytearray()
     async for chunk in request.stream():
@@ -116,7 +135,7 @@ async def _read_body(request: Request) -> bytes:
 
 
 def act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str],
-           source: str) -> tuple[Optional[Outcome], int]:
+           source: str, person: Optional[Person] = None) -> tuple[Optional[Outcome], int]:
     """Understand and carry out a command, or answer the question SARA is waiting on. A failing
     model doesn't lose what was heard: the reply says so instead. Returns the outcome and the
     command model's latency (0 when no model was needed)."""
@@ -129,9 +148,11 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
         if answer is not None:
             log.info("command %d %s by voice (no model)", waiting.id, "confirmed" if answer else "cancelled")
             return (confirm_command if answer else cancel_command)(session, waiting), 0
+    earlier = None if waiting else recent_question(session, settings.voice_confirm_seconds)
     try:
         actions, call = understand(registry.provider(settings.command_model), session, text, english,
-                                   waiting=waiting.reply if waiting else None)
+                                   waiting=waiting.reply if waiting else None,
+                                   speaker=person.name if person else None, earlier=earlier)
     except (ProviderError, ExtractionFailedError) as exc:
         log.warning("command not understood: %s", exc)
         return None, 0
@@ -143,7 +164,7 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
             return cancel_command(session, waiting), call.latency_ms
         cancel_command(session, waiting)  # a new request replaces the one waiting for yes/no
     outcome = carry_out(session, text, english, actions, confirm=settings.voice_confirm, source=source,
-                        model_id=call.model_id, latency_ms=call.latency_ms)
+                        model_id=call.model_id, latency_ms=call.latency_ms, speaker_id=person.id if person else None)
     log.info("command model=%s actions=%s latency_ms=%d status=%s changed=%s", call.model_id,
              [a.kind.value for a in actions], call.latency_ms, outcome.command.status, outcome.command.changed)
     return outcome, call.latency_ms
@@ -167,11 +188,14 @@ async def voice(
     request: Request,
     model: Optional[str] = Query(None, description="Speech model id from /models; empty = SARA_SPEECH_MODEL or the default"),
     act: bool = Query(True, description="false = only transcribe, change nothing"),
+    person: Optional[str] = _PERSON_QUERY,
+    x_sara_person: Optional[str] = Header(None),
     session: Session = Depends(get_session),
     registry: ModelRegistry = Depends(get_registry),
 ):
     """Turn one recorded command (the raw WAV as the body) into text, then do what it asks."""
     settings = get_settings()
+    who = speaker(session, x_sara_person, person)
     audio = await _read_body(request)
     words = vocabulary(session)
 
@@ -180,7 +204,7 @@ async def voice(
                            settings.voice_max_seconds)
         if not heard.text or not act:
             return heard, None, 0
-        outcome, latency = act_on(session, registry, heard.text, heard.english, "voice")
+        outcome, latency = act_on(session, registry, heard.text, heard.english, "voice", who)
         return heard, outcome, latency
 
     try:
@@ -200,14 +224,16 @@ async def voice(
 
 
 @router.post("/text", response_model=VoiceResponse)
-async def text_command(body: TextCommand, session: Session = Depends(get_session),
+async def text_command(body: TextCommand, person: Optional[str] = _PERSON_QUERY,
+                       x_sara_person: Optional[str] = Header(None), session: Session = Depends(get_session),
                        registry: ModelRegistry = Depends(get_registry)):
     """The same as speaking, for a typed command (phones, testing)."""
     text = " ".join(body.text.split())
     if not text:
         raise HTTPException(422, "Type a command")
+    who = speaker(session, x_sara_person, person)
     with http_errors():
-        outcome, latency = await run_in_threadpool(act_on, session, registry, text, None, "text")
+        outcome, latency = await run_in_threadpool(act_on, session, registry, text, None, "text", who)
     return VoiceResponse(text=text, reply=outcome.reply if outcome else NOT_UNDERSTOOD, english=text, language=None,
                          seconds=None, model_id=None, latency_ms=latency, actions=_actions(outcome),
                          command_id=outcome.command.id if outcome else None,
