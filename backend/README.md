@@ -27,7 +27,7 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Stock | `GET /inventory`, `GET /inventory/expiring`, `POST /inventory/products/{id}/use`, `/inventory/lots/...` |
 | Lists | `GET/POST /shopping`, `POST /shopping/{id}/done` |
 | Catalog | `/products`, `GET /barcodes/{code}`, `POST /barcodes/scan`, `/people`, `/stores` |
-| Voice | `POST /voice` (a WAV recording in the body -> `{"text", "reply"}`) |
+| Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
 | AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models) |
 
 With `SARA_API_TOKEN` set, every endpoint except `/health` needs the header `X-Sara-Token`.
@@ -54,17 +54,46 @@ too unless `SARA_ARCHIVE_BILLS=false` (bills can show a name or phone number).
 
 The touch screen sends what was said to `POST /voice`: the raw recording as the request body
 (`Content-Type: audio/wav`, 16-bit mono, 8 or 16 kHz; MP3, OGG, FLAC and WebM work too), at
-most `SARA_VOICE_MAX_SECONDS` long. The answer is `{"text": ..., "reply": ...}` plus `english`,
-`language`, `seconds`, `model_id` and `latency_ms`. `text` is what was said, with Hindi written
-in English letters, and `english` is the same in plain English. A silent or very short recording
-returns empty `text` without asking a model. `reply` is empty for now; acting on what was said
-comes later. Your product, brand and store names are given to the model so it spells them
-right. The model is `?model=`, else `SARA_SPEECH_MODEL`, else the default; Gemini hears audio
-directly, and an `openai_transcribe` entry in models.yaml uses a Whisper-style service.
+most `SARA_VOICE_MAX_SECONDS` long. SARA writes down what was said, does what it asks, and
+answers `{"text": ..., "reply": ...}`, e.g. `"do litre doodh aaya"` and `"Added 2 L of Milk."`.
+
+- **Hearing.** `text` is what was said, with Hindi written in English letters; `english` is the
+  same in plain English. A silent or very short recording returns empty `text` without asking a
+  model. Your product, brand and store names are given to the model so it spells them right.
+  The speech model is `?model=`, else `SARA_SPEECH_MODEL`, else the default; Gemini hears audio
+  directly, and an `openai_transcribe` entry in models.yaml uses a Whisper-style service.
+- **Acting.** A second, text-only call (`SARA_COMMAND_MODEL`, else the default) turns the words
+  into actions, given what is in stock, the other known products and the shopping list. SARA
+  checks each action and carries it out itself:
+  - stock: bought ("2 packs of Maggi aaye"), used, how much is left ("half the toothpaste is
+    left"), finished (it then goes on the shopping list);
+  - the shopping list: add, take off;
+  - questions: what's in stock, how much of something, the shopping list, what expires soon;
+  - undo ("undo", "cancel that"): puts back exactly what the last command changed, unless that
+    stock changed since.
+
+  When something is missing ("How much ghee did you buy?") or unknown, `reply` asks instead of
+  guessing. An unknown product that was bought is created; "one bottle of milk is 1 litre" gives
+  a product counted in pieces its size (its stock is converted). `actions` lists what was done.
+- **Confirming.** Anything that would change stock or the shopping list waits for a yes: the
+  reply asks "Add 2 L of Milk? Say yes or no.", `pending` is true and nothing is saved yet. The
+  next "yes / haan / theek hai" or "no / nahi / cancel" decides (short answers are recognised
+  without a model), as do `POST /voice/{command_id}/confirm` and `/cancel` for on-screen
+  buttons. Saying something else instead drops the waiting command, and so does waiting
+  longer than `SARA_VOICE_CONFIRM_SECONDS` (120). Questions answer straight away.
+  `SARA_VOICE_CONFIRM=false` acts without asking.
+- **Other endpoints.** `POST /voice/text` takes a typed command (`{"text": "used 3 eggs"}`) and
+  answers the same way (confirming included). `POST /voice/undo` undoes the last change. `GET /voice/history` lists
+  recent commands with what was understood and done. `POST /voice?act=false` only transcribes.
+
+Recordings are not stored. The command log keeps the words and actions, so a local phrase
+dictionary or a local model can be built from real commands later.
 
 ```sh
 curl -H "X-Sara-Token: $SARA_API_TOKEN" -H "Content-Type: audio/wav" \
      --data-binary @hello.wav http://<jetson>:8000/voice
+curl -H "X-Sara-Token: $SARA_API_TOKEN" -H "Content-Type: application/json" \
+     -d '{"text": "what is on the shopping list"}' http://<jetson>:8000/voice/text
 ```
 
 ## Try grocery photos from the terminal

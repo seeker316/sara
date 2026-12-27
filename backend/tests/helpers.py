@@ -97,7 +97,8 @@ def bill_answer(lines, **extra):
 
 class ScriptedProvider(Provider):
     """Answers with a fixed item list (or, to the bill prompt, a fixed bill; to the speech prompt, what
-    it 'heard') and remembers its prompts and the media types it was sent."""
+    it 'heard'; to the command prompt, fixed actions) and remembers its prompts and the media types
+    it was sent."""
 
     accepts_audio = True
 
@@ -106,6 +107,7 @@ class ScriptedProvider(Provider):
         self.answer = {"image_kind": kind, "items": items, "bill_images": [], "notes": None}
         self.bill = bill_answer([])
         self.heard = {"text": "", "english": "", "language": None}
+        self.command = {"actions": []}  # a dict, or a string sent as it is (e.g. broken JSON)
         self.prompts = []
         self.images = []
         self.media = []
@@ -117,7 +119,18 @@ class ScriptedProvider(Provider):
         answer = self.bill if "bill reader of SARA" in prompt else self.answer
         if "ears of SARA" in prompt:
             answer = self.heard
-        return RawResponse(json.dumps(answer), Usage(1000, 100), "STOP")
+        if "hands of SARA" in prompt:
+            answer = self.command
+        text = answer if isinstance(answer, str) else json.dumps(answer)
+        return RawResponse(text, Usage(1000, 100), "STOP")
+
+
+def act(kind, name=None, **fields):
+    """One action as the command model gives it."""
+    action = {"kind": kind, "product_id": None, "name": name, "brand": None, "amount": None, "unit": None,
+              "fraction": None, "category": None, "note": None}
+    action.update(fields)
+    return action
 
 
 def use_fakes(app, provider, sources):

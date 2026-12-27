@@ -17,6 +17,20 @@ from app.inventory.service import StockError
 from app.inventory.units import UnitError
 
 
+def _show_sara_logs() -> None:
+    """Print SARA's own messages (model, timings, actions; never what was said) next to uvicorn's."""
+    log = logging.getLogger("sara")
+    if not log.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:     %(name)s: %(message)s"))
+        log.addHandler(handler)
+        log.setLevel(logging.INFO)
+        log.propagate = False
+
+
+_show_sara_logs()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()

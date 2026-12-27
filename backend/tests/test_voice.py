@@ -1,10 +1,10 @@
-"""Voice: recordings from the HMI turned into text."""
+"""Voice: recordings from the HMI turned into text and acted on."""
 
 import json
 
 import httpx
 import pytest
-from helpers import FakeSource, ScriptedProvider, use_fakes, wav
+from helpers import FakeSource, ScriptedProvider, act, use_fakes, wav
 
 from app.ai.base import ProviderError
 from app.ai.providers.whisper import WhisperProvider
@@ -47,17 +47,46 @@ def test_inspect_audio_measures_wav_and_spots_silence():
 
 # ---------- the endpoint ----------
 
-def test_voice_returns_what_was_said(client, fake_ai, toothpaste):
+def test_voice_hears_and_acts(client, fake_ai, toothpaste):
     fake_ai.heard = {"text": "do  litre doodh add karo", "english": "add 2 litres of milk", "language": "hi-en"}
+    fake_ai.command = {"actions": [act("add_stock", "milk", amount=2, unit="l", category="dairy")]}
     response = _say(client, wav(2))
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["text"] == "do litre doodh add karo" and body["reply"] == ""
+    assert body["text"] == "do litre doodh add karo"
+    assert body["reply"] == "Add 2 L of Milk (new product)? Say yes or no." and body["pending"]
     assert body["english"] == "add 2 litres of milk" and body["language"] == "hi-en"
     assert body["seconds"] == 2 and body["model_id"] == "fake" and body["latency_ms"] is not None
-    [prompt] = fake_ai.prompts
-    assert "ears of SARA" in prompt and "Colgate" in prompt and "Toothpaste" in prompt and "Blinkit" in prompt
-    assert fake_ai.media == [["audio/wav"]]  # the recording itself went to the model
+    assert body["actions"][0]["kind"] == "add_stock" and body["actions"][0]["changed"] and body["command_id"]
+    assert client.get("/inventory").json() == []  # waits for yes
+    heard_prompt, command_prompt = fake_ai.prompts
+    assert "ears of SARA" in heard_prompt and "Colgate" in heard_prompt and "Blinkit" in heard_prompt
+    assert fake_ai.media == [["audio/wav"], []]  # the recording went to the speech model; the command is text
+    assert "do litre doodh add karo" in command_prompt and "add 2 litres of milk" in command_prompt
+    assert f"{toothpaste['id']}: Colgate Toothpaste, g, pack of 150 g" in command_prompt
+
+    fake_ai.heard = {"text": "haan", "english": "yes", "language": "hi"}
+    yes = _say(client, wav(1)).json()
+    assert yes["text"] == "haan" and yes["reply"] == "Added 2 L of Milk (new product)." and not yes["pending"]
+    assert yes["command_id"] == body["command_id"] and len(fake_ai.prompts) == 3  # no command model for yes
+    milk = [line for line in client.get("/inventory").json() if line["name"] == "Milk"]
+    assert milk and milk[0]["base_unit"] == "ml" and milk[0]["remaining"] == 2000
+
+
+def test_voice_can_only_transcribe(client, fake_ai):
+    fake_ai.heard = {"text": "add milk", "english": "add milk", "language": "en"}
+    body = _say(client, wav(1), act="false").json()
+    assert body["text"] == "add milk" and body["reply"] == "" and body["actions"] == []
+    assert len(fake_ai.prompts) == 1  # no command model
+
+
+def test_command_model_failing_keeps_the_text(client, fake_ai):
+    fake_ai.heard = {"text": "add milk", "english": "add milk", "language": "en"}
+    fake_ai.command = "not json"
+    response = _say(client, wav(1))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["text"] == "add milk" and "couldn't work out" in body["reply"] and body["actions"] == []
 
 
 def test_silence_needs_no_model(client, fake_ai):
