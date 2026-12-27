@@ -16,6 +16,7 @@ import os
 import re
 import socketserver
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -26,6 +27,9 @@ RECORDING, TONE = WORK + "/recording.wav", WORK + "/tone.wav"
 MAC = re.compile(r"([0-9A-F]{2}:){5}[0-9A-F]{2}")
 RECORD_SECONDS, WARM_UP = 5, 2  # the microphone sends silence for its first two seconds
 MIC_RATE = 8000
+WAKE = [sys.executable, "-I", os.environ.get("SARA_WAKE", "/opt/sara/wake.py")]
+WAKE_FILES = os.environ.get("SARA_WAKE_DIR", "/opt/sara/wake")
+WAKE_SETTING = os.environ.get("SARA_WAKE_SETTING", "/var/lib/sara/wake-off")  # exists = switched off
 TALK_SECONDS, QUIET_SECONDS, NO_SPEECH_SECONDS = 15, 1.3, 6
 wifi_lock, sound_lock = threading.Lock(), threading.Lock()
 
@@ -219,9 +223,14 @@ def pcm(mac, profile):
     return "bluealsa:DEV={},PROFILE={}".format(mac, profile)
 
 
+def take_sound(message):
+    """Gets the speaker and microphone, first from the wake word if that has them."""
+    if not wake.give_way():
+        raise Problem(message)
+
+
 def sound(work):
-    if not sound_lock.acquire(blocking=False):
-        raise Problem("A sound test is already running.")
+    take_sound("A sound test is already running.")
     try:
         os.makedirs(WORK, mode=0o700, exist_ok=True)
         return work(speaker())
@@ -323,16 +332,30 @@ def microphone():
         raise Problem("No microphone. Connect the Bluetooth speaker or a USB microphone.")
 
 
+def open_microphone(device, rate):
+    return subprocess.Popen(
+        ["arecord", "-q", "-D", device, "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def loudness(samples):
+    return math.sqrt(sum(s * s for s in samples) / len(samples))
+
+
 class Recorder:
     """Listens until the person stops speaking."""
 
-    def __init__(self):
-        device, self.rate, self.wireless = microphone()
+    def __init__(self, called=None):
+        """called: (open microphone, rate, wireless, sound so far, room loudness) from the wake word."""
         self.samples, self.heard, self.problem = array.array("h"), 0, None
         self.ready, self.done, self.stopped = threading.Event(), threading.Event(), False
-        self.process = subprocess.Popen(
-            ["arecord", "-q", "-D", device, "-f", "S16_LE", "-r", str(self.rate), "-c", "1", "-t", "raw"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.floor = None
+        if called:
+            self.process, self.rate, self.wireless, self.samples, self.floor = called
+            self.ready.set()
+        else:
+            device, self.rate, self.wireless = microphone()
+            self.process = open_microphone(device, self.rate)
         # Ends a recording even if the microphone goes silent and sends nothing at all.
         self.limit = threading.Timer(TALK_SECONDS + 8, self.process.kill)
         self.limit.start()
@@ -340,8 +363,9 @@ class Recorder:
 
     def listen(self):
         try:
-            size, warming, elapsed, quiet = self.rate // 10, True, 0, 0
-            recent = collections.deque(maxlen=20)  # loudness of the last two seconds
+            size, warming, elapsed, quiet = self.rate // 10, self.floor is None, 0, 0
+            # loudness of the last two seconds
+            recent = collections.deque([] if self.floor is None else [self.floor], maxlen=20)
             while not self.stopped:
                 data = self.process.stdout.read(size * 2)
                 if len(data) < size * 2:
@@ -349,7 +373,7 @@ class Recorder:
                         self.problem = "The microphone stopped. Connect it again."
                     break
                 part = array.array("h", data)
-                level = math.sqrt(sum(s * s for s in part) / size)
+                level = loudness(part)
                 elapsed += 0.1
                 floor = min(recent, default=level)
                 recent.append(level)
@@ -386,8 +410,7 @@ talk = None  # the newest Recorder
 def voice_start():
     """Returns once the microphone is really listening."""
     global talk
-    if not sound_lock.acquire(blocking=False):
-        raise Problem("The microphone is busy. Try again in a moment.")
+    take_sound("The microphone is busy. Try again in a moment.")
     try:
         talk = None
         talk = recorder = Recorder()  # it gives the lock back when it ends
@@ -423,9 +446,212 @@ def voice_stop():
     return {"stopped": True}
 
 
+# ---- the wake word: "Hey Sara" ----
+class Wake(threading.Thread):
+    """Keeps the microphone open and passes it to a Recorder when someone says "Hey Sara".
+
+    The sound goes only to wake.py on this Pi, and only while the room is not quiet. When Talk or
+    a sound test needs the microphone, this lets go of it and comes back afterwards.
+    """
+
+    def __init__(self):
+        threading.Thread.__init__(self, daemon=True)
+        self.on = not os.path.exists(WAKE_SETTING)
+        self.calls, self.state, self.message = 0, "off", ""
+        self.change = threading.Condition()
+        self.waiting = 0  # how many others want the microphone now
+        self.holding = False
+        self.process = self.detector = None
+        self.heard, self.ready = threading.Event(), threading.Event()
+
+    def tell(self, state, message="", call=False):
+        with self.change:
+            if call or (state, message) != (self.state, self.message):
+                self.state, self.message, self.calls = state, message, self.calls + call
+                self.change.notify_all()
+
+    def report(self):
+        return {"on": self.on, "calls": self.calls, "state": self.state, "message": self.message}
+
+    def let_go(self):
+        process = self.process
+        if process:
+            process.kill()  # ends a read that is waiting for sound
+
+    def give_way(self):
+        """Takes sound_lock for someone else. False if a person is already using the sound."""
+        self.waiting += 1
+        try:
+            deadline = time.monotonic() + 8
+            while not sound_lock.acquire(timeout=0.05):
+                if not self.holding or time.monotonic() > deadline:
+                    return False
+                self.let_go()
+            return True
+        finally:
+            self.waiting -= 1
+
+    def run(self):
+        while True:
+            pause = 0
+            try:
+                if not self.on:
+                    self.stop_detector()
+                    self.tell("off")
+                    pause = 0.5
+                elif self.waiting:
+                    pause = 0.1
+                elif self.start_detector():
+                    pause = self.turn()
+            except Problem as e:
+                self.tell("problem", str(e))
+                pause = 10
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                print("Wake word:", repr(e), flush=True)
+                self.tell("problem", "The wake word stopped. Trying again.")
+                pause = 10
+            end = time.monotonic() + pause
+            while time.monotonic() < end and (self.on or pause < 1):
+                time.sleep(0.1)
+
+    def turn(self):
+        """One stretch of listening. Returns how long to wait before the next one."""
+        self.holding = True  # said first, so nobody takes this for a person using the sound
+        if not sound_lock.acquire(blocking=False):
+            self.holding = False
+            return 0.2
+        passed_on = False
+        try:
+            passed_on = self.listen()
+        finally:
+            self.holding, self.process = False, None
+            if not passed_on:
+                sound_lock.release()
+        return 0.2
+
+    def start_detector(self):
+        if self.detector and self.detector.poll() is None:
+            return True
+        if not os.path.exists(WAKE_FILES + "/version"):
+            raise Problem("The wake word is not installed. Run update.sh on the Pi.")
+        self.tell("starting")
+        self.ready.clear()
+        rights = {"user": 65534, "group": 65534, "extra_groups": []} if os.geteuid() == 0 else {}
+        self.detector = subprocess.Popen(["nice", "-n", "5"] + WAKE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, bufsize=0, cwd="/", **rights)
+        os.set_blocking(self.detector.stdin.fileno(), False)
+        threading.Thread(target=self.hear, args=(self.detector,), daemon=True).start()
+        for _ in range(900):  # it takes about 13 seconds to load on a Pi 3
+            if self.ready.wait(0.1):
+                return True
+            if self.detector.poll() is not None or not self.on:
+                break
+        self.stop_detector()
+        if not self.on:
+            return False
+        raise Problem("The wake word did not start. Trying again.")
+
+    def stop_detector(self):
+        if self.detector:
+            self.detector.kill()
+            self.detector.wait()
+            self.detector.stdin.close()
+            self.detector = None
+
+    def hear(self, detector):
+        with detector.stdout:
+            for line in detector.stdout:
+                (self.ready if line.strip() == b"ready" else self.heard).set()
+
+    def feed(self, part, rate):
+        if rate == 8000:  # Bluetooth: fill in the samples between
+            wide = array.array("h", bytes(len(part) * 4))
+            wide[::2] = part
+            wide[1::2] = array.array("h", ((a + b) // 2 for a, b in zip(part, part[1:] + part[-1:])))
+            part = wide
+        try:
+            os.write(self.detector.stdin.fileno(), part.tobytes())  # 3200 bytes: all of it or none
+        except BlockingIOError:
+            pass  # the Pi is too busy to keep up; skip this tenth of a second
+
+    def listen(self):
+        """True when the microphone has been passed on, still open, to record a command."""
+        global talk
+        device, rate, wireless = microphone()
+        self.process = process = open_microphone(device, rate)
+        self.heard.clear()
+        size, passed_on = rate // 10, False
+        before = collections.deque(maxlen=10)  # the last second, so nothing said is cut off
+        unheard = collections.deque(maxlen=5)  # half a second the detector has not had yet
+        levels, awake = collections.deque(maxlen=50), 0
+        try:
+            while self.on and not self.waiting:
+                data = process.stdout.read(size * 2)
+                if len(data) < size * 2:
+                    if self.waiting or not self.on:
+                        break
+                    raise Problem("The microphone stopped. Trying again.")
+                if self.detector.poll() is not None:
+                    raise Problem("The wake word stopped. Trying again.")
+                part = array.array("h", data)
+                levels.append(loudness(part))
+                floor = min(levels)
+                if self.state != "listening":
+                    self.tell("listening", "Bluetooth" if wireless else "USB")
+                if levels[-1] > max(40, 1.6 * floor):
+                    awake = 15  # keep going for 1.5 s, so the end of the phrase gets through
+                before.append(part)
+                unheard.append(part)
+                if awake:
+                    awake -= 1
+                    while unheard:
+                        self.feed(unheard.popleft(), rate)
+                if self.heard.is_set():
+                    said = array.array("h")
+                    for earlier in before:
+                        said.extend(earlier)
+                    talk = Recorder((process, rate, wireless, said, floor))  # it now owns the sound
+                    passed_on = True
+                    self.tell("listening", self.message, call=True)
+                    return True
+        finally:
+            if not passed_on:
+                process.kill()
+                process.wait()
+                process.stdout.close()
+        return False
+
+
+wake = Wake()
+
+
+def wake_wait(calls=None, state=None, message=None):
+    """Answers as soon as someone says "Hey Sara" or something changes, or after 20 seconds."""
+    with wake.change:
+        wake.change.wait_for(lambda: (wake.calls, wake.state, wake.message) != (calls, state, message), 20)
+        return wake.report()
+
+
+def wake_set(on):
+    if on is True:
+        if os.path.exists(WAKE_SETTING):
+            os.unlink(WAKE_SETTING)
+    else:
+        open(WAKE_SETTING, "w").close()
+    wake.on = on is True
+    if wake.on:
+        wake.tell("starting")
+    else:
+        if wake.holding:
+            wake.let_go()
+        wake.tell("off")
+    return wake.report()
+
+
 ACTIONS = {f.__name__: f for f in (wifi_state, wifi_list, wifi_join, bluetooth_state, bluetooth_find,
                                    bluetooth_connect, bluetooth_forget, voice_start, voice_finish,
-                                   voice_stop, sound_tone, sound_wired, sound_record, sound_replay)}
+                                   voice_stop, sound_tone, sound_wired, sound_record, sound_replay,
+                                   wake_wait, wake_set)}
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -459,6 +685,7 @@ def main():
         os.unlink(SOCKET)
     os.umask(0o077)
     with Server(SOCKET, Handler) as server:
+        wake.start()
         print("SARA host service ready", flush=True)
         server.serve_forever()
 

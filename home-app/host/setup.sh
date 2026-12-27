@@ -7,6 +7,8 @@ if ! dpkg -s bluez-alsa-utils alsa-utils rfkill >/dev/null 2>&1; then
   apt-get install -y --no-install-recommends bluez bluez-alsa-utils alsa-utils rfkill
 fi
 install -D -m 755 sara_host.py /opt/sara/sara_host.py
+install -D -m 755 wake.py /opt/sara/wake.py
+./wake-install.sh || echo "\"Hey Sara\" was not installed. Everything else works. Run update.sh again to retry."
 install -D -m 644 sara-host.service /etc/systemd/system/sara-host.service
 install -D -m 644 bluealsa.conf /etc/systemd/system/bluealsa.service.d/sara.conf
 rfkill unblock bluetooth

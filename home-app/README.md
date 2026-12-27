@@ -4,13 +4,15 @@ A touch screen for the home inventory: stock, expiry dates and a shopping list.
 
 - `hmi/app.py`: the screen. Draws straight to the display, with no desktop needed.
 - `hmi/panel.py`: the panel and touch sensor.
-- `server/sara_api.py`: the inventory API and its SQLite database (`data/sara.db`).
+- `server/sara_api.py`: the API the screen and phones use.
+- `server/jetson.py`: the inventory on the Jetson backend. `server/common.py`: shared checks.
 - `docker-compose.yml`: runs both on the Raspberry Pi and restarts them at boot.
 
 - `camera/sara_cam`: software for the ESP32-CAM. `secrets.h` in there holds the Wi-Fi
   password and the camera's key; keep it private.
 
 Scanning a new barcode looks its name up at openfoodfacts.org. Only the barcode number is sent.
+Photos and bills go to the AI model chosen on the backend, which may be an online service.
 
 ## Install on the Pi
 
@@ -22,18 +24,27 @@ Scanning a new barcode looks its name up at openfoodfacts.org. Only the barcode 
     sudo docker-compose stop hmi          # back to the text login
     sudo docker-compose up -d --build     # apply code changes
 
-## Move the database to the Jetson
+## Where the inventory lives
 
-1. On the Pi: `sudo docker-compose stop`, then copy the whole `data` folder and
-   `server/sara_api.py` to the Jetson.
-2. On the Jetson (Python 3.6 or newer, nothing to install):
-   `SARA_DB=data/sara.db SARA_TOKEN=<secret> python3 sara_api.py`
-3. On the Pi, create `~/sara/.env`:
+With `SARA_BACKEND_URL` and `SARA_BACKEND_TOKEN` in `~/sara/.env`, the inventory is the Jetson
+backend's. The screen and phones still talk to `sara_api.py` on the Pi, and `server/jetson.py`
+passes each request on, so the backend's key never reaches a phone.
 
-       SARA_API_URL=http://<jetson address>:8080
-       SARA_TOKEN=<the same secret>
+| On the screen or phone | Backend |
+|---|---|
+| Inventory, + and − | `GET /products`, `GET /inventory`, `POST /inventory/lots`, `POST /inventory/products/{id}/use` |
+| Add an item, barcodes | `GET /barcodes/{code}`, `POST /products`, `PATCH /products/{id}` |
+| Shopping | `/shopping` |
+| Photos and bills (phone) | `/drafts`: read, check, then confirm into stock |
+| Spending (phone) | `GET /spending` |
+| Talk | `POST /voice`, `POST /voice/{id}/confirm`, `POST /voice/{id}/cancel`; typed on a phone: `POST /voice/text` |
 
-4. `sudo docker-compose up -d --no-deps hmi`
+The backend counts in g, ml and pcs; amounts of 1000 or more are shown in kg and L. It keeps one
+barcode for each item, so a second brand needs its own name, such as "Amul milk". If the Jetson
+is off, changes are refused, not saved on the Pi for later.
+
+Without `SARA_BACKEND_URL`, the Pi keeps its own inventory in `data/sara.db`, and photos, bills
+and spending are off. The two are never mixed or copied.
 
 Without a token, anyone on the home network can change the inventory. Traffic is
 not encrypted, so never open this port to the internet.
@@ -79,6 +90,19 @@ the one built in from `secrets.h`. `CAMERA_IP` in `secrets.h` gives it a fixed a
 
 ## Talk
 
+### "Hey Sara"
+
+`host/wake.py` listens on the Pi for "Hey Sara", then the screen opens Talk and records the
+command. You can say it in one breath: "Hey Sara, add two litres of milk". Until it hears its
+name, no sound leaves the Pi and none is stored. Switch it off under Status, "Speaker and mic".
+
+`host/wake-install.sh` (run by `update.sh`) downloads the detector once, 51 MB, and checks every
+file: sherpa-onnx 2.0.4 from pypi.org and its zh-en-3M-2025-12-20 model from github.com/k2-fsa.
+
+Use a USB microphone. A Bluetooth speaker's works, but it misses more, and it keeps the speaker
+in call mode. Similar phrases, such as "Hey Siri" or "Hey, sorry", can also open Talk. To make it
+hear more or less, change `PATHS` and `SCORE` in `host/wake.py`, then run `update.sh`.
+
 Talk records one command (15 seconds at most) on the screen's microphone or on a phone and sends it
 through the Pi's API to the Jetson backend. The Pi's `~/sara/.env` needs:
 
@@ -92,7 +116,17 @@ The backend must answer this request within 45 seconds:
     Content-Type: audio/wav        16-bit mono; 16000 Hz from phones and USB microphones,
                                    8000 Hz from a Bluetooth speaker
 
-    200 {"text": "add two litres of milk", "reply": "Added 2 L of milk."}
+    200 {"text": "do litre doodh add karo", "english": "add 2 litres of milk",
+         "reply": "Add 2 L of Milk? Say yes or no.", "command_id": 12, "pending": true}
 
-`text` is what was said (empty if nothing was understood). `reply` is what SARA shows.
+`text` is what was said (empty if nothing was understood), `english` is the same in English, and
+`reply` is what SARA answers. Questions are answered straight away.
+
+A change waits for a yes: `pending` is true, and the screen and phones show "Yes, do it" and "No".
+They send `POST /voice/{command_id}/confirm` or `/cancel`. Saying "yes", "haan", "no" or "cancel"
+as the next command does the same. After "Hey Sara", the screen listens for that answer by itself,
+once. The backend drops the question after 2 minutes; the buttons go after 110 seconds.
+
+Setup and checks are in `docs/pi-voice-setup.md` and `docs/pi-voice-confirm.md` at the top of the
+repository.
 Recordings are never written to disk on the Pi.

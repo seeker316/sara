@@ -8,5 +8,5 @@ RUN apt-get update \
 RUN apt-get update && apt-get install -y --no-install-recommends python3-zbar python3-segno ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY server/sara_api.py server/phone.html server/icon.png server/manifest.json hmi/app.py hmi/panel.py ./
+COPY server/sara_api.py server/jetson.py server/common.py server/phone.html server/icon.png server/manifest.json hmi/app.py hmi/panel.py ./
 ENV PYTHONUNBUFFERED=1

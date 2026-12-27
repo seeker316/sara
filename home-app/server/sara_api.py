@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""SARA inventory API: SQLite behind a small JSON/HTTP interface.
+"""SARA inventory API: a small JSON/HTTP interface for the screen and phones.
+
+With SARA_BACKEND_URL set, the inventory is the Jetson backend's (see jetson.py) and the
+database here is not used. Without it, SQLite on this machine keeps the inventory.
 
 Standard library only and Python 3.6 compatible, so it also runs directly on
 the original Jetson Nano. Settings (environment variables):
@@ -9,13 +12,12 @@ the original Jetson Nano. Settings (environment variables):
   SARA_TOKEN  shared secret; when set, every request must send it
   SARA_HTTPS_PORT     also serve HTTPS here; phones only allow the microphone over HTTPS
   SARA_PHONE_URL      the address phones use, put in the HTTPS certificate
-  SARA_BACKEND_URL    the main backend on the Jetson, which understands speech
+  SARA_BACKEND_URL    the main backend on the Jetson: inventory, photos and bills, speech
   SARA_BACKEND_TOKEN  its key
 """
 import datetime
 import hmac
 import json
-import math
 import os
 import re
 import signal
@@ -31,6 +33,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
+import jetson
+from common import ApiError, clean_barcode, clean_name, number
+
 try:
     import zbar  # only needed to read barcodes from phone photos
 except ImportError:
@@ -38,8 +43,7 @@ except ImportError:
 
 DB = os.environ.get("SARA_DB", "sara.db")
 TOKEN = os.environ.get("SARA_TOKEN", "")
-BACKEND = os.environ.get("SARA_BACKEND_URL", "").rstrip("/")
-BACKEND_TOKEN = os.environ.get("SARA_BACKEND_TOKEN", "")
+BACKEND, BACKEND_TOKEN = jetson.URL, jetson.TOKEN
 UNITS = ("pcs", "kg", "g", "L", "ml", "pack")
 FOOD_FACTS = os.environ.get("SARA_FOOD_FACTS", "https://world.openfoodfacts.org") + (
     "/api/v2/product/{}.json?fields=product_name,product_name_en,brands,quantity,categories_tags")
@@ -93,25 +97,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_entry
 """
 
 
-class ApiError(Exception):
-    def __init__(self, status, message):
-        Exception.__init__(self, message)
-        self.status = status
-
-
 def connect():
     db = sqlite3.connect(DB, timeout=10, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     return db
-
-
-def number(value, name, low=None, high=1000000):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ApiError(400, name + " must be a number")
-    if (low is not None and value < low) or abs(value) > high:
-        raise ApiError(400, name + " is out of range")
-    return round(value, 3)
 
 
 def get_product(db, product_id):
@@ -147,18 +137,6 @@ def list_items(db, _body):
         FROM products p LEFT JOIN stock_lots l ON l.product_id = p.id
         GROUP BY p.id ORDER BY p.name""").fetchall()
     return [dict(r) for r in rows]
-
-
-def clean_barcode(code):
-    """EAN-8 or EAN-13 with a correct check digit; UPC-A becomes EAN-13."""
-    if not isinstance(code, str) or not re.match(r"^([0-9]{8}|[0-9]{12,13})$", code):
-        raise ApiError(400, "A barcode has 8, 12 or 13 digits")
-    if len(code) == 12:
-        code = "0" + code
-    total = sum(int(d) * (3 if i % 2 else 1) for i, d in enumerate(reversed(code)))
-    if total % 10:
-        raise ApiError(400, "That number is not a valid barcode. Check the digits.")
-    return code
 
 
 def food_facts(code):
@@ -213,7 +191,8 @@ def scan_picture(db, body, width, height):
     scanner.scan(image)
     for symbol in image:
         if not SHORT_CODE.fullmatch(symbol.data):
-            return look_up_barcode(db, None, symbol.data)
+            return (jetson.look_up_barcode(None, symbol.data) if BACKEND
+                    else look_up_barcode(db, None, symbol.data))
     return {"barcode": None}
 
 
@@ -222,10 +201,7 @@ def source(body):
 
 
 def add_item(db, body):
-    name = body.get("name")
-    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 40:
-        raise ApiError(400, "Name must be 1 to 40 characters")
-    name = " ".join(name.split())
+    name = clean_name(body.get("name"))
     unit = body.get("unit")
     if unit not in UNITS:
         raise ApiError(400, "Unknown unit")
@@ -311,14 +287,15 @@ def relay_voice(_db, body):
         "Content-Type": "audio/wav", "X-Sara-Token": BACKEND_TOKEN, "Accept": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=45) as response:
-            answer = json.loads(response.read(100000).decode())
-        return {"text": str(answer.get("text") or ""), "reply": str(answer.get("reply") or "")}
+            return jetson.heard(json.loads(response.read(100000).decode()))
     except urllib.error.HTTPError as e:
         sys.stderr.write("backend voice: HTTP {}\n".format(e.code))
         raise ApiError(502, {401: "The Jetson backend refused SARA's key.",
                              403: "The Jetson backend refused SARA's key.",
                              404: "The Jetson backend can't understand speech yet.",
-                             405: "The Jetson backend can't understand speech yet."}.get(
+                             405: "The Jetson backend can't understand speech yet.",
+                             413: "That recording was too long. Try a shorter one.",
+                             422: "The recording could not be read. Check the microphone and try again."}.get(
                                  e.code, "The Jetson backend could not process that. Try again."))
     except socket.timeout:
         raise ApiError(504, "The Jetson backend took too long. Try again.")
@@ -346,6 +323,15 @@ ROUTES = [
 
 
 RAW = (scan_picture, relay_voice)  # these take bytes, not JSON, and change nothing in the database
+
+
+def on_jetson(func):
+    return lambda _db, *args: func(*args)
+
+
+if BACKEND:
+    ROUTES = [(verb, pattern, on_jetson(func)) for verb, pattern, func in jetson.ROUTES] + [
+        route for route in ROUTES if route[2] in RAW]
 
 
 # The phone page holds no data or keys, so it needs no token.
@@ -400,8 +386,9 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length", 0))
             except ValueError:
                 raise ApiError(400, "Bad length")
-            raw = self.path == "/voice" or self.path.startswith("/scan/")
-            if not 0 <= length <= (4000000 if raw else 10000):
+            raw = self.path in ("/voice", "/drafts") or self.path.startswith("/scan/")
+            limit = 20000000 if self.path == "/drafts" and BACKEND else 4000000 if raw else 10000
+            if not 0 <= length <= limit:
                 raise ApiError(413, "Request too large")
             body = self.rfile.read(length)
             try:
@@ -413,14 +400,19 @@ class Handler(BaseHTTPRequestHandler):
         for verb, pattern, func in ROUTES:
             match = re.match("^" + pattern + "$", self.path)
             if verb == method and match:
+                values = [int(g) if g.isdigit() and not pattern.startswith("/barcode") else g for g in match.groups()]
+                if BACKEND:
+                    return func(None, body, *values)
                 db = connect()
                 try:
                     db.execute("BEGIN IMMEDIATE" if method == "POST" and func not in RAW else "BEGIN")
-                    result = func(db, body, *[g if func is look_up_barcode else int(g) for g in match.groups()])
+                    result = func(db, body, *values)
                     db.execute("COMMIT")
                     return result
                 finally:
                     db.close()  # rolls back if we did not commit
+        if not BACKEND and re.match("^/(drafts|spending|voice/)", self.path):
+            raise ApiError(503, "This needs the Jetson backend.")
         raise ApiError(404, "Not found")
 
     def log_message(self, fmt, *args):
@@ -462,10 +454,11 @@ def serve_https(address, port):
 
 
 def main():
-    db = connect()
-    db.execute("PRAGMA journal_mode = WAL")
-    db.executescript(SCHEMA)
-    db.close()
+    if not BACKEND:
+        db = connect()
+        db.execute("PRAGMA journal_mode = WAL")
+        db.executescript(SCHEMA)
+        db.close()
     address = (os.environ.get("SARA_HOST", "0.0.0.0"), int(os.environ.get("SARA_PORT", "8080")))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     if os.environ.get("SARA_HTTPS_PORT"):
@@ -473,7 +466,7 @@ def main():
             serve_https(address[0], int(os.environ["SARA_HTTPS_PORT"]))
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             sys.stderr.write("HTTPS is off: {!r}\n".format(e))  # everything else still works
-    print("SARA API on {}:{}, database {}".format(address[0], address[1], DB), flush=True)
+    print("SARA API on {}:{}, inventory in {}".format(address[0], address[1], BACKEND or DB), flush=True)
     Server(address, Handler).serve_forever()
 
 

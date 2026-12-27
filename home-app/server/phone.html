@@ -13,7 +13,7 @@
 [hidden] { display:none !important }
 body { background:var(--bg); color:var(--text); font:17px/1.4 system-ui,sans-serif; padding:0 16px 104px; max-width:640px; margin:auto }
 header { display:flex; gap:12px; align-items:center; padding:14px 0 } header h1 { flex:1 }
-.said { font-size:21px; margin:6px 0 20px; overflow-wrap:anywhere } #talkButton { width:100%; min-height:72px; font-size:21px; margin:20px 0 }
+#answerFrom { margin-top:20px } .said { font-size:21px; margin:6px 0; overflow-wrap:anywhere } #talkButton { width:100%; min-height:72px; font-size:21px; margin:20px 0 }
 h1 { font-size:26px } header span, .muted { color:var(--muted); font-size:15px }
 h2 { font-size:21px; margin:4px 0 14px }
 button, .button { font:inherit; font-weight:600; color:var(--text); background:var(--raised); border:0; border-radius:10px; min-height:48px; padding:0 16px; display:inline-flex; align-items:center; justify-content:center; cursor:pointer }
@@ -29,6 +29,8 @@ input[type=text], input[type=number], select { width:100%; font:inherit; color:v
 .actions { display:flex; gap:10px; margin:20px 0 } .actions > * { flex:1 }
 nav { position:fixed; inset:auto 0 0; background:var(--panel); display:flex; gap:8px; justify-content:center; padding:12px 16px calc(12px + env(safe-area-inset-bottom)) }
 nav > * { flex:1; max-width:200px; padding:0 6px } nav [aria-current=true] { box-shadow:inset 0 -3px var(--accent) }
+.item { border-bottom:1px solid var(--raised); padding:14px 0 } .size { display:grid; grid-template-columns:1fr auto 1fr 1fr; gap:8px; align-items:center; margin-top:8px } .loose { grid-template-columns:1fr 1fr } .item .line { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-top:8px }
+.sum { font-size:34px; font-weight:700; font-variant-numeric:tabular-nums } .sum + p { margin-bottom:16px }
 .hide { position:absolute; opacity:0; width:1px; height:1px }
 #toast { position:fixed; left:16px; right:16px; bottom:92px; max-width:608px; margin:auto; background:var(--text); color:var(--bg); font-weight:600; border-radius:10px; padding:14px 16px }
 </style>
@@ -37,9 +39,19 @@ nav > * { flex:1; max-width:200px; padding:0 6px } nav [aria-current=true] { box
 <header><h1>SARA</h1><span id="state">Connecting</span><button class="main" id="talkOpen">Talk</button></header>
 <main>
   <section id="inventory"><h2>Inventory</h2><div id="items"></div></section>
-  <section id="shopping" hidden><h2>Shopping</h2><div id="buy"></div></section>
+  <section id="shopping" hidden><h2>Shopping</h2><div id="buy"></div>
+    <div class="actions"><button id="spendOpen">Spending</button></div></section>
+  <section id="spend" hidden><h2>Spending</h2>
+    <select id="period" aria-label="Period"><option value="week">This week</option><option value="month" selected>This month</option><option value="last_month">Last month</option><option value="year">This year</option></select>
+    <div id="spent" style="margin-top:18px"></div></section>
+  <section id="trip" hidden><h2>Photos and bills</h2>
+    <p class="muted" id="tripHint"></p>
+    <div class="actions"><span style="display:contents"><input class="hide" id="tripFiles" type="file" accept="image/*,application/pdf" multiple><label class="button main" for="tripFiles" id="tripPick" style="margin:0;font-size:17px;color:var(--ink)">Choose photos or a bill</label></span></div>
+    <div id="waiting"></div><div id="review"></div>
+    <div class="actions" id="tripActions" hidden><button id="tripDrop">Discard</button><button class="main" id="tripSave">Add to inventory</button></div></section>
   <section id="add" hidden>
     <h2 id="addTitle">Add an item</h2>
+    <button type="button" id="tripOpen" style="width:100%">Read photos or a bill instead</button>
     <form id="form">
       <label for="code">Barcode (optional)</label>
       <div style="display:flex;gap:10px"><input id="code" type="text" inputmode="numeric" maxlength="13" autocomplete="off"><button type="button" id="find">Find</button></div>
@@ -54,7 +66,9 @@ nav > * { flex:1; max-width:200px; padding:0 6px } nav [aria-current=true] { box
   <section id="talk" hidden>
     <h2 id="talkTitle" role="status">Talk to SARA</h2><p class="muted" id="talkHint"></p>
     <button class="main" id="talkButton">Start</button>
-    <div id="heard" hidden><p class="muted">You said</p><p class="said" id="said"></p><p class="muted">SARA</p><p class="said" id="answer"></p></div>
+    <div id="heard" hidden><p class="muted">You said</p><p class="said" id="said"></p><p class="muted" id="english"></p><p class="muted" id="answerFrom">SARA</p><p class="said" id="answer"></p>
+      <div class="actions" id="decide" hidden><button id="no">No</button><button class="main" id="yes">Yes, do it</button></div></div>
+    <form id="typed"><label for="command">Or type it</label><div style="display:flex;gap:10px"><input id="command" type="text" maxlength="300" autocomplete="off" placeholder="add 2 litres of milk"><button id="send">Send</button></div></form>
   </section>
   <section id="locked" hidden><h2>Connect this phone</h2><p>On SARA's screen, open Status and tap Connect a phone. Then scan the code with this phone's camera.</p></section>
 </main>
@@ -66,7 +80,7 @@ nav > * { flex:1; max-width:200px; padding:0 6px } nav [aria-current=true] { box
 <div id="toast" role="status" hidden></div>
 <script>
 const $ = id => document.getElementById(id);
-const UNITS = ["pcs","kg","g","L","ml","pack"], STEP = {pcs:1,kg:.5,g:100,L:.5,ml:100,pack:1};
+const UNITS = ["pcs","kg","g","L","ml"], STEP = {pcs:1,kg:.5,g:100,L:.5,ml:100};
 const TYPES = ["Vegetables","Fruit","Dairy","Drinks","Grains","Spices","Snacks","Household","Other"];
 const SHELF = [["No expiry",""],["3 days",3],["1 week",7],["1 month",30],["6 months",180]];
 const opened = new URLSearchParams(location.hash.slice(1)), key = opened.get("k");
@@ -80,13 +94,13 @@ function toast(text) { $("toast").textContent = text; $("toast").hidden = false;
 function show(next) {
   if (next !== "talk") dropTalk();
   page = next;
-  for (const id of ["inventory","shopping","add","talk","locked"]) $(id).hidden = id !== next;
+  for (const id of ["inventory","shopping","spend","trip","add","talk","locked"]) $(id).hidden = id !== next;
   $("nav").hidden = $("talkOpen").hidden = next === "locked";
   for (const b of document.querySelectorAll("[data-page]")) b.setAttribute("aria-current", b.dataset.page === next);
   scrollTo(0, 0);
 }
 async function api(path, body, wait = 15000) {
-  const raw = body instanceof Uint8Array;
+  const raw = body instanceof Uint8Array || body instanceof FormData;
   let reply;
   try {
     reply = await fetch(path, { method: body ? "POST" : "GET", headers: { "X-Sara-Token": localStorage.getItem("sara") || "" },
@@ -115,9 +129,9 @@ async function refresh() {
   $("items").replaceChildren(...items.map(i => {
     const row = el("div", undefined, "row"), info = el("div"), left = expiry(i.expires_on), step = STEP[i.unit] || 1;
     info.append(el("div", i.name), el("div", left ? left[0] : i.category, left && left[1] ? "muted warn" : "muted"));
-    const less = act("−", "Use " + i.name, () => api(`/items/${i.id}/adjust`, { delta: -step }));
+    const less = act("−", "Use " + i.name, () => api(`/items/${i.id}/adjust`, { delta: -step, unit: i.unit }));
     less.disabled = i.quantity <= 0;
-    row.append(info, less, el("b", i.quantity > 0 ? i.quantity + " " + i.unit : "Out"), act("+", "Add " + i.name, () => api(`/items/${i.id}/adjust`, { delta: step })));
+    row.append(info, less, el("b", i.quantity > 0 ? i.quantity + " " + i.unit : "Out"), act("+", "Add " + i.name, () => api(`/items/${i.id}/adjust`, { delta: step, unit: i.unit })));
     const list = act(i.on_list ? "Listed" : "Buy", "Add " + i.name + " to shopping", () => api("/shopping", { product_id: i.id }), "wide");
     list.disabled = !!i.on_list; row.append(list);
     return row;
@@ -135,7 +149,8 @@ function fill(found) {
   $("form").reset();
   $("code").value = found.barcode || ""; $("name").value = found.name || "";
   if (TYPES.includes(found.category)) $("category").value = found.category;
-  if (found.known) { $("unit").value = found.unit; $("quantity").value = STEP[found.unit]; $("shelf").value = found.shelf_life_days ?? ""; }
+  if (found.known) { $("unit").value = found.unit; $("quantity").value = STEP[found.unit] || 1; $("shelf").value = found.shelf_life_days ?? ""; }
+  if (UNITS.includes(found.pack_unit)) { $("unit").value = found.pack_unit; $("quantity").value = found.pack; }  // one pack, such as 250 g
   if ($("shelf").selectedIndex < 0) $("shelf").value = "";
   show("add");
   if (found.barcode) toast(found.known ? `You have ${found.quantity} ${found.unit} of ${found.name}.` : found.name ? "Found online. Check the details, then save." : "New barcode. Type a name for it.");
@@ -151,7 +166,7 @@ async function readPhoto(file) {
     draw.drawImage(picture, (picture.width - w) / 2, (picture.height - h) / 2, w, h, 0, 0, canvas.width, canvas.height);
     const rgba = draw.getImageData(0, 0, canvas.width, canvas.height).data, grey = new Uint8Array(canvas.width * canvas.height);
     for (let i = 0; i < grey.length; i++) grey[i] = (rgba[i * 4] * 77 + rgba[i * 4 + 1] * 150 + rgba[i * 4 + 2] * 29) >> 8;
-    const found = await api(`/scan/${canvas.width}x${canvas.height}`, grey);
+    const found = await api(`/scan/${canvas.width}x${canvas.height}`, grey, 45000);
     if (found.barcode) return found;
   }
   return null;
@@ -168,17 +183,126 @@ $("photo").onchange = guard(async () => {
 $("find").onclick = guard(async () => {
   const code = $("code").value.trim();
   if (!/^\d+$/.test(code)) throw new Error("Type the digits under the bars.");
-  fill(await api("/barcode/" + code));
+  fill(await api("/barcode/" + code, undefined, 45000));
 });
 $("form").onsubmit = guard(async e => {
   e.preventDefault(); $("save").disabled = true;
   try {
     const name = $("name").value.trim();
-    await api("/items", { name, quantity: +$("quantity").value, unit: $("unit").value, category: $("category").value,
-      shelf_life_days: $("shelf").value ? +$("shelf").value : null, barcode: $("code").value.trim() || null });
-    await refresh(); show("inventory"); toast(name + " added");
+    const saved = await api("/items", { name, quantity: +$("quantity").value, unit: $("unit").value, category: $("category").value,
+      shelf_life_days: $("shelf").value ? +$("shelf").value : null, barcode: $("code").value.trim() || null }, 45000);
+    await refresh(); show("inventory"); toast(saved.message || name + " added");
   } finally { $("save").disabled = false; }
 });
+// ---- Photos and bills: the Jetson reads them, you check the result, then it goes into stock ----
+let trip = null, reading = false;
+const money = n => "₹" + n.toLocaleString("en-IN", { maximumFractionDigits: 2 });
+// Phone photos are far larger than the reader needs. PDFs and formats this phone can't draw go as they are.
+async function shrink(file) {
+  if (!file.type.startsWith("image/")) return file;
+  try {
+    const picture = await createImageBitmap(file), scale = Math.min(1, 2400 / Math.max(picture.width, picture.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(picture.width * scale); canvas.height = Math.round(picture.height * scale);
+    const draw = canvas.getContext("2d"); draw.imageSmoothingQuality = "high";
+    draw.drawImage(picture, 0, 0, canvas.width, canvas.height);
+    return await new Promise(done => canvas.toBlob(b => done(b || file), "image/jpeg", .88));
+  } catch { return file; }
+}
+function field(value, title, type) { const i = el("input"); i.type = type; i.value = value ?? ""; i.setAttribute("aria-label", title); if (type === "number") { i.min = "0.001"; i.step = "any"; } return i; }
+function showTrip(found) {
+  trip = found;
+  $("tripActions").hidden = !found; $("tripPick").hidden = !!found; $("waiting").replaceChildren(); $("review").replaceChildren();
+  $("tripHint").textContent = found ? "Check each item, then add them all to the inventory." : "Send photos of your groceries, a bill, or both. Pictures and PDFs work. SARA reads them, and nothing is saved until you check it.";
+  if (!found) return;
+  if (found.bill) $("review").append(el("p", [found.bill.store || "Bill", found.bill.total != null ? money(found.bill.total) : ""].filter(Boolean).join(", ")), el("p", found.bill.check, "muted"));
+  for (const note of found.notes) $("review").append(el("p", note, "muted"));
+  for (const i of found.items) $("review").append(tripItem(i));
+  if (!found.items.length) $("review").append(el("p", "No items left. Discard this, then try another photo.", "muted"));
+  $("tripSave").disabled = !found.items.length;
+}
+function tripItem(i) {
+  const box = el("div", undefined, "item"), name = field(i.name, "Name", "text"), line = el("div", undefined, "line");
+  const count = field(i.count, "How many of " + i.name, "number"), size = field(i.size, "Size of " + i.name, "number"), unit = el("select");
+  name.maxLength = 40; unit.setAttribute("aria-label", "Unit for " + i.name); size.placeholder = "Size";
+  unit.add(new Option("each", "")); for (const u of UNITS.slice(1)) unit.add(new Option(u)); unit.value = i.unit || "";
+  const amount = el("div", undefined, i.kind === "weight" ? "size loose" : "size");
+  if (i.kind !== "weight") amount.append(count, el("span", "×", "muted"));
+  amount.append(size, unit);
+  box.append(...(i.brand ? [el("div", i.brand, "muted")] : []), name);
+  if (i.keep) box.append(amount);
+  // Only what was changed is sent, so untouched lines keep everything the reader found.
+  i.read = () => {
+    const change = {};
+    if (name.value.trim() !== i.name) change.name = name.value.trim();
+    if (i.keep && (count.value !== String(i.count ?? "") || size.value !== String(i.size ?? "") || unit.value !== (i.unit || "")))
+      Object.assign(change, { kind: i.kind, count: count.value ? +count.value : null, size: size.value ? +size.value : null, unit: unit.value || null });
+    return change;
+  };
+  const drop = el("button", "Remove"); drop.setAttribute("aria-label", "Remove " + i.name);
+  drop.onclick = guard(async () => {
+    drop.disabled = true;
+    try { await saveEdits(i); showTrip(await api(`/drafts/${trip.id}/items/${i.id}`, { removed: true })); } finally { drop.disabled = false; }
+  });
+  line.append(el("span", [i.price != null ? money(i.price) : "", i.keep ? "" : "Not kept in stock", ...i.notes].filter(Boolean).join(". "), "muted"), drop);
+  box.append(line);
+  return box;
+}
+async function saveEdits(except) {
+  for (const i of trip.items) {
+    const change = i === except ? {} : i.read();
+    if (Object.keys(change).length) {
+      try { await api(`/drafts/${trip.id}/items/${i.id}`, change); } catch (e) { throw new Error(i.name + ": " + e.message); }
+    }
+  }
+}
+async function openTrip() {
+  show("trip");
+  if (trip || reading) return;
+  showTrip(null);
+  const waiting = await api("/drafts");
+  if (trip || reading) return;
+  if (waiting.length) $("waiting").append(el("p", "Waiting for you to check", "muted"));
+  for (const d of waiting) {
+    const row = el("div", undefined, "row"), open = el("button", "Check", "wide");
+    row.append(el("div", `${d.items} ${d.items === 1 ? "item" : "items"}, ${new Date(d.at).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`), open);
+    open.onclick = guard(async () => showTrip(await api("/drafts/" + d.id)));
+    $("waiting").append(row);
+  }
+}
+$("tripOpen").onclick = guard(openTrip);
+$("tripFiles").onchange = guard(async () => {
+  const files = [...$("tripFiles").files]; $("tripFiles").value = "";
+  if (!files.length || reading) return;
+  reading = true; $("tripFiles").disabled = true; $("tripPick").textContent = "Reading, up to 2 minutes";
+  try {
+    const form = new FormData(); let total = 0;
+    for (const f of files) { const small = await shrink(f); total += small.size; form.append("files", small, small === f ? f.name : "photo.jpg"); }
+    if (total > 19e6) throw new Error("That is too much at once. Send fewer photos.");
+    showTrip(await api("/drafts", form, 180000));
+  } finally { reading = false; $("tripFiles").disabled = false; $("tripPick").textContent = "Choose photos or a bill"; }
+});
+$("tripSave").onclick = guard(async () => {
+  $("tripSave").disabled = $("tripDrop").disabled = true;
+  try {
+    await saveEdits();
+    const done = await api(`/drafts/${trip.id}/confirm`, {}, 45000);
+    showTrip(null); show("inventory"); toast(`${done.added} ${done.added === 1 ? "item" : "items"} added`); await refresh();
+  } finally { $("tripSave").disabled = $("tripDrop").disabled = false; }
+});
+$("tripDrop").onclick = guard(async () => {
+  if (!confirm("Discard these items? Nothing will be added.")) return;
+  await api(`/drafts/${trip.id}/discard`, {}); showTrip(null); await openTrip();
+});
+// ---- Spending, from confirmed bills and prices ----
+async function spending() {
+  const period = $("period").value, s = await api("/spending/" + period);
+  if (period !== $("period").value) return;
+  const list = (title, rows) => rows.length ? [el("h2", title), ...rows.map(r => { const row = el("div", undefined, "row"); row.append(el("div", r.name), el("b", money(r.amount))); return row; }), el("br")] : [];
+  $("spent").replaceChildren(el("div", money(s.total), "sum"), el("p", s.purchases ? `${s.purchases} ${s.purchases === 1 ? "purchase" : "purchases"}` : "No purchases yet. Add a bill to start.", "muted"), ...list("By shop", s.stores), ...list("By type", s.types));
+}
+$("spendOpen").onclick = guard(async () => { show("spend"); await spending(); });
+$("period").onchange = guard(spending);
 // ---- Talk: record until tapped again, then send one WAV file ----
 const TALK_LIMIT = 15000;
 let turn = null;  // the command in progress; replaced or cleared to drop it
@@ -199,10 +323,38 @@ async function toWav(blob) {
   samples.forEach((v, i) => wav.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 32767, true));
   return [new Uint8Array(wav.buffer), sound.duration, samples.reduce((top, v) => Math.max(top, Math.abs(v)), 0)];
 }
+// SARA asks before it changes anything. The Jetson drops the question after 2 minutes.
+let question = null;
+function ask(id) {
+  clearTimeout(question?.timer); question = id ? { id } : null; $("decide").hidden = !id;
+  if (id) question.timer = setTimeout(() => { ask(null); $("answer").textContent = "Nothing was changed. To do it now, say it again."; }, 110000);
+}
+function showAnswer(answer) {
+  const plain = s => s.toLowerCase().replace(/[ .]+$/, "");
+  $("said").textContent = answer.text; $("answer").textContent = answer.reply; $("answerFrom").hidden = !answer.reply; $("heard").hidden = false;
+  $("english").textContent = !answer.reply && answer.english && plain(answer.english) !== plain(answer.text) ? "In English: " + answer.english : "";
+  ask(answer.pending ? answer.command_id : null);
+}
+const decide = decision => guard(async () => {
+  if (!question) return;
+  const id = question.id; ask(null); $("answer").textContent = "One moment";
+  try { $("answer").textContent = (await api(`/voice/${id}/${decision}`, {}, 30000)).reply; }
+  catch (e) { $("answer").textContent = e.message; }
+  await refresh();
+});
+$("yes").onclick = decide("confirm"); $("no").onclick = decide("cancel");
+$("typed").onsubmit = guard(async e => {
+  e.preventDefault();
+  const text = $("command").value.trim();
+  if (!text || turn || $("send").disabled) return;
+  $("send").disabled = $("talkButton").disabled = true; $("send").textContent = "Wait"; $("heard").hidden = true; ask(null);
+  try { showAnswer(await api("/voice/text", { text }, 60000)); $("command").value = ""; await refresh(); }
+  finally { $("send").disabled = $("talkButton").disabled = false; $("send").textContent = "Send"; }
+});
 async function talk() {
   if (turn) { if (turn.recorder?.state === "recording") turn.recorder.stop(); return; }
   const t = turn = {};
-  $("heard").hidden = true;
+  $("heard").hidden = true; ask(null);
   try {
     talkText("Starting the microphone", "Allow the microphone if Chrome asks.", "");
     try { t.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
@@ -224,7 +376,7 @@ async function talk() {
     const answer = await api("/voice", wav, 60000);
     if (turn !== t) return;
     if (!answer.text) throw new Error("I didn't catch that. Try again.");
-    $("said").textContent = answer.text; $("answer").textContent = answer.reply || "Done"; $("heard").hidden = false;
+    showAnswer(answer);
     talkText("Talk to SARA", "", "Talk again");
     refresh().catch(() => {});
   } catch (e) { if (turn === t) talkText("That didn't work", e.message, "Try again"); }
@@ -235,7 +387,7 @@ $("talkOpen").onclick = () => {
     location.href = `https://${location.hostname}:8443/phone#k=${encodeURIComponent(localStorage.getItem("sara") || "")}&talk=1`;
     return;
   }
-  if (page !== "talk") { show("talk"); $("heard").hidden = true; talkText("Talk to SARA", "Try: add two litres of milk.", "Start"); }
+  if (page !== "talk") { show("talk"); $("heard").hidden = true; talkText("Talk to SARA", "Try \"add 2 litres of milk\" or \"what expires soon?\"", "Start"); }
 };
 $("talkButton").onclick = talk;
 $("byHand").onclick = () => fill({});

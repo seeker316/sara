@@ -45,7 +45,7 @@ TEXT, MUTED = (240, 238, 228), (158, 172, 164)
 ACCENT, ON_ACCENT, WARN = (240, 178, 62), (30, 22, 6), (240, 122, 98)
 
 CATEGORIES = ["Vegetables", "Fruit", "Dairy", "Drinks", "Grains", "Spices", "Snacks", "Household", "Other"]
-STEPS = {"pcs": 1, "kg": 0.5, "g": 100, "L": 0.5, "ml": 100, "pack": 1}
+STEPS = {"pcs": 1, "kg": 0.5, "g": 100, "L": 0.5, "ml": 100}
 SHELF = [("No expiry", None), ("3 days", 3), ("1 week", 7), ("1 month", 30), ("6 months", 180)]
 KEYS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
 SYMBOLS = ["1234567890", "@#$%&*-_+=", "!?.,:;/\\|~", "()[]{}<>^", "'\"`"]
@@ -58,7 +58,7 @@ class ApiError(Exception):
     pass
 
 
-def call(path, body=None, timeout=5):
+def call(path, body=None, timeout=20):
     request = urllib.request.Request(
         API + path, None if body is None else json.dumps(body).encode(),
         {"Content-Type": "application/json", "X-Sara-Token": TOKEN})
@@ -163,7 +163,7 @@ class App:
         self.running = True
         self.page, self.offset, self.category = "Home", 0, "All"
         self.items, self.shopping = [], []
-        self.online = None  # None until the first reply
+        self.online, self.problem = None, ""  # None until the first reply
         self.toast, self.toast_until = "", 0
         self.hits, self.dots = [], []
         self.photo, self.photo_time, self.photo_busy, self.light = None, "", False, False
@@ -175,7 +175,9 @@ class App:
         self.turn = None  # the spoken command in progress; set its event to drop it
         self.talk = {"state": "idle"}
         self.reset_form()
+        self.wake_word = {"on": False, "state": "", "message": ""}
         threading.Thread(target=self.worker, daemon=True).start()
+        threading.Thread(target=self.wait_for_wake_word, daemon=True).start()
 
     # ---- talking to the API (background thread, so touch never freezes) ----
     def worker(self):
@@ -188,8 +190,7 @@ class App:
             try:
                 if job:
                     path, body, message = job
-                    call(path, body)
-                    result["toast"] = message
+                    result["toast"] = call(path, body).get("message") or message
                     result["done"] = path
             except ApiError as e:
                 result["toast"] = str(e)
@@ -197,9 +198,11 @@ class App:
                 result["toast"] = "Not saved. Can't reach the inventory server."
             try:
                 result["items"], result["shopping"] = call("/items"), call("/shopping")
-                result["online"] = True
-            except (ApiError, OSError, ValueError):
-                result["online"] = False
+                result["online"], result["problem"] = True, ""
+            except ApiError as e:
+                result["online"], result["problem"] = False, str(e)
+            except (OSError, ValueError):
+                result["online"], result["problem"] = False, "Can't reach the inventory server."
             try:
                 pygame.event.post(pygame.event.Event(self.wake, result=result))
             except pygame.error:
@@ -268,18 +271,40 @@ class App:
                 return {"wifi_saved": True}
         self.in_background(work)
 
+    # ---- the wake word: the service on the Pi listens for "Hey Sara" ----
+    def wait_for_wake_word(self):
+        known = None
+        while True:
+            try:
+                now = host("wake_wait", 40, **{k: known[k] for k in ("calls", "state", "message")} if known else {})
+                called = bool(known) and now["calls"] > known["calls"]
+                known = now
+            except (ApiError, OSError, ValueError, KeyError):
+                known, now, called = None, {"on": False, "state": "", "message": ""}, False
+            try:
+                pygame.event.post(pygame.event.Event(self.wake, camera={"wake_word": now, "called": called}))
+            except pygame.error:
+                return  # the window has closed
+            if not known:
+                time.sleep(5)
+
+    def switch_wake_word(self):
+        self.ask_host("", "wake_set", on=not self.wake_word["on"])
+
     # ---- Talk ----
-    def start_talk(self):
+    def start_talk(self, called=False):
+        """called: someone said "Hey Sara", so the microphone is already recording."""
         if self.turn or self.busy:
             return
         self.go("Talk")
         self.stop_live()
         turn = self.turn = threading.Event()
-        self.talk = {"state": "starting"}
+        self.talk = {"state": "listening" if called else "starting"}
 
         def work():
             try:
-                host("voice_start", 20)
+                if not called:
+                    host("voice_start", 20)
                 if turn.is_set():
                     host("voice_stop", 5)
                     return
@@ -291,7 +316,47 @@ class App:
                 answer = send_voice(audio)
                 if not answer["text"]:
                     raise ApiError("I didn't catch that. Try again.")
-                self.post({"turn": turn, "talk": dict(answer, state="answer")})
+                answer.update(state="answer", asked_at=time.monotonic())
+                if called and answer["pending"]:  # hands-free: the yes or no can be spoken straight away
+                    answer = self.hear_decision(turn, answer)
+                self.post({"turn": turn, "talk": answer})
+            except ApiError as e:
+                self.post({"turn": turn, "talk": {"state": "problem", "reply": str(e)}})
+            except (OSError, ValueError, KeyError):
+                self.post({"turn": turn, "talk": {"state": "problem", "reply": "That did not work. Try again."}})
+        threading.Thread(target=work, daemon=True).start()
+
+    def hear_decision(self, turn, question):
+        """Listens once for yes or no. If nothing is said, the question stays, with its buttons."""
+        self.post({"turn": turn, "talk": dict(question, hearing="Getting the microphone ready")})
+        try:
+            host("voice_start", 20)
+            if turn.is_set():
+                host("voice_stop", 5)
+                return question
+            self.post({"turn": turn, "talk": dict(question, hearing="Listening for yes or no")})
+            audio = base64.b64decode(host("voice_finish", 40)["audio"])
+        except (ApiError, OSError, ValueError, KeyError):
+            return question
+        if turn.is_set():
+            return question
+        self.post({"turn": turn, "talk": {"state": "thinking"}})
+        answer = send_voice(audio)
+        return dict(answer, state="answer", asked_at=time.monotonic()) if answer["text"] else question
+
+    def decide_talk(self, decision):
+        """Yes or No was tapped for the command SARA is waiting on."""
+        command_id, said = self.talk.get("command_id"), self.talk.get("text", "")
+        if not self.talk.get("pending"):
+            return
+        self.drop_talk()  # it may still be listening for a spoken answer
+        turn = self.turn = threading.Event()
+        self.talk = {"state": "answer", "text": said, "reply": "One moment"}
+
+        def work():
+            try:
+                result = call("/voice/{}/{}".format(command_id, decision), {}, timeout=25)
+                self.post({"turn": turn, "talk": {"state": "answer", "text": said, "reply": result["reply"]}})
             except ApiError as e:
                 self.post({"turn": turn, "talk": {"state": "problem", "reply": str(e)}})
             except (OSError, ValueError, KeyError):
@@ -310,7 +375,7 @@ class App:
         if self.turn:
             self.turn.set()
             self.turn = None
-            if self.talk["state"] in ("starting", "listening"):
+            if self.talk["state"] in ("starting", "listening") or self.talk.get("hearing"):
                 self.stop_recording()
         self.talk = {"state": "idle"}
 
@@ -318,7 +383,7 @@ class App:
         if result["turn"] is not self.turn:
             return  # cancelled
         self.talk = result["talk"]
-        if self.talk["state"] in ("answer", "problem"):
+        if self.talk["state"] in ("answer", "problem") and not self.talk.get("hearing"):
             self.turn = None
             self.jobs.put(None)  # show any change to the inventory now
 
@@ -470,7 +535,7 @@ class App:
     @staticmethod
     def look_up(code):
         try:
-            return {"scanned": call("/barcode/" + code, timeout=12)}
+            return {"scanned": call("/barcode/" + code, timeout=45)}
         except (OSError, ValueError):
             raise ApiError("Can't reach the inventory server.")
 
@@ -485,8 +550,10 @@ class App:
         if found.get("category") in CATEGORIES:
             self.set(category=found["category"])
         if found["known"]:
-            self.set(unit=found["unit"], quantity=STEPS[found["unit"]],
+            self.set(unit=found["unit"], quantity=STEPS.get(found["unit"], 1),
                      shelf=days.index(found["shelf_life_days"]) if found["shelf_life_days"] in days else 0)
+        if found.get("pack_unit") in STEPS:  # one pack, such as 250 g
+            self.set(unit=found["pack_unit"], quantity=found["pack"])
         self.go("Add")
         if found["known"]:
             self.show_toast("You have {} of {}.".format(amount(found["quantity"], found["unit"]),
@@ -497,6 +564,11 @@ class App:
             self.show_toast("New barcode. Type a name for it.")
 
     def receive_camera(self, result):
+        if "wake_word" in result:
+            self.wake_word = result["wake_word"]
+            if result["called"]:
+                self.start_talk(called=True)
+            return
         if "talk" in result:
             self.receive_talk(result)
             return
@@ -534,7 +606,7 @@ class App:
         self.jobs.put((path, body, message))
 
     def receive(self, result):
-        self.online = result["online"]
+        self.online, self.problem = result["online"], result["problem"]
         if self.online:
             self.items, self.shopping = result["items"], result["shopping"]
         if result.get("done") == "/items" and self.page == "Add":
@@ -588,6 +660,8 @@ class App:
         pygame.draw.rect(self.screen, ACCENT, (16, 600, NAV - 32, 96), border_radius=10)
         self.text("Talk", NAV // 2, 648, 34, ON_ACCENT, True, "center")
         self.hits.append((pygame.Rect(16, 600, NAV - 32, 96), self.start_talk))
+        if self.wake_word["state"] == "listening":
+            self.text("Say \"Hey Sara\"", NAV // 2, 720, 20, ACCENT, anchor="center")
         label, color = {None: ("Connecting", MUTED), True: ("Connected", MUTED),
                         False: ("Offline", WARN)}[self.online]
         self.text(label, 32, H - 52, 22, color)
@@ -673,7 +747,8 @@ class App:
         state = self.talk["state"]
         self.text("Talk to SARA", x, 32, 40, TEXT, True)
         title, hint = {
-            "idle": ("Tap Talk to start", "Try: add two litres of milk."),
+            "idle": ("Say \"Hey Sara\", or tap Talk" if self.wake_word["state"] == "listening"
+                     else "Tap Talk to start", "Try \"add two litres of milk\" or \"what expires soon?\""),
             "starting": ("Getting the microphone ready", "Wait a moment before you speak."),
             "listening": ("Listening. Speak now.", "SARA stops by itself when you finish."),
             "thinking": ("Working it out", "Sending what you said to the Jetson."),
@@ -684,10 +759,23 @@ class App:
                   WARN if state == "problem" else TEXT, True)
         self.text(hint, x, 270, 28, MUTED)
         if state == "answer":
-            y = self.paragraph(self.talk["text"], x, 262, w, 34, TEXT)
+            pending = self.talk.get("pending")
+            y = self.paragraph(self.talk["text"], x, 262, w, 34, TEXT, 2 if pending else 3)
+            english, said = self.talk.get("english", ""), self.talk["text"]
+            if not self.talk["reply"] and english.lower().strip(" .") not in ("", said.lower().strip(" .")):
+                y = self.paragraph("In English: " + english, x, y + 8, w, 26, MUTED)
             if self.talk["reply"]:
                 self.text("SARA", x, y + 30, 26, ACCENT, True)
-                self.paragraph(self.talk["reply"], x, y + 72, w, 34, TEXT, 4)
+                self.paragraph(self.talk["reply"], x, y + 72, w, 34, TEXT, 3 if pending else 6)
+            if pending:
+                # The backend drops the question after 2 minutes.
+                if time.monotonic() - self.talk["asked_at"] < 110:
+                    if self.talk.get("hearing"):
+                        self.text(self.talk["hearing"], x, 720, 24, ACCENT)
+                    self.button((x, 600, 300, 96), "Yes, do it", lambda: self.decide_talk("confirm"), True, 30)
+                    self.button((x + 320, 600, 240, 96), "No", lambda: self.decide_talk("cancel"), size=30)
+                else:
+                    self.text("Nothing was changed. To do it now, say it again.", x, 630, 26, MUTED)
         elif state == "problem":
             self.paragraph(self.talk["reply"], x, 266, w, 32, TEXT)
         if state == "listening":
@@ -749,12 +837,12 @@ class App:
             self.text(label or item["category"], x, y + 44, 21, color)
             empty = item["quantity"] <= 0
             self.button((x + 380, y + 6, 72, 64), "−",
-                        lambda p=path, s=step, i=item: self.send(p, {"delta": -s}, i["name"] + " updated"),
+                        lambda p=path, s=step, i=item: self.send(p, {"delta": -s, "unit": i["unit"]}, i["name"] + " updated"),
                         size=36, enabled=not empty)
             self.text("Out" if empty else amount(item["quantity"], item["unit"]), x + 542, y + 38, 28,
                       WARN if empty else TEXT, True, "center", 164)
             self.button((x + 632, y + 6, 72, 64), "+",
-                        lambda p=path, s=step, i=item: self.send(p, {"delta": s}, i["name"] + " updated"),
+                        lambda p=path, s=step, i=item: self.send(p, {"delta": s, "unit": i["unit"]}, i["name"] + " updated"),
                         size=36)
             self.button((x + w - 220, y + 6, 220, 64),
                         "On the list" if item["on_list"] else "Add to shopping",
@@ -848,7 +936,7 @@ class App:
         self.text("Status", x, 32, 40, TEXT, True)
         state = {None: "Connecting", True: "Connected", False: "Can't connect"}[self.online]
         self.text("Inventory server", x, 108, 24, MUTED)
-        self.text("{}  ({})".format(state, API), x + 240, 108, 24, width=w - 240)
+        self.text(self.problem or state, x + 240, 108, 24, width=w - 240)
         for i, (label, action, ready) in enumerate([
                 ("Wi-Fi", self.open_wifi, True), ("Speaker and mic", self.open_sound, True),
                 ("Connect a phone", lambda: self.go("Phone"), bool(PHONE_URL and TOKEN))]):
@@ -951,6 +1039,14 @@ class App:
                         enabled=not self.busy and not d["connected"])
         self.text("Test", x, 490, 32, TEXT, True)
         ready = bool(on) and not self.busy
+        word = self.wake_word
+        self.button((x + 360, 474, 360, 56), "\"Hey Sara\" is " + ("on" if word["on"] else "off"),
+                    self.switch_wake_word, word["on"], 22, bool(word["state"]) and not self.busy)
+        self.text({"listening": "Listening for \"Hey Sara\" on the {} microphone.".format(word["message"]) +
+                                (" A USB microphone hears better." if word["message"] == "Bluetooth" else ""),
+                   "starting": "Getting ready to listen for \"Hey Sara\".",
+                   "problem": word["message"]}.get(word["state"], "SARA only listens when you tap Talk."),
+                  x, 728, 22, WARN if word["state"] == "problem" else MUTED, width=w)
         self.button((x + w - 240, 474, 240, 56), "Test 3.5 mm socket",
                     lambda: self.ask_host("Playing on the 3.5 mm socket", "sound_wired", 60,
                                           "Did you hear three notes?"), enabled=not self.busy, size=22)
@@ -1035,7 +1131,7 @@ class App:
         self.button((x + w - 324, 24, 154, 68), "Cancel", lambda: self.go("Inventory"))
         self.button((x + w - 154, 24, 154, 68), "Save", self.save, True)
 
-        step = STEPS[f["unit"]]
+        step = STEPS.get(f["unit"], 1)
         self.text("Amount", x, 128, 24, MUTED)
         self.button((x + 120, 110, 72, 60), "−",
                     lambda: self.set(quantity=max(step, f["quantity"] - step)), size=36)
