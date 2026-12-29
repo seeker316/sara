@@ -29,6 +29,7 @@ class PersonDeleted(BaseModel):
     stock_lots: int  # their personal stock lots (in use), now nobody's, or given_to's
     given_to: Optional[str] = None  # who got their stock, if anyone
     routines_removed: int
+    preferences_removed: int = 0  # their likes and dislikes
     list_entries_for_everyone: int  # shopping-list entries that were for them
 
 

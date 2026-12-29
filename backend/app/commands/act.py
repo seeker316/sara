@@ -31,7 +31,7 @@ from sqlmodel import Session, SQLModel, col, select
 from app import choices
 from app.commands.understand import Action, ActionKind, display_name
 from app.config import get_settings
-from app.db.models import (BaseUnit, Person, Product, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot,
+from app.db.models import (BaseUnit, Person, Preference, Product, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot,
                            VoiceCommand, as_utc, utcnow)
 from app.ingest.catalog import find_product
 from app.inventory.service import (ANY_OWNER, StockError, add_lot, expiring_lots, finish_one, inventory_summary,
@@ -87,8 +87,11 @@ class Changes:
     routines_created: list[int] = field(default_factory=list)
     routines_before: dict[str, dict] = field(default_factory=dict)
     settings_before: dict[str, Optional[str]] = field(default_factory=dict)
+    preferences_created: list[int] = field(default_factory=list)
+    preferences_before: list[dict] = field(default_factory=list)  # replaced by a new one
     speaker_id: Optional[int] = None  # who is speaking, if known (not saved with the changes)
     registry: Any = None  # the models and voices, for switching them (not saved)
+    shops: Any = None  # the shopping apps (app.shops.registry.ShopRegistry; not saved)
 
     def remember_lots(self, session: Session, product: Product, finished_too: bool = False) -> None:
         lots = _all_lots(session, product) if finished_too else _active_lots(session, product)
@@ -115,7 +118,7 @@ class Changes:
         return len(entries)
 
     def to_json(self) -> str:
-        return json.dumps({k: v for k, v in self.__dict__.items() if k not in ("speaker_id", "registry")})
+        return json.dumps({k: v for k, v in self.__dict__.items() if k not in ("speaker_id", "registry", "shops")})
 
 
 class NeedMore(Exception):
@@ -991,6 +994,74 @@ def _set_model(session: Session, action: Action, changes: Changes) -> Done:
                    f"Now using {action.name} for {use}.")
 
 
+# ---------- shopping apps, the cheapest way to buy, likes ----------
+
+def _shops(changes: Changes):
+    if changes.shops is None:
+        from app.shops.registry import get_shop_registry
+        changes.shops = get_shop_registry()
+    return changes.shops
+
+
+def _plan_shopping(session: Session, action: Action, changes: Changes) -> Done:
+    from app.prices.sources import get_price_sources
+    from app.shops.plan import plan_shopping
+    plan = plan_shopping(session, _shops(changes), get_price_sources())
+    return Done(action.kind.value, plan.summary)
+
+
+def _set_app(session: Session, action: Action, changes: Changes) -> Done:
+    shops = _shops(changes)
+    names = _and([spec.name for spec in shops.specs()])
+    if not shops.specs():
+        return Done(action.kind.value, "No shopping apps are set up yet.")
+    spec = shops.by_name(action.name or "")
+    if spec is None:
+        raise NeedMore(f"Which app? I know {names}.")
+    on = action.enabled if action.enabled is not None else True
+    if shops.enabled(session, spec.id) == on:
+        return Done(action.kind.value, f"I'm already {'using' if on else 'leaving out'} {spec.name}.")
+    key = f"shop:{spec.id}"
+    changes.settings_before.setdefault(key, choices.stored(session, key))
+    shops.set_enabled(session, spec.id, on, commit=False)
+    plan = f"{'use' if on else 'stop using'} {spec.name} for prices"
+    message = f"{'Now comparing prices on' if on else 'Stopped checking'} {spec.name}."
+    if on and not shops.app(spec.id).signed_in():
+        message += " It still needs a sign-in before I can see its prices."
+    return Done(action.kind.value, message, True, plan=plan)
+
+
+def _like(session: Session, action: Action, changes: Changes) -> Done:
+    from app.prefs.service import LIKINGS, save_preference
+    if action.liking is None:
+        raise NeedMore(f"Do you like {_said(action)} or not?")
+    person = _person(session, action.person, changes) if action.person else None
+    product = resolve(session, action) if (action.product_id or action.name) else None
+    brand = action.brand
+    if product is not None and brand and (product.brand or "").lower() != brand.lower():
+        product = None  # a brand we haven't bought: about the brand
+    if product is not None:
+        brand = None
+    category = action.category if product is None and not brand else None
+    if product is None and not brand and not category:
+        raise NeedMore(f"Which product or brand do you mean by {_said(action)}?")
+    pref, replaced = save_preference(session, liking=action.liking, person_id=person.id if person else None,
+                                     product_id=product.id if product else None, brand=brand, category=category,
+                                     note=action.note, source="voice")
+    changes.preferences_created.append(pref.id)
+    changes.preferences_before += [{k: v for k, v in old.model_dump(mode="json").items() if k != "id"}
+                                   for old in replaced]
+    who = "you" if person and person.id == changes.speaker_id else (person.name if person else "everyone")
+    verb = LIKINGS[action.liking]
+    if who == "you":
+        verb = {"hates": "hate", "doesn't like": "don't like", "likes": "like", "loves": "love"}[verb]
+    about = display_name(product) if product else (brand or category)
+    note = f" ({pref.note})" if pref.note else ""
+    return Done(action.kind.value, f"Noted: {who} {verb} {about}{note}.", True,
+                product_id=product.id if product else None, product=about,
+                plan=f"note that {who} {verb} {about}", expected=True)
+
+
 def _nothing_waiting(session: Session, action: Action, changes: Changes) -> Done:
     return Done(action.kind.value, "There's nothing waiting for a yes or no.")
 
@@ -1002,11 +1073,13 @@ _HANDLERS = {
     ActionKind.set_pack: _set_pack, ActionKind.set_routine: _set_routine, ActionKind.set_personal: _set_personal,
     ActionKind.set_warning: _set_warning, ActionKind.add_person: _add_person, ActionKind.ask_low: _ask_low,
     ActionKind.set_voice: _set_voice, ActionKind.set_model: _set_model,
+    ActionKind.plan_shopping: _plan_shopping, ActionKind.set_app: _set_app, ActionKind.like: _like,
     ActionKind.confirm: _nothing_waiting, ActionKind.cancel: _nothing_waiting,
 }
 
 
-_QUESTIONS = {ActionKind.ask_stock, ActionKind.ask_list, ActionKind.ask_expiring, ActionKind.ask_low}
+_QUESTIONS = {ActionKind.ask_stock, ActionKind.ask_list, ActionKind.ask_expiring, ActionKind.ask_low,
+              ActionKind.plan_shopping}
 
 
 def _run(session: Session, actions: list[Action], changes: Changes,
@@ -1017,6 +1090,8 @@ def _run(session: Session, actions: list[Action], changes: Changes,
     def order(action: Action) -> int:
         if action.kind == ActionKind.undo:
             return 0
+        if action.kind == ActionKind.plan_shopping:
+            return 1  # always first: it keeps the app prices it fetched (commits)
         return 1 if questions_first and action.kind in _QUESTIONS else 2
 
     results = []
@@ -1087,13 +1162,13 @@ class Outcome:
 def carry_out(session: Session, text: str, english: Optional[str], actions: list[Action], *,
               confirm: bool = True, source: str = "voice", model_id: Optional[str] = None,
               latency_ms: Optional[int] = None, speaker_id: Optional[int] = None, registry: Any = None,
-              language: Optional[str] = None) -> Outcome:
+              language: Optional[str] = None, shops: Any = None) -> Outcome:
     """Do what was asked, or (confirm=True) check it and ask before changing anything. Logged.
     Not every change is asked about: something running out on time is saved straight away, and
     something that looks wrong ("finished" much sooner than usual) is always asked about.
     `speaker_id`: who is speaking, when the device or request says; "my soap" is theirs."""
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=speaker_id, registry=registry)
+                      speaker_id=speaker_id, registry=registry, shops=shops)
     actions = _merge(actions)
     results = _run(session, actions, changes, questions_first=confirm)
     done = [d for _, d in results]
@@ -1200,7 +1275,8 @@ def recent_question(session: Session, max_age_seconds: float) -> Optional[tuple[
     return last.text, last.reply
 
 
-def confirm_command(session: Session, command: VoiceCommand, registry: Any = None, answer: bool = True) -> Outcome:
+def confirm_command(session: Session, command: VoiceCommand, registry: Any = None, answer: bool = True,
+                    shops: Any = None) -> Outcome:
     """Yes: run the waiting command for real (it is checked again, as things may have changed).
     answer=False: "no" to a question whose no is an answer (VoiceCommand.if_no): run that instead."""
     if not answer and command.if_no is None:
@@ -1208,7 +1284,7 @@ def confirm_command(session: Session, command: VoiceCommand, registry: Any = Non
     chosen = command.pending_actions if answer else command.if_no
     actions = [Action.model_validate(a) for a in json.loads(chosen or "[]")]
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=command.person_id, registry=registry)
+                      speaker_id=command.person_id, registry=registry, shops=shops)
     done = [d for _, d in _run(session, actions, changes)]
     _finish_changes(session, changes)
     command.status = DONE
@@ -1283,6 +1359,14 @@ def undo_last(session: Session) -> str:
             session.add(product)
     for key, value in changes.get("settings_before", {}).items():
         choices.put_back(session, key, value)
+    for pref_id in changes.get("preferences_created", []):
+        pref = session.get(Preference, pref_id)
+        if pref is not None:
+            session.delete(pref)
+    for before in changes.get("preferences_before", []):
+        if before.get("created_at"):
+            before["created_at"] = _time(before["created_at"])
+        session.add(Preference(**before))
     for routine_id in changes.get("routines_created", []):
         routine = session.get(Routine, routine_id)
         if routine is not None:

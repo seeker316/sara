@@ -8,7 +8,7 @@ from sqlalchemy import func, update
 from sqlmodel import Session, SQLModel, col, select
 
 from app.api.schemas import PersonCreate, PersonDeleted, PersonRead
-from app.db.models import Person, Routine, ShoppingItem, StockLot
+from app.db.models import Person, Preference, Routine, ShoppingItem, StockLot
 from app.db.session import get_session
 
 router = APIRouter(prefix="/people", tags=["people"])
@@ -68,7 +68,7 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
                                                                    "stock to this person instead of nobody"),
                   session: Session = Depends(get_session)):
     """Remove someone from the household. Their personal stock stays, belonging to nobody (say or
-    set whose it is) or to `give_to`; their routines go, their shopping-list entries become
+    set whose it is) or to `give_to`; their routines and likes go, their shopping-list entries become
     everyone's, and their name is taken off the history (who bought, used or said what). Can't be
     undone."""
     person = _get(session, person_id)
@@ -79,19 +79,20 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
     routines = session.exec(select(Routine).where(Routine.person_id == person.id)).all()
     entries = session.exec(select(func.count()).select_from(ShoppingItem).where(
         ShoppingItem.for_id == person.id, col(ShoppingItem.done_at).is_(None))).one()
-    for routine in routines:
-        session.delete(routine)
+    preferences = session.exec(select(Preference).where(Preference.person_id == person.id)).all()
+    for row in [*routines, *preferences]:
+        session.delete(row)
     if give_to is not None:
         session.execute(update(StockLot).where(StockLot.owner_id == person.id).values(owner_id=give_to))
     session.flush()
     # every other reference to them (owner, who did it, whose it is) becomes empty
     for table in SQLModel.metadata.sorted_tables:
         for fk in table.foreign_keys:
-            if fk.column.table.name == "person" and table.name != "routine":
+            if fk.column.table.name == "person" and table.name not in ("routine", "preference"):
                 session.execute(update(table).where(fk.parent == person.id).values({fk.parent.name: None}))
     heir = session.get(Person, give_to) if give_to is not None else None
     deleted = PersonDeleted(deleted=person.name, stock_lots=stock, given_to=heir.name if heir else None,
-                            routines_removed=len(routines),
+                            routines_removed=len(routines), preferences_removed=len(preferences),
                             list_entries_for_everyone=entries)
     session.delete(person)
     session.commit()

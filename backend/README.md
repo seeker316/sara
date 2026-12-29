@@ -27,6 +27,8 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Stock | `GET /inventory`, `GET /inventory/expiring`, `POST /inventory/products/{id}/use`, `/inventory/lots/...` |
 | Prediction | `GET /predictions`, `GET /alerts`, `GET/PUT /routines`, `DELETE /routines/{id}` |
 | Lists | `GET/POST /shopping`, `POST /shopping/{id}/done` |
+| Buying | `POST /shops/plan` (cheapest way to buy the list), `GET /shops`, `PUT /shops/{id}` (on/off), `GET /shops/{id}/search`, `POST /shops/{id}/bill`, `PUT /shops/{id}/choices` |
+| Likes | `GET/POST /preferences`, `DELETE /preferences/{id}`; `GET /reviews`, `POST /reviews/lookup` |
 | Catalog | `/products`, `GET /barcodes/{code}`, `POST /barcodes/scan`, `/people`, `/stores` |
 | Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
 | AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models) |
@@ -167,6 +169,49 @@ the Jetson as soon as the reply is ready, so it is usually waiting by the time t
 - Spoken replies are kept in `data/speech` up to `SARA_SPEECH_CACHE_MB` (50 MB), so the same
   reply isn't made twice. In Docker, mount a folder there (on the Jetson,
   `./speech:/data/speech`); without one, a temporary folder is used and cleared on restart.
+
+## Shopping apps and the cheapest way to buy
+
+`POST /shops/plan` (by voice: "what's the cheapest way to buy the list?") splits the open
+shopping list over the apps and shops where it costs least, and says why. It compares:
+
+- **Today's app prices** from the shopping apps switched on. Only apps with an official
+  connection are used: Zepto and Swiggy Instamart (both MCP servers). Blinkit, BigBasket and the
+  rest have none, and unofficial ones can break their terms, so they are priced from your bills.
+- **Your own history**: every store you bought the item at (bills, typed purchases, `POST
+  /prices`), newer prices counting more. Shops and markets count as going "outside".
+- **What each order costs on top**: delivery (and from how much it's free), packaging,
+  handling and small-cart fees, from `shops.yaml`, corrected by every bill an app shows; for a
+  store without rules, the charges on your past bills. Moving an item can make delivery free,
+  so the split is chosen with the fees in.
+- **A trip outside** only when it saves at least `outside_min_saving` (₹50) in total.
+- **Likes and dislikes** (`/preferences`, or by voice: "I don't like Harvest Gold bread", "Raj
+  loves Amul butter"): something a person it's for dislikes is never picked; something liked
+  wins over a slightly cheaper one. Another brand than usual counts 5% dearer.
+- **Public ratings**: Instamart's star ratings (also used for the same product on Zepto), and
+  reviews looked up on the web by Gemini with Google Search (`POST /reviews/lookup`, or the plan's
+  `look_up_reviews`; each answer is kept for 90 days). Products rated below 3.5 stars by 20 or
+  more people are left out.
+
+Nothing orders: SARA advises. `POST /shops/{id}/bill` fills that app's cart and returns the exact
+bill (no order). Zepto's cart there is separate from the app on your phone; Instamart's is the
+same cart, so it asks for `replace_app_cart: true`.
+
+Setting up (once per app): copy `shops.example.yaml` to `shops.yaml` (on the Jetson,
+`/srv/sara/config/shops.yaml`), then sign in on the Jetson through an SSH tunnel:
+
+```bash
+ssh -L 8765:localhost:8765 sara@192.168.1.8        # on the laptop, keep it open
+docker compose run --rm -p 127.0.0.1:8765:8765 backend python -m app.shops.signin zepto --listen 0.0.0.0
+# open the printed address on the laptop, sign in with phone and OTP, then:
+docker compose run --rm backend python -m app.shops.signin zepto --addresses   # put the id in shops.yaml
+```
+
+The sign-in is saved in `data/shops/<id>.json` (mode 600; in Docker mount a folder there, e.g.
+`./shops:/data/shops`). Never commit it. Instamart is off in `shops.example.yaml`: Swiggy's
+manifest says third-party app development "is not permitted at this time", so ask
+builders@swiggy.in before switching it on. See [docs/shopping-apps.md](../docs/shopping-apps.md)
+for the screens.
 
 ## Try grocery photos from the terminal
 

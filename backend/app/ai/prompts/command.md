@@ -43,6 +43,16 @@ Actions (one for each thing asked; several when several things were asked):
 - set_model: switch the AI model ("use Claude for commands", "use the fast model to read
   photos"): name = the model id from the list below; use_for = commands (understanding what is
   said; the default), listening (turning speech into text) or photos.
+- plan_shopping: how or where to buy the shopping list most cheaply ("what's the cheapest way
+  to buy the list?", "where should I order from?", "Zepto or Instamart?", "sasta kahan
+  milega?").
+- like: someone likes or dislikes a product, a brand or a kind of thing ("I don't like Harvest
+  Gold bread", "Raj loves Amul butter", "this new toothpaste is better than the old one", "yeh
+  wala achha nahi tha"). liking: 2 love, 1 like, -1 don't like, -2 hate. brand when a brand
+  was said; note: the reason, if said ("too sweet"). person: "me", a name, or null when it is
+  everyone ("we all like...").
+- set_app: use a shopping app for comparing prices, or stop using it ("use Instamart too",
+  "stop checking Zepto"): name = the app id from the list below, enabled true or false.
 - undo: undo the last change ("undo", "that was wrong").
 - confirm / cancel: only to answer SARA's question below (yes / no).
 - unclear: not something SARA can do, or you can't tell what was meant.
@@ -91,7 +101,7 @@ Other known products (id: product, measured in):
 Shopping list:
 {shopping}
 
-Voices and models that can be chosen:
+Voices, models and shopping apps that can be chosen:
 {switchable}
 
 Reply with JSON only, matching this JSON Schema:

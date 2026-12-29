@@ -200,11 +200,14 @@ def test_delete_person(client, fake_ai):
     client.put("/routines", json={"product_id": soap, "person_id": raj, "amount": 1, "unit": "pcs",
                                   "every_days": 30})
     client.post("/shopping", json={"product_id": soap, "for_id": raj, "person_id": raj})
+    client.post("/preferences", json={"person_id": raj, "product_id": soap, "liking": -1})
+    client.post("/preferences", json={"brand": "Dove", "liking": 1})  # everyone's: stays
     assert client.delete(f"/people/{raj}", params={"give_to": raj}).status_code == 422
     gone = client.delete(f"/people/{raj}")
     assert gone.status_code == 200, gone.text
     assert gone.json() == {"deleted": "Raj", "stock_lots": 1, "given_to": None, "routines_removed": 1,
-                           "list_entries_for_everyone": 1}
+                           "preferences_removed": 1, "list_entries_for_everyone": 1}
+    assert [p["text"] for p in client.get("/preferences").json()] == ["Everyone likes Dove"]
     assert [p["id"] for p in client.get("/people").json()] == [prateek]
     assert all(lot["owner_id"] is None for lot in lots(client, soap))
     entry = client.get("/shopping").json()[0]

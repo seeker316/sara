@@ -341,3 +341,72 @@ class VoiceCommand(SQLModel, table=True):
     latency_ms: Optional[int] = None
     created_at: datetime = Field(default_factory=utcnow, index=True)
     undone_at: Optional[datetime] = None
+
+
+class Preference(SQLModel, table=True):
+    """A like or dislike: of one product, a brand or a whole category, by one person or (person
+    empty) by everyone. The shopping planner uses it: a disliked product is never picked, a liked
+    one wins over a slightly cheaper one."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    product_id: Optional[int] = Field(default=None, foreign_key="product.id", index=True)
+    brand: Optional[str] = Field(default=None, index=True)  # as said; matched without case
+    category: Optional[str] = None
+    liking: int  # -2 hate, -1 don't like, 1 like, 2 love
+    note: Optional[str] = None  # "too sweet", "better than the old one"
+    replaces_product_id: Optional[int] = Field(default=None, foreign_key="product.id")  # "new one is better"
+    source: str = "manual"  # manual, voice
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class ShopChoice(SQLModel, table=True):
+    """Which product of a shopping app stands for one of ours, once someone picked or corrected
+    it. Used next time if it still comes up in the app's search."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    app_id: str = Field(index=True)
+    product_id: int = Field(foreign_key="product.id", index=True)
+    offer_key: str  # the app's own product id (Zepto pvid, Instamart spinId)
+    name: str
+    pack: Optional[str] = None
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id")
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class OfferCache(SQLModel, table=True):
+    """One search of a shopping app and what it found, kept a short while (prices change)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    app_id: str = Field(index=True)
+    query: str = Field(index=True)
+    offers: str  # JSON list of app.shops.base.Offer
+    fetched_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class AppBill(SQLModel, table=True):
+    """A bill a shopping app showed for a cart (a preview: nothing was ordered). Its fees teach
+    SARA what the app charges."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    app_id: str = Field(index=True)
+    items_total: Optional[float] = None  # rupees, before fees
+    fees: str = "[]"  # JSON [{"name", "amount", "was"}]
+    total: float
+    lines: str = "[]"  # JSON [{"name", "quantity", "price"}]
+    created_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class ProductReview(SQLModel, table=True):
+    """What the public thinks of a product: a shopping app's star rating, or a summary of reviews
+    found on the web. Kept for a while, so each product is looked up rarely."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    key: str = Field(index=True)  # normalized "brand name" (app.reviews.base.review_key)
+    source: str  # web, or a shopping app's id
+    rating: Optional[float] = None  # out of 5
+    rating_count: Optional[int] = None
+    summary: Optional[str] = None
+    sources: Optional[str] = None  # JSON list of web addresses the summary came from
+    model_id: Optional[str] = None
+    fetched_at: datetime = Field(default_factory=utcnow, index=True)

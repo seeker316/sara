@@ -1,6 +1,7 @@
 # secrets and local config
 .env
 models.yaml
+shops.yaml
 
 # SARA data: databases, photos, training archive
 data/

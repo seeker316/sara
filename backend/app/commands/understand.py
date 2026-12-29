@@ -42,6 +42,9 @@ class ActionKind(str, Enum):
     ask_low = "ask_low"
     set_voice = "set_voice"
     set_model = "set_model"
+    plan_shopping = "plan_shopping"
+    like = "like"
+    set_app = "set_app"
     undo = "undo"
     confirm = "confirm"
     cancel = "cancel"
@@ -65,6 +68,13 @@ class Action(BaseModel):
     personal: Optional[bool] = None  # set_personal: true = each person has their own, false = shared;
     # add_stock: true = just theirs ("for me" and yes, it is mine), false = for everyone
     use_for: Optional[str] = None  # set_model: commands, listening or photos
+    liking: Optional[int] = None  # like: -2 hate, -1 don't like, 1 like, 2 love
+    enabled: Optional[bool] = None  # set_app: true use it, false stop using it
+
+    @field_validator("liking")
+    @classmethod
+    def _known_liking(cls, value: Optional[int]) -> Optional[int]:
+        return value if value in (-2, -1, 1, 2) else None
 
     @field_validator("category")
     @classmethod
@@ -114,9 +124,11 @@ ACTIONS_SCHEMA: dict = {
             "period_days": _nullable("number"),
             "personal": _nullable("boolean"),
             "use_for": _nullable("string"),
+            "liking": _nullable("integer"),
+            "enabled": _nullable("boolean"),
         },
         "required": ["kind", "product_id", "name", "brand", "amount", "unit", "fraction", "pack_size", "pack_unit",
-                     "category", "note", "person", "period_days", "personal", "use_for"],
+                     "category", "note", "person", "period_days", "personal", "use_for", "liking", "enabled"],
         "additionalProperties": False,
     }},
     "language": _nullable("string")},

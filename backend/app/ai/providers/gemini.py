@@ -7,6 +7,7 @@ models.yaml options:
   retries: 3            # extra attempts on 429 / 5xx / network errors (waits 2, 4, 8 s)
 """
 
+import json
 import logging
 import time
 from typing import Any, Optional
@@ -25,6 +26,7 @@ _RETRY_CODES = {429, 500, 502, 503, 504}
 
 class GeminiProvider(Provider):
     accepts_audio = True  # Gemini hears WAV, MP3, AAC, OGG and FLAC
+    searches_web = True  # grounding with Google Search
     sleep = staticmethod(time.sleep)  # replaced in tests
 
     def __init__(self, spec, api_key: Optional[str], http_client: Any = None):
@@ -65,8 +67,33 @@ class GeminiProvider(Provider):
 
         contents: list[Any] = [types.Part.from_bytes(data=img.data, mime_type=img.mime_type) for img in images]
         contents.append(prompt)
-        response = self._call(contents, config)
+        return self._raw(self._call(contents, config))
 
+    def generate_with_search(self, prompt: str, schema: dict) -> tuple[RawResponse, list[dict]]:
+        config: dict[str, Any] = {"temperature": self.options.get("temperature", 0),
+                                  "tools": [types.Tool(google_search=types.GoogleSearch())]}
+        if "max_output_tokens" in self.options:
+            config["max_output_tokens"] = self.options["max_output_tokens"]
+        try:  # newer models take a schema together with search
+            response = self._call([prompt], {**config, "response_mime_type": "application/json",
+                                             "response_json_schema": schema})
+        except ProviderError as exc:
+            if "400" not in str(exc):
+                raise
+            log.info("gemini %s: no schema with search, asking for JSON in the prompt", self.spec.model)
+            response = self._call([prompt + "\nReply with JSON only, following this JSON Schema: "
+                                   + json.dumps(schema)], config)
+        pages: list[dict] = []
+        candidate = response.candidates[0] if response.candidates else None
+        meta = getattr(candidate, "grounding_metadata", None)
+        for chunk in getattr(meta, "grounding_chunks", None) or []:
+            web = getattr(chunk, "web", None)
+            if web is not None and getattr(web, "uri", None):
+                pages.append({"title": getattr(web, "title", None) or "", "url": web.uri})
+        return self._raw(response), pages
+
+    @staticmethod
+    def _raw(response: Any) -> RawResponse:
         finish = None
         if response.candidates:
             reason = response.candidates[0].finish_reason

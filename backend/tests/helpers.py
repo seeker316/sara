@@ -197,3 +197,63 @@ def wav(seconds=1.0, rate=16000, loud=True, frequency=440) -> bytes:
         recording.setframerate(rate)
         recording.writeframes(samples.tobytes())
     return out.getvalue()
+
+
+# ---------- shopping apps ----------
+
+from app.shops.base import Bill, BillLine, Fee, Offer, ShopApp, ShopError  # noqa: E402
+from app.shops.packs import readings  # noqa: E402
+
+
+def offer(app_id, name, price, pack, key=None, brand=None, rating=None, rating_count=None) -> Offer:
+    amounts = readings(pack)
+    base, quantity = amounts[0] if amounts else (None, None)
+    return Offer(app_id=app_id, key=key or f"{app_id}-{name}-{pack}".replace(" ", "-").lower(), name=name,
+                 brand=brand, price=price, pack=pack, quantity=quantity, base_unit=base, rating=rating,
+                 rating_count=rating_count, ref={"pvid": key or name, "spid": "s", "spinId": key or name})
+
+
+class FakeApp(ShopApp):
+    """A pretend shopping app: every search returns all its products (matching picks the right
+    ones); a bill adds `delivery` below `free_from`."""
+
+    def __init__(self, app_id, store_name, offers, delivery=0.0, free_from=None, signed_in=True,
+                 touches_cart=False):
+        self.id, self.name, self.store_name = app_id, store_name, store_name
+        self.offers, self.delivery, self.free_from = offers, delivery, free_from
+        self._signed_in, self.bill_touches_app_cart = signed_in, touches_cart
+        self.fail = None
+        self.searches, self.bills = [], []
+
+    def signed_in(self):
+        return self._signed_in
+
+    def search(self, queries):
+        self.searches.append(list(queries))
+        if self.fail:
+            raise ShopError(self.fail)
+        return {q: list(self.offers) for q in queries}
+
+    def bill(self, picks):
+        self.bills.append(picks)
+        items = round(sum(p.offer.price * p.packs for p in picks), 2)
+        free = self.free_from is not None and items >= self.free_from
+        fee = Fee(name="Delivery Fee", amount=0, was=self.delivery) if free else Fee(name="Delivery Fee",
+                                                                                    amount=self.delivery)
+        return Bill(app_id=self.id, lines=[BillLine(name=p.offer.name, quantity=p.packs, price=p.offer.price * p.packs)
+                                           for p in picks], items_total=items, fees=[fee],
+                    total=items + fee.amount)
+
+
+def use_shops(app, apps, stores=None, planner=None, shops_dir=None):
+    """Point the API at pretend shopping apps (undo with dependency_overrides.clear()).
+    `apps`: [(FakeApp, FeeRules dict, enabled)]."""
+    from pathlib import Path
+    from app.shops.registry import AppSpec, FeeRules, PlannerConfig, ShopRegistry, ShopsConfig, get_shop_registry
+    specs = [AppSpec(id=a.id, adapter="fake", name=a.store_name, store=a.store_name, enabled=on,
+                     address_id="home", fees=FeeRules(**fees)) for a, fees, on in apps]
+    config = ShopsConfig(apps=specs, stores={k: FeeRules(**v) for k, v in (stores or {}).items()},
+                         planner=PlannerConfig(**(planner or {})))
+    registry = ShopRegistry(config, Path(shops_dir or "."), apps={a.id: a for a, _, _ in apps})
+    app.dependency_overrides[get_shop_registry] = lambda: registry
+    return registry

@@ -1,0 +1,489 @@
+"""The cheapest sensible way to buy the shopping list.
+
+For every item it gathers the ways to get it:
+- each shopping app that is switched on: today's price, for the packs needed (live);
+- every store you have bought it at (your bills and noted prices): delivery apps without a live
+  connection (Blinkit...) and shops or markets "outside" (estimates, newer prices count more).
+
+Then it splits the list over at most `max_places` places so the total is lowest, counting what
+each order costs on top of the items (delivery, packaging, handling, small-cart fees: an item
+moved to an app can make delivery free). A trip outside is suggested only when it saves at least
+`outside_min_saving` in total.
+
+Choosing is not only price. A product someone it's for dislikes is never picked; a liked one
+wins over a slightly cheaper one; another brand than usual counts a little dearer
+(`unfamiliar_markup`), and one the public rates poorly (below `min_rating`) is left out.
+"""
+
+import itertools
+import logging
+from dataclasses import dataclass, field
+from typing import Optional
+
+from pydantic import BaseModel, Field
+from sqlmodel import Session, col, select
+
+from app.ai.base import Provider, ProviderError
+from app.config import get_settings
+from app.db.models import BaseUnit, Person, Product, ShoppingItem, Store, StoreKind
+from app.inventory.service import shopping_label
+from app.inventory.units import UnitError, format_money, format_unit_price, parse_quantity
+from app.prefs.service import Opinion, judge, relevant
+from app.prices.compare import where_to_buy
+from app.prices.sources import PriceSource
+from app.reviews.service import best_rating, keep_app_ratings, latest, look_up, review_key
+from app.shops import fees as fee_rules
+from app.shops.base import Fee, Offer, ShopError
+from app.shops.match import Candidate, candidates, choice_for, query_for, search
+from app.shops.registry import FeeRules, PlannerConfig, ShopRegistry
+
+log = logging.getLogger("sara.shops")
+
+APP, DELIVERY, OUTSIDE = "app", "delivery", "outside"  # live app, delivery app known from bills, shop or market
+_MISSING = 1_000_000.0  # cost of leaving an item out, so plans that cover more items always win
+_CANDIDATES = 5  # an app's products looked at per item
+
+
+class Choice(BaseModel):
+    """One way to get one item: at one place, this product, so many packs."""
+
+    entry_id: int
+    label: str  # the shopping list entry: "Milk (1 L)"
+    place: str  # store name: "Zepto", "Local shop"
+    kind: str  # app, delivery, outside
+    app_id: Optional[str] = None
+    product_id: Optional[int] = None  # ours, when known
+    name: str  # what would be bought
+    brand: Optional[str] = None
+    packs: int = 1
+    pack: Optional[str] = None
+    cost: float
+    unit_price: Optional[str] = None  # "₹56/kg"
+    estimate: bool = False  # from past prices, not today's
+    substitute: bool = False  # not the product or brand on the list
+    rating: Optional[float] = None
+    rating_count: Optional[int] = None
+    notes: list[str] = []
+    offer: Optional[Offer] = None  # the app's product, for its bill
+    weight: float = Field(1.0, exclude=True)  # how much dearer it counts when choosing (likes, ratings)
+
+    @property
+    def effective(self) -> float:
+        return self.cost * self.weight
+
+
+class Group(BaseModel):
+    place: str
+    kind: str
+    app_id: Optional[str] = None
+    items: list[Choice]
+    items_total: float
+    fees: list[Fee]
+    total: float
+    estimate: bool  # any price or fee here is an estimate
+
+
+class Alternative(BaseModel):
+    label: str  # "Everything on Zepto"
+    total: float
+    covers: int
+    of: int
+
+
+class Plan(BaseModel):
+    groups: list[Group]
+    total: float
+    items_total: float
+    fees_total: float
+    estimate: bool
+    missing: list[str]  # list entries with no price anywhere
+    alternatives: list[Alternative]  # one place for everything, for comparison
+    saving: Optional[float] = None  # against the cheapest single place covering as much
+    outside_saving: Optional[float] = None  # what the trip outside saves (or would have saved)
+    problems: list[str] = []  # apps that could not be asked
+    summary: str
+
+
+@dataclass
+class _Need:
+    entry: ShoppingItem
+    product: Optional[Product]
+    label: str
+    needed: Optional[float]
+    unit: Optional[BaseUnit]
+    options: list[Choice] = field(default_factory=list)
+
+
+@dataclass
+class _Place:
+    name: str
+    kind: str
+    app_id: Optional[str]
+    rules: FeeRules
+    usual: Optional[float] = None
+
+
+def _needed(entry: ShoppingItem, product: Optional[Product]) -> tuple[Optional[float], Optional[BaseUnit]]:
+    if product is None:
+        return None, None
+    if entry.quantity_note:
+        try:
+            amount, unit = parse_quantity(entry.quantity_note)
+            if unit == product.base_unit:
+                return amount, unit
+        except UnitError:
+            pass
+    return product.package_size, product.base_unit
+
+
+def _rated(session: Session, offer: Offer, max_age_days: int) -> tuple[Optional[float], Optional[int]]:
+    if offer.rating is not None:
+        return offer.rating, offer.rating_count
+    stars, count, _ = best_rating(latest(session, review_key(offer.brand, offer.name), max_age_days))
+    return stars, count
+
+
+def _weigh(opinion: Opinion, substitute: bool, rating: Optional[float], count: Optional[int],
+           config: PlannerConfig) -> Optional[tuple[float, list[str]]]:
+    """How much dearer it counts, and why; None: don't pick it."""
+    if opinion.blocked:
+        return None
+    if rating is not None and (count or 0) >= config.min_ratings and rating < config.min_rating:
+        return None
+    weight, notes = 1.0, list(opinion.why)
+    if opinion.liking and opinion.liking > 0:
+        weight -= 0.05 * opinion.liking
+    elif opinion.liking and opinion.liking < 0:
+        weight += 0.1 * -opinion.liking  # a category someone isn't keen on
+    elif substitute:
+        weight += config.unfamiliar_markup
+    return weight, notes
+
+
+def _app_options(session: Session, need: _Need, place: _Place, offers: list[Offer], config: PlannerConfig,
+                 provider: Optional[Provider], budget: list[int]) -> list[Choice]:
+    settings = get_settings()
+    people_prefs = relevant(session, need.entry.for_id)
+    found = candidates(offers, need.product, need.entry.name, need.needed, need.unit,
+                       choice_for(session, place.app_id, need.product))[:_CANDIDATES]
+    if any(c.chosen_before for c in found):  # someone picked this app's product for ours
+        found = [c for c in found if c.chosen_before]
+    usual_cost = min((c.cost for c in found if c.same_brand), default=None)
+    options = []
+    for candidate in found:
+        offer = candidate.offer
+        substitute = not candidate.same_brand
+        opinion = judge(session, people_prefs, product=need.product if not substitute else None,
+                        brand=offer.brand, name=offer.name,
+                        category=need.product.category if need.product else None)
+        rating, count = _rated(session, offer, settings.review_max_age_days)
+        if (substitute and rating is None and provider is not None and budget[0] > 0
+                and (usual_cost is None or candidate.cost < usual_cost)):
+            budget[0] -= 1
+            try:
+                review = look_up(session, provider, offer.brand, offer.name)
+                rating, count = review.rating, review.rating_count
+            except ProviderError as exc:
+                log.warning("review lookup failed: %s", exc)
+        weighed = _weigh(opinion, substitute, rating, count, config)
+        if weighed is None:
+            continue
+        weight, notes = weighed
+        if not candidate.sure:
+            weight += 0.02
+            notes.append("pack size unclear")
+        weight += 0.02 * min(candidate.extra_words, 5)
+        if candidate.chosen_before:
+            weight -= 0.01
+        options.append(_choice(need, place, candidate, substitute, rating, count, notes, weight))
+    return options
+
+
+def _choice(need: _Need, place: _Place, candidate: Candidate, substitute: bool, rating, count, notes,
+            weight) -> Choice:
+    offer = candidate.offer
+    return Choice(entry_id=need.entry.id, label=need.label, place=place.name, kind=place.kind, app_id=place.app_id,
+                  product_id=need.product.id if need.product and not substitute else None, name=offer.name,
+                  brand=offer.brand, packs=candidate.packs, pack=offer.pack, cost=candidate.cost,
+                  unit_price=format_unit_price(candidate.per_unit, need.unit) if candidate.per_unit and need.unit else None,
+                  substitute=substitute, rating=rating, rating_count=count, notes=notes, offer=offer, weight=weight)
+
+
+def _history_options(session: Session, need: _Need, places: dict[str, _Place], live_stores: set[str],
+                     sources: list[PriceSource], config: PlannerConfig, registry: ShopRegistry) -> list[Choice]:
+    product = need.product
+    if product is None:
+        return []
+    settings = get_settings()
+    prefs = relevant(session, need.entry.for_id)
+    found = where_to_buy(session, product, sources, half_life_days=settings.price_half_life_days,
+                         max_age_days=settings.price_max_age_days)
+    amount = need.needed
+    options = []
+    rows = [(product, option.store_id, option.store_name, option.unit_price, option.last_quantity, False)
+            for option in found.options]
+    for sub in found.substitutes:
+        other = session.get(Product, sub.product_id)
+        if other is not None:
+            rows.append((other, sub.store_id, sub.store_name, sub.unit_price, None, True))
+    for item, store_id, store_name, unit_price, last_quantity, substitute in rows:
+        if store_name in live_stores:
+            continue  # today's price from the app wins over an old one
+        opinion = judge(session, prefs, product=item)
+        weighed = _weigh(opinion, False, None, None, config)  # bought before: not unfamiliar
+        if weighed is None:
+            continue
+        weight, notes = weighed
+        if substitute:
+            weight += config.unfamiliar_markup / 2
+        quantity = amount or item.package_size or last_quantity
+        if not quantity:
+            continue
+        place = places.get(store_name) or _store_place(session, registry, store_id)
+        places[place.name] = place
+        label = f"{item.brand} {item.name}" if item.brand else item.name
+        options.append(Choice(entry_id=need.entry.id, label=need.label, place=place.name, kind=place.kind,
+                              product_id=item.id, name=label, brand=item.brand, cost=round(unit_price * quantity, 2),
+                              pack=None, unit_price=format_unit_price(unit_price, item.base_unit), estimate=True,
+                              substitute=substitute, notes=notes, weight=weight))
+    return options
+
+
+def _store_place(session: Session, registry: ShopRegistry, store_id: int) -> _Place:
+    store = session.get(Store, store_id)
+    kind = DELIVERY if store.kind == StoreKind.delivery_app else OUTSIDE
+    rules = registry.fee_rules(store.name) if kind == DELIVERY else FeeRules()
+    usual = fee_rules.usual_charges(session, store) if kind == DELIVERY and not fee_rules.known(rules) else None
+    return _Place(name=store.name, kind=kind, app_id=None, rules=rules, usual=usual)
+
+
+# ---------- choosing the split ----------
+
+def _group_cost(place: _Place, items_total: float) -> tuple[list[Fee], float]:
+    if place.kind == OUTSIDE:
+        return [], 0.0
+    fees = fee_rules.estimate(place.rules, items_total, place.usual)
+    extra = sum(f.amount for f in fees)
+    if place.rules.minimum_order and items_total < place.rules.minimum_order:
+        extra += _MISSING / 10  # can't order this little
+    return fees, extra
+
+
+def _objective(assignment: list[Optional[Choice]], places: dict[str, _Place], effective: bool = True) -> float:
+    totals: dict[str, float] = {}
+    cost = 0.0
+    for choice in assignment:
+        if choice is None:
+            cost += _MISSING
+            continue
+        totals[choice.place] = totals.get(choice.place, 0.0) + choice.cost
+        cost += choice.effective if effective else choice.cost
+    return cost + sum(_group_cost(places[name], total)[1] for name, total in totals.items())
+
+
+def _best_within(needs: list[_Need], allowed: set[str], places: dict[str, _Place]) -> list[Optional[Choice]]:
+    """Each item at its cheapest allowed place, then moves that lower the total (fees included)."""
+    options = [[o for o in need.options if o.place in allowed] for need in needs]
+    assignment = [min(opts, key=lambda o: o.effective) if opts else None for opts in options]
+    best = _objective(assignment, places)
+    for _ in range(50):
+        improved = False
+        for i, opts in enumerate(options):
+            for option in opts:
+                if option is assignment[i]:
+                    continue
+                trial = assignment[:i] + [option] + assignment[i + 1:]
+                value = _objective(trial, places)
+                if value < best - 1e-6:
+                    assignment, best, improved = trial, value, True
+        if not improved:
+            break
+    return assignment
+
+
+def _search_space(needs: list[_Need], places: dict[str, _Place], limit: int = 8) -> list[str]:
+    """The places worth trying: those that have the most items, then the cheapest."""
+    covers: dict[str, int] = {}
+    cheapest: dict[str, int] = {}
+    for need in needs:
+        seen = {o.place for o in need.options}
+        for name in seen:
+            covers[name] = covers.get(name, 0) + 1
+        if need.options:
+            top = min(need.options, key=lambda o: o.effective).place
+            cheapest[top] = cheapest.get(top, 0) + 1
+    ranked = sorted(covers, key=lambda n: (-cheapest.get(n, 0), -covers[n], n))
+    return [n for n in ranked if n in places][:limit]
+
+
+def _solve(needs: list[_Need], places: dict[str, _Place], names: list[str], max_places: int):
+    best, best_value = None, None
+    for size in range(1, min(max_places, len(names)) + 1):
+        for subset in itertools.combinations(names, size):
+            assignment = _best_within(needs, set(subset), places)
+            value = _objective(assignment, places)
+            if best_value is None or value < best_value - 1e-6:
+                best, best_value = assignment, value
+    return best
+
+
+def _groups(assignment: list[Optional[Choice]], places: dict[str, _Place]) -> list[Group]:
+    by_place: dict[str, list[Choice]] = {}
+    for choice in assignment:
+        if choice is not None:
+            by_place.setdefault(choice.place, []).append(choice)
+    groups = []
+    for name, items in by_place.items():
+        place = places[name]
+        items_total = round(sum(c.cost for c in items), 2)
+        fees, _ = _group_cost(place, items_total)
+        total = round(items_total + sum(f.amount for f in fees), 2)
+        groups.append(Group(place=name, kind=place.kind, app_id=place.app_id, items=items, items_total=items_total,
+                            fees=fees, total=total,
+                            estimate=any(c.estimate for c in items) or (place.kind != OUTSIDE and place.app_id is None)))
+    order = {APP: 0, DELIVERY: 1, OUTSIDE: 2}
+    return sorted(groups, key=lambda g: (order[g.kind], -g.total))
+
+
+def _total(groups: list[Group]) -> float:
+    return round(sum(g.total for g in groups), 2)
+
+
+def _covered(assignment) -> int:
+    return sum(choice is not None for choice in assignment)
+
+
+# ---------- the plan ----------
+
+def plan_shopping(session: Session, registry: ShopRegistry, sources: list[PriceSource], *,
+                  entry_ids: Optional[list[int]] = None, refresh: bool = False,
+                  provider: Optional[Provider] = None, look_up_reviews: int = 0) -> Plan:
+    config = registry.planner
+    settings = get_settings()
+    query = select(ShoppingItem).where(col(ShoppingItem.done_at).is_(None)).order_by(ShoppingItem.created_at)
+    entries = [e for e in session.exec(query).all() if entry_ids is None or e.id in entry_ids]
+    needs = []
+    for entry in entries:
+        product = session.get(Product, entry.product_id) if entry.product_id else None
+        needed, unit = _needed(entry, product)
+        whose = session.get(Person, entry.for_id) if entry.for_id is not None else None
+        needs.append(_Need(entry=entry, product=product, label=shopping_label(entry, whose), needed=needed, unit=unit))
+    if not needs:
+        return Plan(groups=[], total=0, items_total=0, fees_total=0, estimate=False, missing=[], alternatives=[],
+                    summary="The shopping list is empty.")
+
+    places: dict[str, _Place] = {}
+    problems: list[str] = []
+    live_stores: set[str] = set()
+    budget = [look_up_reviews]
+    searched = []
+    for app in registry.active(session):
+        if not app.signed_in():
+            problems.append(f"{app.name}: not signed in")
+            continue
+        queries = {need.entry.id: query_for(need.product, need.entry.name) for need in needs}
+        try:
+            found = search(session, app, list(queries.values()), settings.shop_cache_minutes, refresh)
+        except ShopError as exc:
+            problems.append(f"{app.name}: {exc}")
+            log.warning("shopping app %s: %s", app.id, exc)
+            continue
+        rules = fee_rules.learned(session, registry.spec(app.id).fees, app.id)
+        place = _Place(name=app.store_name, kind=APP, app_id=app.id, rules=rules)
+        places[place.name] = place
+        live_stores.add(app.store_name)
+        searched.append((place, queries, found))
+    # every app's ratings first: a rating on one app counts for the same product on another
+    keep_app_ratings(session, [o for _, _, found in searched for offers in found.values() for o in offers])
+    for place, queries, found in searched:
+        for need in needs:
+            need.options += _app_options(session, need, place, found.get(queries[need.entry.id], []), config,
+                                         provider, budget)
+    for need in needs:
+        need.options += _history_options(session, need, places, live_stores, sources, config, registry)
+
+    names = _search_space(needs, places)
+    best = _solve(needs, places, names, config.max_places)
+    inside = [n for n in names if places[n].kind != OUTSIDE]
+    without = _solve(needs, places, inside, config.max_places) if inside else None
+
+    outside_saving = None
+    chosen = best
+    uses_outside = any(c is not None and c.kind == OUTSIDE for c in best)
+    if uses_outside and without is not None and _covered(without) == _covered(best):
+        outside_saving = round(_objective(without, places, False) - _objective(best, places, False), 2)
+        if outside_saving < config.outside_min_saving:
+            chosen = without
+
+    groups = _groups(chosen, places)
+    total = _total(groups)
+    items_total = round(sum(g.items_total for g in groups), 2)
+    alternatives = []
+    for name in names:
+        if places[name].kind == OUTSIDE:
+            continue
+        alone = _best_within(needs, {name}, places)
+        alternatives.append(Alternative(label=f"Everything on {name}" if places[name].kind == APP
+                                        else f"Everything from {name}", total=_total(_groups(alone, places)),
+                                        covers=_covered(alone), of=len(needs)))
+    alternatives.sort(key=lambda a: (-a.covers, a.total))
+    covered = _covered(chosen)
+    saving = None
+    if alternatives and alternatives[0].covers >= covered:
+        saving = round(alternatives[0].total - total, 2)
+    missing = [need.label for need, choice in zip(needs, chosen) if choice is None]
+    plan = Plan(groups=groups, total=total, items_total=items_total, fees_total=round(total - items_total, 2),
+                estimate=any(g.estimate for g in groups), missing=missing, alternatives=alternatives,
+                saving=saving, outside_saving=outside_saving, problems=problems, summary="")
+    plan.summary = summarize(plan, chosen is not best, config)
+    return plan
+
+
+# ---------- in words ----------
+
+def _names(items: list[str]) -> str:
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _fee_words(group: Group) -> str:
+    charged = [f for f in group.fees if f.amount]
+    if group.kind == OUTSIDE:
+        return ""
+    if not charged:
+        waived = any(f.was for f in group.fees)
+        return ", free delivery" if waived else ""
+    return ", with " + format_money(sum(f.amount for f in charged)) + " in fees"
+
+
+def summarize(plan: Plan, skipped_outside: bool, config: PlannerConfig) -> str:
+    if not plan.groups:
+        text = "I have no prices for anything on the list yet."
+        if plan.problems:
+            text += " " + "; ".join(plan.problems) + "."
+        return text
+    parts = []
+    for group in plan.groups:
+        about = "about " if group.estimate else ""
+        what = _names([c.label.split(" (")[0] for c in group.items])
+        where = f"get {what} from {group.place}" if group.kind == OUTSIDE else f"order {what} on {group.place}"
+        parts.append(f"{where}, {about}{format_money(group.total)}{_fee_words(group)}")
+    text = "Cheapest way: " + "; ".join(parts) + "."
+    if len(plan.groups) > 1:
+        text += f" Total {'about ' if plan.estimate else ''}{format_money(plan.total)}."
+    if plan.saving and plan.saving >= 1 and plan.alternatives:
+        text += f" That's {format_money(plan.saving)} less than {plan.alternatives[0].label.lower()}."
+    for group in plan.groups:
+        for choice in group.items:
+            if choice.substitute:
+                rated = f", rated {choice.rating:.1f} stars" if choice.rating else ""
+                text += f" For {choice.label.split(' (')[0]} I picked {choice.name}{rated}."
+    if skipped_outside and plan.outside_saving is not None and plan.outside_saving > 0:
+        text += (f" Going out would save only {format_money(plan.outside_saving)}, less than "
+                 f"{format_money(config.outside_min_saving)}, so it's all delivered.")
+    if plan.missing:
+        text += f" No price for {_names(plan.missing)}."
+    if plan.problems:
+        text += " Couldn't check " + _names([p.split(':')[0] for p in plan.problems]) + "."
+    return text
