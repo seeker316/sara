@@ -45,6 +45,10 @@ Who is speaking matters more now. "I don't like this" is saved for that person, 
 their soap, and "why?" answers say "you". Without it, opinions are saved for the whole home and
 "for me" gets "Who is speaking?" back.
 
+**Record at 16 kHz.** The recordings sent to `/voice` are 8 kHz today, which is phone quality.
+Voice recognition (coming next) and speech-to-text both work better at 16 kHz. Record 16 kHz,
+mono, 16-bit WAV. The files stay small, about 32 KB per second.
+
 ## 2. Stock and the shopping list
 
 | Feature | Calls | Details | Status |
