@@ -1633,10 +1633,13 @@ _TASTE_TABLES = {"DietRule": DietRule, "QualityWant": QualityWant, "CategoryStyl
 
 def undo_last(session: Session) -> str:
     """Put back what the last command changed. Refused when that stock changed since."""
-    command = session.exec(select(VoiceCommand).where(VoiceCommand.changed == True,  # noqa: E712
-                                                      VoiceCommand.status == DONE,
-                                                      col(VoiceCommand.undone_at).is_(None))
-                           .order_by(col(VoiceCommand.id).desc())).first()
+    from app.reset.clear import undo_barrier
+    query = select(VoiceCommand).where(VoiceCommand.changed == True,  # noqa: E712
+                                       VoiceCommand.status == DONE, col(VoiceCommand.undone_at).is_(None))
+    barrier = undo_barrier(session)  # nothing from before a restore defaults
+    if barrier is not None:
+        query = query.where(VoiceCommand.id > barrier)
+    command = session.exec(query.order_by(col(VoiceCommand.id).desc())).first()
     if command is None:
         return "There's nothing to undo."
     changes = json.loads(command.changes or "{}")

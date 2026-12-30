@@ -152,6 +152,21 @@ someone (or from a "Get to know" button on their card), call `POST /people/{id}/
 | Spending: week, month, last month, year | `GET /spending?period=` | | ✅ on the phone |
 | SARA's voice and AI models | `GET /models` (switching is by voice for now) | `README.md` | ✗ can wait |
 | AI use this week: calls and tokens | `GET /ai/usage?days=7` | `README.md` | ✗ can wait |
+| Restore defaults | `GET /reset`, `POST /reset/start`, `POST /reset/{id}/confirm` | below, `README.md` | ✗ new |
+
+**Restore defaults** (Settings, at the bottom, red). Shows `GET /reset`'s lists: what's cleared
+(`clears`) and what's kept (`keeps`). If `ready` is false, say "Not set up on the Jetson yet".
+Otherwise:
+
+1. two email fields, then "Send codes" (`POST /reset/start` with `{"emails": [..., ...]}`);
+2. two 6-digit code fields, with a countdown to `expires_at` (10 minutes), then "Restore
+   defaults" (`POST /reset/{request_id}/confirm` with `{"codes": [..., ...]}`, in any order);
+3. on success, show what was cleared and go back to the start screen: there are no people any
+   more.
+
+Errors: show the `detail` text (403 wrong emails or codes, with tries left; 410 expired or used
+up, start again; 429 too many requests; 503 not set up or the email couldn't be sent). Never
+store or prefill the emails on the Pi.
 
 ## 8. SARA's personality (built in, nothing to tune)
 

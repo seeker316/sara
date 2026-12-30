@@ -32,6 +32,7 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Catalog | `/products`, `GET /barcodes/{code}`, `POST /barcodes/scan`, `/people`, `/stores` |
 | Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
 | AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models), `GET /ai/usage?days=7` (calls, tokens, cost) |
+| Reset | `GET /reset`, `POST /reset/start`, `POST /reset/{id}/confirm` (restore defaults, approved by two emailed codes) |
 
 With `SARA_API_TOKEN` set, every endpoint except `/health` needs the header `X-Sara-Token`.
 Confirmed drafts also go to the training archive (`data/dataset/`); export it with
@@ -327,6 +328,42 @@ be with each person.
   how she is with someone; only how she's treated (and time) does. To look behind the scenes,
   read only: `GET /people/{id}/bond`. Deleting the person (or undoing "add Raj") removes it.
 - `SARA_PERSONALITY=false` gives the plain replies.
+
+## Restore defaults
+
+Clears the household back to a fresh SARA, once two people agree: each gets a 6-digit code by
+email, and both codes are needed. On the screen only, never by voice.
+
+- **Cleared:** everyone's profiles, what SARA knows about them, her bond with each person (and
+  with people deleted before), voice recordings, likes, diet rules and other preferences,
+  routines, the stock and the shopping list, every `PUT /settings` choice (voice, models, apps
+  on/off, her mood) and the spoken-reply cache. Products go back to shared, with the default
+  warning time.
+- **Kept:** the training archive (`data/dataset/`, `data/uploads/`), what was said to SARA (with
+  the names taken off), the AI's guesses and the AI-call log, the product catalog and prices,
+  bills and spending, and the shop app sign-ins. Undo can't reach past a reset.
+- **How:** `POST /reset/start` with both approvers' emails (exactly the two configured, any
+  order) emails a code to each; `POST /reset/{request_id}/confirm` with both codes, within
+  `SARA_RESET_CODE_MINUTES` (10), does it. 5 wrong tries void the request; at most 3 requests an
+  hour. Both approvers get an email when it's done. Codes are kept only as hashes in memory: a
+  restart voids a request.
+- **Backup:** just before clearing, the database and the voice recordings are copied to
+  `data/database/reset-backups/<time>/` (on the Jetson, `/srv/sara/database/reset-backups/`) and
+  deleted after `SARA_RESET_BACKUP_DAYS` (7).
+
+Set up in the env file (never in git):
+
+```
+SARA_RESET_EMAILS=first@example.com,second@example.com
+SARA_SMTP_USER=the.sending.account@gmail.com
+SARA_SMTP_PASSWORD=the app password
+# SARA_SMTP_HOST=smtp.gmail.com  SARA_SMTP_PORT=465  SARA_SMTP_FROM= (empty: the user)
+```
+
+The Gmail app password: on the sending account turn on 2-Step Verification, then
+myaccount.google.com/apppasswords, make one named "SARA" and paste the 16 letters (spaces don't
+matter). It only sends mail; remove it there to stop. `GET /reset` says `ready: true` once
+everything is set (the emails are never shown).
 
 ## Try grocery photos from the terminal
 
