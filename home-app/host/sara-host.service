@@ -1,0 +1,17 @@
+[Unit]
+Description=SARA: Wi-Fi, Bluetooth and sound for the screen app
+After=NetworkManager.service bluetooth.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /opt/sara/sara_host.py
+Environment=PYTHONUNBUFFERED=1
+RuntimeDirectory=sara sara-sound
+RuntimeDirectoryMode=0700
+StateDirectory=sara
+# The app's container holds on to this folder, so it must outlive a restart of the service.
+RuntimeDirectoryPreserve=yes
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

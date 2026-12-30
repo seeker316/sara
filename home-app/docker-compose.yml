@@ -1,0 +1,40 @@
+services:
+  # Temporary home for the database. Moves to the Jetson later (see README.md).
+  api:
+    build: .
+    image: sara
+    command: python3 sara_api.py
+    ports: ["8080:8080", "8443:8443"]  # for phones on the home network; 8443 is HTTPS
+    environment:
+      SARA_DB: /data/sara.db
+      SARA_HTTPS_PORT: 8443
+      SARA_PHONE_URL: ${SARA_PHONE_URL:-}
+      SARA_BACKEND_URL: ${SARA_BACKEND_URL:-}
+      SARA_BACKEND_TOKEN: ${SARA_BACKEND_TOKEN:-}
+      SARA_TOKEN: ${SARA_TOKEN:?set SARA_TOKEN in .env}
+      SARA_CALENDAR_URL: ${SARA_CALENDAR_URL:-}  # for the sleep screen; see README.md
+    volumes:
+      - ./data:/data
+      - /etc/localtime:/etc/localtime:ro
+    restart: unless-stopped
+
+  hmi:
+    image: sara
+    command: python3 app.py
+    depends_on: [api]
+    environment:
+      SARA_API_URL: ${SARA_API_URL:-http://api:8080}
+      SARA_TOKEN: ${SARA_TOKEN:?set SARA_TOKEN in .env}
+      SARA_PHONE_URL: ${SARA_PHONE_URL:-}
+      SARA_CAM_URL: ${SARA_CAM_URL:-}
+      SARA_CAM_TOKEN: ${SARA_CAM_TOKEN:-}
+      SARA_DEV_PIN: ${SARA_DEV_PIN:-1234}  # opens the Developer page
+    devices:
+      - /dev/fb0
+      - /dev/tty0
+      - /dev/input
+    cap_add: [SYS_TTY_CONFIG]  # keeps the login prompt off the screen
+    volumes:
+      - /run/sara:/run/sara  # the host service: Wi-Fi, Bluetooth, sound
+      - /etc/localtime:/etc/localtime:ro
+    restart: unless-stopped
