@@ -88,6 +88,17 @@ class Settings(BaseSettings):
     learned_half_life_days: float = 120
     # Ask "How did you like it?" when the first pack of a new product is finished.
     ask_after_trying: bool = True
+    # Getting to know someone: after "add Raj" (or "get to know me"), a short casual chat (what
+    # they do, favourite foods, hobbies...): at most this many questions, dropped when nobody
+    # answers for this long; the model (empty = the command model).
+    profile_chat: bool = True
+    profile_chat_max_questions: int = 8
+    profile_chat_idle_seconds: float = 300
+    profile_chat_model: Optional[str] = None
+    # Keep each spoken answer from that chat in data/voice-samples (never sent anywhere), for
+    # recognising who is speaking later; at most this many per person.
+    keep_voice_samples: bool = True
+    voice_samples_max: int = 20
     # Checking a product for a diet rule or a quality ("vegetarian", "low sugar") when its labels
     # and name don't tell: this model (empty = the command model); answers are kept this long.
     trait_model: Optional[str] = None
@@ -128,6 +139,10 @@ class Settings(BaseSettings):
             self.dataset_dir / "receipts",
         ):
             folder.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def voice_samples_dir(self) -> Path:
+        return self.data_dir / "voice-samples"
 
     @property
     def speech_cache_dir(self) -> Path:

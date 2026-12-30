@@ -25,8 +25,9 @@ Status: ✅ done, ◐ partly, ✗ not yet.
 3. **Undo button.**
 4. **The buying plan, with "why?".**
 5. **Tastes:** a card per person, diet rules and "how did you like it?" cards.
-6. **Running-low alerts.**
-7. **Each person's own stock and list items.**
+6. **Getting to know someone:** the chat card after adding a person, and "About" on their card.
+7. **Running-low alerts.**
+8. **Each person's own stock and list items.**
 
 ## 1. Voice
 
@@ -102,10 +103,25 @@ now decide the pick, not just nudge it, so a small "low sugar" tag on the plan s
 | Feature | Calls | Details | Status |
 |---|---|---|---|
 | List and add people | `GET/POST /people` | `hmi-people-and-stock.md` | ✗ by voice only ("add Raj") |
+| Getting to know someone: a chat card after adding them, or a "Get to know" button | `POST /people/{id}/chat`, `.../chat/answer`, `.../chat/stop` | `README.md`, Getting to know someone | ✗ by voice it works already |
+| "About": what SARA knows about them, with ✗ to delete and + to add | `GET/POST /people/{id}/about`, `DELETE /people/{id}/about/{fact_id}` | `README.md`, Getting to know someone | ✗ |
 | Rename or delete someone | `PATCH`, `DELETE /people/{id}` | | **Don't add yet** |
 
 Rename and delete wait until there is a sign-in on the screen. Deleting someone also deletes
-their tastes and rules.
+their tastes, rules, what SARA knows about them and their kept voice recordings.
+
+**The chat card.** By voice nothing new is needed: after "add Raj" and yes, the reply already
+asks the first question, and answers go through `/voice` as usual. On the screen, after adding
+someone (or from a "Get to know" button on their card), call `POST /people/{id}/chat` and show:
+
+- `reply` (and play `speech_url`), a text box and a mic button for the answer (`POST
+  .../chat/answer` with `{"text": ...}`), and Skip and Stop buttons (send "skip", or `POST
+  .../chat/stop`);
+- `noted`: what was saved so far, as small chips;
+- when `pending` is true, ✓ and ✗ for `command_id` (`/voice/{id}/confirm` or `/cancel`): their
+  `reply` already carries the next question;
+- when `status` isn't `open` any more, the last `reply` (what was noted) and a Close button.
+- `asked` of `max_questions` can be a small progress line.
 
 ## 7. Status and settings
 

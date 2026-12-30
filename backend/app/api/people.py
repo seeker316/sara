@@ -1,16 +1,29 @@
 """The household. Renaming and deleting someone are open to anyone with the API token for now;
-they should need a login later (planned with the rest of the security work)."""
+they should need a login later (planned with the rest of the security work).
+
+Getting to know someone on the screen (app.profile.chat): POST /people/{id}/chat starts the
+chat, /chat/answer takes each answer, /chat/stop ends it. By voice it starts on its own after
+"add Raj". What SARA knows about someone that isn't a taste is under /people/{id}/about."""
 
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, update
 from sqlmodel import Session, SQLModel, col, select
 
-from app.api.schemas import PersonCreate, PersonDeleted, PersonRead
-from app.db.models import (CategoryStyle, DietRule, Person, Preference, QualityWant, Routine, ShoppingItem, StockLot,
-                           TasteQuestion, TasteSignal)
+from app.ai.registry import ModelRegistry, get_registry
+from app.api.ai import http_errors
+from app.api.schemas import (ChatAnswer, ChatTurnRead, FactCreate, FactRead, PersonCreate, PersonDeleted, PersonRead,
+                             VoiceSampleRead)
+from app.api.speech import speech_url
+from app.commands.act import FACT_TOPICS, PENDING
+from app.config import get_settings
+from app.db.models import (CategoryStyle, DietRule, Person, PersonFact, Preference, ProfileChat, QualityWant, Routine,
+                           ShoppingItem, StockLot, TasteQuestion, TasteSignal, VoiceCommand, VoiceSample)
 from app.db.session import get_session
+from app.profile import chat as profile_chat
+from app.shops.registry import ShopRegistry, get_shop_registry
 
 router = APIRouter(prefix="/people", tags=["people"])
 
@@ -65,7 +78,8 @@ def rename_person(person_id: int, body: PersonCreate, session: Session = Depends
 
 
 # their own rows, deleted with them
-_THEIRS = ("routine", "preference", "dietrule", "qualitywant", "categorystyle", "tastesignal", "tastequestion")
+_THEIRS = ("routine", "preference", "dietrule", "qualitywant", "categorystyle", "tastesignal", "tastequestion",
+           "personfact", "profilechat", "voicesample")
 
 
 @router.delete("/{person_id}", response_model=PersonDeleted)
@@ -73,7 +87,8 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
                                                                    "stock to this person instead of nobody"),
                   session: Session = Depends(get_session)):
     """Remove someone from the household. Their personal stock stays, belonging to nobody (say or
-    set whose it is) or to `give_to`; their routines, likes, diet rules and what SARA learned about them go, their shopping-list entries become
+    set whose it is) or to `give_to`; their routines, likes, diet rules, what SARA learned about them
+    and their kept voice recordings go, their shopping-list entries become
     everyone's, and their name is taken off the history (who bought, used or said what). Can't be
     undone."""
     person = _get(session, person_id)
@@ -95,6 +110,10 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
     session.flush()
     for row in [*routines, *tastes, *preferences]:
         session.delete(row)
+    facts = session.exec(select(func.count()).select_from(PersonFact).where(PersonFact.person_id == person.id)).one()
+    samples = session.exec(select(func.count()).select_from(VoiceSample).where(
+        VoiceSample.person_id == person.id)).one()
+    profile_chat.forget_chats(session, person.id)
     if give_to is not None:
         session.execute(update(StockLot).where(StockLot.owner_id == person.id).values(owner_id=give_to))
     session.flush()
@@ -108,7 +127,125 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
                             routines_removed=len(routines),
                             preferences_removed=len(preferences) + len(tastes) - sum(isinstance(t, (TasteSignal,
                                                                                    TasteQuestion)) for t in tastes),
-                            list_entries_for_everyone=entries)
+                            list_entries_for_everyone=entries, facts_removed=facts, voice_samples_removed=samples)
     session.delete(person)
     session.commit()
     return deleted
+
+
+# ---------- getting to know them ----------
+
+def _turn(session: Session, registry: ModelRegistry, chat: ProfileChat, reply: str,
+          command_id: Optional[int] = None, language: Optional[str] = None) -> ChatTurnRead:
+    session.refresh(chat)
+    person = session.get(Person, chat.person_id)
+    waiting = session.get(VoiceCommand, chat.pending_command_id) if chat.pending_command_id else None
+    pending = waiting is not None and waiting.status == PENDING
+    return ChatTurnRead(chat_id=chat.id, person_id=chat.person_id, person=person.name if person else "",
+                        status=chat.status, reply=reply, question=chat.question, pending=pending,
+                        command_id=waiting.id if pending else command_id, asked=chat.asked,
+                        max_questions=get_settings().profile_chat_max_questions,
+                        noted=profile_chat.notes(session, chat), speech_url=speech_url(session, registry, reply,
+                                                                                         language))
+
+
+def _open_chat(session: Session, person_id: int) -> ProfileChat:
+    _get(session, person_id)
+    chat = profile_chat.chat_of(session, person_id)
+    if chat is None:
+        raise HTTPException(404, "No chat going on with them; start one with POST /people/{id}/chat")
+    return chat
+
+
+@router.post("/{person_id}/chat", response_model=ChatTurnRead, status_code=201)
+def start_chat(person_id: int, session: Session = Depends(get_session),
+               registry: ModelRegistry = Depends(get_registry)):
+    """Start getting to know someone (a new chat; one already going on ends). `reply` greets them
+    and asks the first question."""
+    person = _get(session, person_id)
+    chat = profile_chat.start(session, person, source="screen")
+    return _turn(session, registry, chat, profile_chat.opening(chat, person))
+
+
+@router.get("/{person_id}/chat", response_model=ChatTurnRead)
+def get_chat(person_id: int, session: Session = Depends(get_session),
+             registry: ModelRegistry = Depends(get_registry)):
+    """The chat going on with them now (404 when none): the question waiting, or the yes or no."""
+    chat = _open_chat(session, person_id)
+    waiting = session.get(VoiceCommand, chat.pending_command_id) if chat.pending_command_id else None
+    return _turn(session, registry, chat, chat.question or (waiting.reply if waiting else ""))
+
+
+@router.post("/{person_id}/chat/answer", response_model=ChatTurnRead)
+async def answer_chat(person_id: int, body: ChatAnswer, session: Session = Depends(get_session),
+                      registry: ModelRegistry = Depends(get_registry),
+                      shops: ShopRegistry = Depends(get_shop_registry)):
+    """Their answer to the question waiting (typed, or a suggestion tapped). What it tells is
+    saved (one undoable command per answer); a diet rule or allergy asks for a yes first."""
+    chat = _open_chat(session, person_id)
+    if not chat.question:
+        raise HTTPException(409, "Waiting for a yes or no first (POST /voice/{command_id}/confirm or /cancel)")
+    text = " ".join(body.text.split())
+    with http_errors():
+        outcome, _ = await run_in_threadpool(profile_chat.answer, session, registry, chat, text, None, None,
+                                             shops=shops, force=True)
+    return _turn(session, registry, chat, outcome.reply, outcome.command.id, outcome.language)
+
+
+@router.post("/{person_id}/chat/stop", response_model=ChatTurnRead)
+def stop_chat(person_id: int, session: Session = Depends(get_session),
+              registry: ModelRegistry = Depends(get_registry)):
+    """End the chat now; `reply` says what was noted."""
+    chat = _open_chat(session, person_id)
+    return _turn(session, registry, chat, profile_chat.stop(session, chat))
+
+
+@router.get("/{person_id}/about", response_model=list[FactRead])
+def list_facts(person_id: int, session: Session = Depends(get_session)):
+    """What SARA knows about them that isn't a taste ("plays badminton"), oldest first. Their
+    likes and diet rules are under /preferences."""
+    _get(session, person_id)
+    return session.exec(select(PersonFact).where(PersonFact.person_id == person_id)
+                        .order_by(col(PersonFact.id))).all()
+
+
+@router.post("/{person_id}/about", response_model=FactRead, status_code=201)
+def add_fact(person_id: int, body: FactCreate, session: Session = Depends(get_session)):
+    _get(session, person_id)
+    fact = " ".join(body.fact.split()).rstrip(".")
+    if not fact:
+        raise HTTPException(422, "Say what to remember")
+    topic = body.topic.strip().lower()
+    row = PersonFact(person_id=person_id, topic=topic if topic in FACT_TOPICS else "other", fact=fact,
+                     source="manual")
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+    return row
+
+
+@router.delete("/{person_id}/about/{fact_id}", status_code=204)
+def delete_fact(person_id: int, fact_id: int, session: Session = Depends(get_session)):
+    row = session.get(PersonFact, fact_id)
+    if row is None or row.person_id != person_id:
+        raise HTTPException(404, "No such fact")
+    session.delete(row)
+    session.commit()
+
+
+@router.get("/{person_id}/voice-samples", response_model=list[VoiceSampleRead])
+def list_voice_samples(person_id: int, session: Session = Depends(get_session)):
+    """Their spoken chat answers kept on this box (for recognising voices later). The recordings
+    themselves are never served."""
+    _get(session, person_id)
+    return session.exec(select(VoiceSample).where(VoiceSample.person_id == person_id)
+                        .order_by(col(VoiceSample.id))).all()
+
+
+@router.delete("/{person_id}/voice-samples")
+def delete_voice_samples(person_id: int, session: Session = Depends(get_session)) -> dict:
+    """Delete their kept recordings, files too."""
+    _get(session, person_id)
+    removed = profile_chat.delete_samples(session, person_id)
+    session.commit()
+    return {"removed": removed}

@@ -245,6 +245,32 @@ What the household likes, worked into every choice SARA makes (`app/prefs/`; for
   (`suggestion`: a better-liked or cheaper alternative), "what do I like?", and
   `GET /preferences/summary` (short lines for prompts, kept within `max_chars`).
 
+## Getting to know someone
+
+After "add Raj" (or "get to know me", "get to know Raj"), SARA has a short, casual chat with
+them (`app/profile/chat.py`): one easy question at a time about what they do and their day,
+favourite foods, anything they don't eat, tea or coffee, cooking, hobbies, and things to keep
+stocked. It reacts to each answer and picks the next question from what was said, up to
+`SARA_PROFILE_CHAT_MAX_QUESTIONS` (8), then reads back what it noted.
+
+- What it hears is saved by ordinary commands, so each answer can be undone ("undo"): likes as
+  preferences, diet rules and allergies after a yes, and the rest as facts about the person
+  (`GET/POST /people/{id}/about`, `DELETE /people/{id}/about/{fact_id}`; "Raj plays cricket on
+  Sundays" by voice too). Facts show in `/preferences/summary` ("About Raj: ...").
+- "skip" moves on and "stop" or "that's all" ends it, with no model call. Saying something else
+  ("add bread to the list") ends the chat, and it is done as usual. While a chat is open, what
+  is said counts as that person's answer, whoever is picked on the screen. Nobody answering for
+  `SARA_PROFILE_CHAT_IDLE_SECONDS` (300) drops it.
+- On the screen: `POST /people/{id}/chat` starts it, `GET` shows it, `POST .../chat/answer`
+  takes an answer, `POST .../chat/stop` ends it. A diet rule waits for `POST
+  /voice/{id}/confirm` or `/cancel`, then the chat goes on.
+- Spoken answers are kept on the Jetson in `data/voice-samples/<person>/` (readable by SARA only,
+  never sent anywhere, at most `SARA_VOICE_SAMPLES_MAX`, 20, each), for recognising voices
+  later. `GET/DELETE /people/{id}/voice-samples`; deleting the person deletes them too. Turn it
+  off with `SARA_KEEP_VOICE_SAMPLES=false`, or the chat with `SARA_PROFILE_CHAT=false`.
+- One model call per answer, about 1.1k input tokens (`SARA_PROFILE_CHAT_MODEL`, else the
+  command model).
+
 ## Try grocery photos from the terminal
 
 ```bash

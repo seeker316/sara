@@ -38,6 +38,7 @@ from app.commands.act import (CANCELLED, DONE, EXPIRED, PENDING, Outcome, cancel
                               confirm_command, pending_command, recent_question, stops, undo_last, yes_or_no)
 from app.commands.understand import ActionKind
 from app.commands.understand import display_name, understand
+from app.profile import chat as profile_chat
 from app.prefs.service import open_question
 from app.config import get_settings
 from app.db.models import Person, Product, Store, VoiceCommand
@@ -53,7 +54,7 @@ VOCABULARY_SIZE = 80
 
 
 class ActionInfo(BaseModel):
-    kind: str  # add_stock, use, left, finished, list_add, list_remove, set_*, add_person, ask_*, undo, unclear
+    kind: str  # add_stock, use, ..., note_fact, get_to_know, chat (a getting-to-know answer), undo, unclear
     message: str
     changed: bool  # whether anything changed (stock, the list, routines, people)
     product_id: Optional[int]
@@ -156,10 +157,18 @@ def _switchable(session: Session, registry: ModelRegistry, shops: Optional[ShopR
 def act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str],
            source: str, person: Optional[Person] = None,
            language: Optional[str] = None, shops: Optional[ShopRegistry] = None) -> tuple[Optional[Outcome], int]:
-    """Understand and carry out a command, or answer the question SARA is waiting on. A failing
-    model doesn't lose what was heard: the reply says so instead. Returns the outcome and the
-    command model's latency (0 when no model was needed). `language`: what it was said in, when
-    the speech model knows; the outcome's `language` is what the reply should be said in."""
+    """Understand and carry out a command, or answer the question SARA is waiting on (a yes or no,
+    or a getting-to-know question: app.profile.chat). A failing model doesn't lose what was
+    heard: the reply says so instead. Returns the outcome and the model's latency (0 when no
+    model was needed). `language`: what it was said in, when the speech model knows; the
+    outcome's `language` is what the reply should be said in."""
+    outcome, latency = _act_on(session, registry, text, english, source, person, language, shops)
+    return profile_chat.follow_up(session, outcome), latency
+
+
+def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str], source: str,
+            person: Optional[Person], language: Optional[str],
+            shops: Optional[ShopRegistry]) -> tuple[Optional[Outcome], int]:
     settings = get_settings()
     waiting = pending_command(session, settings.voice_confirm_seconds)
 
@@ -176,6 +185,14 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
             if not answer and (stops(text) or stops(english)):
                 return said_in(cancel_command(session, waiting), language), 0
             return said_in(confirm_command(session, waiting, registry=registry, answer=answer, shops=shops), language), 0
+    chat_ms = 0
+    if waiting is None and settings.profile_chat:
+        chat = profile_chat.open_chat(session)
+        if chat is not None and chat.question:
+            outcome, chat_ms = profile_chat.answer(session, registry, chat, text, english, language, shops=shops)
+            if outcome is not None:
+                return outcome, chat_ms
+            # not an answer but something to do: the chat ended, so do it as usual
     earlier = None if waiting else recent_question(session, settings.voice_confirm_seconds)
     asked = None
     if waiting is None and earlier is None:  # "How did you like the new Colgate?" just now
@@ -190,7 +207,8 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
     except (ProviderError, ExtractionFailedError) as exc:
         log.warning("command not understood: %s", exc)
         return None, 0
-    note_call(session, "command", call)  # saved with the command
+    note_call(session, "command", call)
+    session.commit()  # before a change waiting for a yes rolls back what isn't saved
     actions, language = understood.actions, language or understood.language
     kinds = {a.kind for a in actions}
     if waiting is not None:
@@ -209,7 +227,7 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
     log.info("command model=%s actions=%s language=%s latency_ms=%d status=%s changed=%s", call.model_id,
              [a.kind.value for a in actions], language, call.latency_ms, outcome.command.status,
              outcome.command.changed)
-    return said_in(outcome, language), call.latency_ms
+    return said_in(outcome, language), call.latency_ms + chat_ms
 
 
 def _actions(outcome: Optional[Outcome]) -> list[ActionInfo]:
@@ -252,6 +270,9 @@ async def voice(
             return heard, None, 0
         outcome, latency = act_on(session, registry, heard.text, heard.english, "voice", who, heard.language,
                                   shops=shops)
+        if outcome is not None and outcome.chat_person_id is not None:  # their voice, for recognising it later
+            profile_chat.keep_sample(session, outcome.chat_person_id, outcome.chat_id, audio,
+                                     request.headers.get("content-type"), heard.audio.seconds)
         return heard, outcome, latency
 
     try:
@@ -313,7 +334,8 @@ def _waiting(session: Session, command_id: int) -> VoiceCommand:
 def confirm(command_id: int, session: Session = Depends(get_session),
             registry: ModelRegistry = Depends(get_registry), shops: ShopRegistry = Depends(get_shop_registry)):
     """Yes, for a command waiting for confirmation (the ✓ button). The same as saying "yes"."""
-    outcome = confirm_command(session, _waiting(session, command_id), registry=registry, shops=shops)
+    outcome = profile_chat.follow_up(session, confirm_command(session, _waiting(session, command_id),
+                                                              registry=registry, shops=shops))
     return DecisionResponse(command_id=command_id, status=outcome.command.status, reply=outcome.reply,
                             actions=_actions(outcome),
                             speech_url=speech_url(session, registry, outcome.reply, outcome.command.language))
@@ -327,8 +349,9 @@ def cancel(command_id: int, drop: bool = Query(False, description="Drop it even 
     """No, for a command waiting for confirmation (the ✗ button). The same as saying "no": nothing
     changes, except for an either-or question (no_means was set), where no does that instead."""
     command = _waiting(session, command_id)
-    outcome = (cancel_command(session, command) if drop
-               else confirm_command(session, command, registry=registry, answer=False, shops=shops))
+    outcome = profile_chat.follow_up(session, cancel_command(session, command) if drop
+                                     else confirm_command(session, command, registry=registry, answer=False,
+                                                          shops=shops))
     return DecisionResponse(command_id=command_id, status=outcome.command.status, reply=outcome.reply,
                             actions=_actions(outcome),
                             speech_url=speech_url(session, registry, outcome.reply, outcome.command.language))
