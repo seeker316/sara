@@ -21,6 +21,7 @@ import re
 import wave
 from typing import Any, Optional
 
+from app.ai.rest import retry_after as _retry_after
 from app.speech.base import SpeechEngine, SpeechError
 
 DEFAULT_TIMEOUT = 10
@@ -42,19 +43,7 @@ def _config(voice: str) -> Any:
         voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice))))
 
 
-_RETRY = re.compile(r"retry in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", re.I)
-_RETRY_DELAY = re.compile(r"retryDelay['\"]?\s*:\s*['\"](\d+(?:\.\d+)?)s", re.I)
 _QUOTA = re.compile(r"limit: (\d+), model: ([\w.-]+), description: ([^.]+)")
-
-
-def _retry_after(message: str) -> Optional[float]:
-    """Seconds until Gemini says to try again ("Please retry in 14h29m51.5s", or retryDelay)."""
-    found = _RETRY.search(message)
-    if found and any(found.groups()):
-        hours, minutes, seconds = (float(g) if g else 0.0 for g in found.groups())
-        return hours * 3600 + minutes * 60 + seconds
-    found = _RETRY_DELAY.search(message)
-    return float(found.group(1)) if found else None
 
 
 def _why(voice_id: str, message: str) -> str:

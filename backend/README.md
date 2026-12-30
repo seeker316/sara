@@ -173,6 +173,11 @@ the Jetson as soon as the reply is ready, so it is usually waiting by the time t
   `default`) and the options; `PUT /settings` with `{"voice": "sara-hindi"}` or
   `{"command_model": null}` (back to the .env choice) changes them. By voice: "switch to the
   Hindi voice", "use the fast model for photos". Undo works for both.
+- **Used-up quotas.** When a model's quota runs out (Gemini's free tier: a daily limit per
+  model), SARA doesn't retry or wait: that model rests until the time the provider gives, and its
+  `fallback` in models.yaml is used meanwhile (each Gemini model has its own free quota). With no
+  fallback left, it says so at once. Choosing the model again with `PUT /settings` tries it at
+  once.
 - **In the language spoken.** Spoken (or typed) Hindi and Hinglish get the reply said in Hindi,
   by a voice whose `language` is `hi`: the command model puts the English reply into Devanagari
   first (in the background; the screen keeps the English text). English stays English. If it

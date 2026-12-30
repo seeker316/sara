@@ -152,6 +152,9 @@ def run_structured(provider: Provider, images: list[ImageInput], prompt: str, sc
             attempt_prompt += (f"\nYour previous answer was rejected ({call.errors[-1][:300]}). "
                                "Reply again with valid JSON only.")
         raw = provider.generate(attempt_prompt, images, schema)
+        if provider.spec is not spec:  # a fallback answered (app.ai.registry.FallbackProvider)
+            spec = provider.spec
+            call.model_id, call.provider, call.model = spec.id, spec.provider, spec.model
         call.usage = call.usage + raw.usage
         call.raw_text = raw.text
         call.stop_reasons.append(str(raw.stop_reason))

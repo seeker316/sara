@@ -16,12 +16,28 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
-from app.ai.base import ImageInput, Provider, ProviderError, RawResponse, Usage
+from app.ai.base import ImageInput, Provider, ProviderError, QuotaError, RawResponse, Usage
+from app.ai.rest import duration, retry_after
 
 log = logging.getLogger("sara.ai.gemini")
 
 _OK_FINISH = {"STOP", "FINISH_REASON_UNSPECIFIED", None}
 _RETRY_CODES = {429, 500, 502, 503, 504}
+
+
+SHORT_WAIT = 10  # a 429 asking to wait longer than this isn't retried here
+
+
+def _quota_left(exc: Exception) -> Optional[float]:
+    """Seconds until the quota is back, for a 429 that won't clear within SHORT_WAIT (a daily
+    limit, or a per-minute one with a long wait); None for anything else."""
+    if getattr(exc, "code", None) != 429:
+        return None
+    message = str(exc)
+    wait = retry_after(message)
+    if wait is None and "per day" in message.lower():
+        wait = 3600.0  # a daily limit without a time: look again in an hour
+    return wait if wait is not None and wait > SHORT_WAIT else None
 
 
 class GeminiProvider(Provider):
@@ -44,6 +60,10 @@ class GeminiProvider(Provider):
                     config=types.GenerateContentConfig(**config),
                 )
             except genai_errors.APIError as exc:
+                quota = _quota_left(exc)
+                if quota is not None:  # used up for a while: retrying now only wastes time
+                    raise QuotaError(f"Gemini's quota for '{self.spec.id}' is used up; it can be tried again "
+                                     f"in {duration(quota)}", retry_after=quota) from exc
                 if exc.code not in _RETRY_CODES or last:
                     raise ProviderError(f"Gemini error {exc.code}: {exc.message}") from exc
                 reason = f"error {exc.code}"  # 429 = too many requests (free tier: per-minute limits)

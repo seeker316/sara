@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from app import choices
+from app.ai import rest
 from app.ai.registry import ModelRegistry, UnknownVoiceError, get_registry
 from app.db.models import VoiceCommand
 from app.db.session import get_session
@@ -181,4 +182,7 @@ def put_choices(body: SettingsUpdate, session: Session = Depends(get_session),
     session.commit()
     if changes.get(choices.VOICE):  # choosing a voice tries it at once, even if it was resting
         get_speaker().wake(changes[choices.VOICE])
+    for key, value in changes.items():  # so does choosing a model (e.g. after turning on billing)
+        if key != choices.VOICE and value:
+            rest.wake(value)
     return settings_read(session, registry)

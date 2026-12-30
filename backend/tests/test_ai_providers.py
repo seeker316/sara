@@ -312,3 +312,94 @@ def test_gemini_search_without_schema_when_refused():
     assert fake.calls[1]["config"].response_json_schema is None
     assert "JSON Schema" in fake.calls[1]["contents"][0]
     assert raw.ok and pages == []
+
+
+# ---------- Used-up quotas: rest, and fall back ----------
+
+DAILY = ("You exceeded your current quota.\n* Quota exceeded for metric: generativelanguage.googleapis.com/"
+         "generate_content_free_tier_requests, limit: 20, model: gemini-3.5-flash-lite, description: Generate "
+         "content requests per day limit exceeded on Free Tier.\nPlease retry in 5h12m3.5s.")
+
+
+def _quota_error(message=DAILY):
+    return genai_errors.APIError(429, {"error": {"code": 429, "message": message, "status": "RESOURCE_EXHAUSTED"}})
+
+
+def test_gemini_does_not_wait_out_a_used_up_quota():
+    from app.ai.base import QuotaError
+    fake = _FakeGenai([_quota_error(), _gemini_response()])
+    provider = _no_sleep_gemini(fake)
+    with pytest.raises(QuotaError, match="used up; it can be tried again in 5h12m") as failed:
+        provider.generate("p", [IMG], {})
+    assert len(fake.calls) == 1 and provider.waits == []  # no retries, no waiting
+    assert failed.value.retry_after == 5 * 3600 + 12 * 60 + 3.5
+    # a short per-minute wait is still retried
+    fake = _FakeGenai([_quota_error("Too many requests. Please retry in 3s."), _gemini_response()])
+    provider = _no_sleep_gemini(fake)
+    assert provider.generate("p", [IMG], {}).ok and provider.waits == [2]
+
+
+class _Scripted:
+    """A provider that answers or runs out of quota on demand, counting calls."""
+    used_up: set = set()
+    calls: list = []
+
+    def __init__(self, spec, api_key, http_client=None):
+        self.spec, self.api_key, self.options = spec, api_key, dict(spec.options)
+        self.accepts_audio, self.searches_web = True, False
+
+    def generate(self, prompt, images, schema):
+        from app.ai.base import QuotaError, RawResponse, Usage
+        _Scripted.calls.append(self.spec.id)
+        if self.spec.id in _Scripted.used_up:
+            raise QuotaError(f"{self.spec.id} used up", retry_after=7200)
+        return RawResponse(text='{"answer": "' + self.spec.id + '"}', usage=Usage(10, 2), stop_reason="stop", ok=True)
+
+
+def test_a_model_whose_quota_is_used_up_hands_over_to_its_fallback():
+    from pydantic import BaseModel
+    from app.ai import rest
+    from app.ai.base import QuotaError
+    from app.ai.extract import run_structured
+
+    class Answer(BaseModel):
+        answer: str
+
+    import app.ai.registry as registry_module
+    registry_module.PROVIDERS["fake"] = _Scripted
+    try:
+        config = ModelsConfig(default="lite", models=[
+            ModelSpec(id="lite", provider="fake", model="l", fallback="flash"),
+            ModelSpec(id="flash", provider="fake", model="f", fallback="lite"),
+            ModelSpec(id="solo", provider="fake", model="s"),
+        ])
+        registry = ModelRegistry(config, secrets=lambda name: None)
+        _Scripted.used_up, _Scripted.calls = {"lite"}, []
+        answer, call = run_structured(registry.provider("lite"), [], "p", {"type": "object"}, Answer)
+        assert answer.answer == "flash" and call.model_id == "flash" and _Scripted.calls == ["lite", "flash"]
+        assert 7100 < rest.resting("lite") <= 7200
+        # while it rests, it isn't even tried
+        _Scripted.calls = []
+        run_structured(registry.provider("lite"), [], "p", {"type": "object"}, Answer)
+        assert _Scripted.calls == ["flash"]
+        # both used up: fails at once, saying when
+        _Scripted.used_up = {"lite", "flash"}
+        with pytest.raises(QuotaError, match="No model can answer now"):
+            registry.provider("lite").generate("p", [], {})
+        # a model without a fallback that rests fails without a call
+        rest.rest("solo", 60)
+        _Scripted.calls = []
+        with pytest.raises(QuotaError, match="'solo' rests"):
+            registry.provider("solo").generate("p", [], {})
+        assert _Scripted.calls == []
+        # its rest over (or woken), it's tried again
+        rest.wake("lite")
+        _Scripted.used_up = set()
+        assert registry.provider("lite").generate("p", [], {}).text == '{"answer": "lite"}'
+    finally:
+        registry_module.PROVIDERS.pop("fake", None)
+
+
+def test_a_fallback_must_be_in_the_list():
+    with pytest.raises(ValueError, match="Fallback models not in the list"):
+        ModelsConfig(default="a", models=[ModelSpec(id="a", provider="gemini", model="m", fallback="nope")])

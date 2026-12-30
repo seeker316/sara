@@ -59,3 +59,12 @@ def toothpaste(client):
     })
     assert response.status_code == 201, response.text
     return response.json()
+
+
+@pytest.fixture(autouse=True)
+def no_resting_models():
+    """Models resting after a used-up quota (app.ai.rest) are remembered in memory: start clean."""
+    from app.ai import rest
+    rest.clear()
+    yield
+    rest.clear()
