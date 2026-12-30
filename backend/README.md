@@ -227,8 +227,11 @@ What the household likes, worked into every choice SARA makes (`app/prefs/`; for
   be confirmed safe is picked only when no safe one can be had, with "check the label". Products
   are checked from Open Food Facts labels, then the name, then a model (`SARA_TRAIT_MODEL`, else
   the command model; at most `look_up_traits` products per plan, answers kept 180 days).
-- **Qualities** ("low sugar biscuits", "prefer organic") and **how to spend** per category
-  ("cheapest detergent, best coffee": cheapest, balanced or best).
+- **Qualities** ("low sugar biscuits", "no palm oil") choose, not just nudge: only products known
+  to have a wanted one compete (all of them when none does, and SARA says so); ones known to have
+  an avoided one are left out while another is there. **How to spend** per kind of thing
+  ("cheapest detergent, best coffee"): with best, the liked or best-rated option up to
+  `best_max_times` (2) the cheapest. A kind matches a category or words in the product's name.
 - **Learned** (never blocks, fades away over `SARA_LEARNED_HALF_LIFE_DAYS`, 120): a brand bought
   again and again is liked a little; one tried once and then replaced is "not keen"; swapping
   the planner's pick (`PUT /shops/{id}/choices`) counts too. "A is better than B" makes B count

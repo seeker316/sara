@@ -10,14 +10,15 @@ Everything here can also be done by voice. Changes made by voice can be undone w
 |---|---|---|
 | Likes and dislikes | "Raj doesn't like Harvest Gold", "the new toothpaste is better than the old one" | A like wins over a slightly cheaper product. A dislike makes it count dearer. A hate leaves it out. |
 | Diet rules and allergies | "Raj is vegetarian", "I'm allergic to peanuts" | A product that breaks the rule is never picked. |
-| Qualities | "low-sugar biscuits", "prefer organic" | A product with the quality counts a little cheaper. |
-| Budget style per category | "cheapest detergent", "best coffee" | Changes how much a like or a good rating is worth. |
+| Qualities | "low-sugar biscuits", "prefer organic", "no palm oil" | Only products known to have a wanted quality compete, even when they cost more. SARA says what it skipped ("I skipped Parle-G Biscuits (₹15 less): not known to be low sugar"). If none has it, everything competes and SARA says it couldn't find one. Products known to have an avoided quality are left out while another is available. |
+| Budget style per kind of thing | "cheapest detergent", "best coffee" | **best:** the one you like, else the best-rated, up to twice the cheapest price. **cheapest:** likes count for little. **balanced** (the default): price, likes and ratings weighed together. |
 | Learned by SARA | brands bought again and again, a brand tried once and then dropped, picks you swapped | Like a mild like or dislike. Never blocks anything. |
 
 A few rules decide how these combine:
 
 - **Shared items:** everyone's opinions are added up, so SARA picks what suits the whole home best. Only a hate or a diet rule leaves a product out.
 - **Items for one person:** their dislike is enough to leave a product out.
+- **Kinds of things:** a quality or budget style is said for a kind ("biscuits", "coffee") or a whole category ("snacks"). A kind matches products whose name has the word ("coffee" matches "Bru Instant Coffee") or whose category is it.
 - **Allergies:** SARA picks a product it can't confirm is safe only when no safe one is available. It then adds the note "check the label: couldn't confirm it has no peanuts (Raj)".
 - **Age:** old opinions slowly count for less. Saying something again refreshes it.
 
@@ -62,17 +63,17 @@ Show these clearly. They matter more than likes.
 
 | Call | What it does |
 |---|---|
-| `GET /preferences/qualities`, `POST`, `DELETE /preferences/qualities/{id}` | Qualities. The body is `{"quality": "low sugar", "want": 1, "category": "snacks"}`; `want: -1` means avoid it. |
-| `GET /preferences/styles`, `PUT /preferences/styles`, `DELETE /preferences/styles/{id}` | Budget styles. The body is `{"category": "beverages", "style": "best"}`; `style` is `cheapest`, `balanced` (the default) or `best`. |
+| `GET /preferences/qualities`, `POST`, `DELETE /preferences/qualities/{id}` | Qualities. The body is `{"quality": "low sugar", "want": 1, "category": "biscuits"}`; `want: -1` means avoid it. |
+| `GET /preferences/styles`, `PUT /preferences/styles`, `DELETE /preferences/styles/{id}` | Budget styles. The body is `{"category": "coffee", "style": "best"}`; `style` is `cheapest`, `balanced` (the default) or `best`. |
 
-`category` takes one of SARA's categories, the same list used for products.
+`category` is a kind of thing ("coffee", "biscuits") or one of SARA's product categories ("snacks"). A kind matches products with that word in their name.
 
 ### 4. "How did you like it?" cards
 
 When someone finishes the first pack of something they tried instead of their usual brand, SARA asks once how it was:
 
 - **By voice:** SARA adds the question to its reply, for example "Marked Colgate Toothpaste as finished. How did you like the new Colgate Toothpaste?". The next thing said ("too minty") is taken as the answer.
-- **On the screen:** when the pack is finished with a tap (`POST /inventory/lots/{id}/finish`), the question waits for you.
+- **On the screen:** when the pack is emptied with a tap, the question waits for you. That works with "Finished" (`POST /inventory/lots/{id}/finish`) and with "−" down to zero (`POST /inventory/products/{id}/use`). The `/use` answer has `question` set, so you can show the card straight away; otherwise it is `null`.
 
 | Call | What it does |
 |---|---|

@@ -60,7 +60,7 @@ def preference_lines(session: Session, person_id: Optional[int] = None, *, max_c
         if mine and sign != 1:
             lines.append(f"{name}: " + "; ".join(rule_text(r) + (" (strict)" if r.strict and not r.rule.startswith("avoid:")
                                                                   else "") for r in mine) + ".")
-        parts = []
+        parts, nobody = [], []
         for pref in (p for p in prefs if p.person_id == pid):
             if sign is not None and (pref.liking > 0) != (sign > 0):
                 continue
@@ -68,16 +68,22 @@ def preference_lines(session: Session, person_id: Optional[int] = None, *, max_c
             verb = LIKINGS[pref.liking]
             verb = _YOU_VERBS[verb] if you else verb
             old = _product_name(session, pref.replaces_product_id) or pref.replaces_brand
+            note = f" ({pref.note})" if pref.note else ""
             if old and pref.liking > 0:
                 text = f"{'prefer' if you else 'prefers'} {about} over {old} ({pref.created_at:%b %Y})"
+            elif pid is None and pref.liking == -1:
+                nobody.append(f"{about}{note}")  # "nobody here likes", not "everyone doesn't like"
+                continue
             else:
-                text = f"{verb} {about}" + (f" ({pref.note})" if pref.note else "")
+                text = f"{verb} {about}{note}"
             parts.append(text)
         if parts:
             lines.append(f"{'Everyone' if pid is None else name} " + "; ".join(parts) + ".")
+        if nobody:
+            lines.append("Nobody here likes " + "; ".join(nobody) + ".")
         wants = [q for q in qualities if q.person_id == pid and (sign is None or (q.want > 0) == (sign > 0))]
         if wants:
-            look, avoid = ("look for", "avoid") if you or pid is None else ("looks for", "avoids")
+            look, avoid = ("look for", "avoid") if you else ("looks for", "avoids")
             lines.append(f"{'Everyone' if pid is None else name} " + "; ".join(
                 f"{look if q.want > 0 else avoid} {q.quality}" + (f" ({q.category})" if q.category else "")
                 for q in wants) + ".")
@@ -90,7 +96,7 @@ def preference_lines(session: Session, person_id: Optional[int] = None, *, max_c
             about = item.brand or _product_name(session, item.product_id) or "it"
             where = f" ({item.category})" if item.category else ""
             if item.kind == "bought":
-                lines.append(f"{name} usually {'buy' if you or pid is None else 'buys'} {about}{where}.")
+                lines.append(f"{name} usually {'buy' if you else 'buys'} {about}{where}.")
             elif item.kind == "switched":
                 lines.append(f"{name} tried {about}{where} once and went for other brands since.")
     kept, size = [], 0

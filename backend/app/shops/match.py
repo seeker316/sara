@@ -52,6 +52,7 @@ class Candidate:
     extra_words: int
     sure: bool  # the amount could be worked out, and every word matched
     chosen_before: bool = False
+    missing_word: Optional[str] = None  # a word of the name it lacks (a close match, not the same)
 
 
 def candidates(offers: list[Offer], product: Optional[Product], text: str, needed: Optional[float],
@@ -59,11 +60,20 @@ def candidates(offers: list[Offer], product: Optional[Product], text: str, neede
     """The app's products that fit, best first."""
     name_words = words(product.name if product else text)
     brand_words = words(product.brand) if product and product.brand else []
-    found = []
-    for offer in offers:
+
+    def missing(offer: Offer) -> list[str]:
         offer_words = words(offer.name) + words(offer.brand)
-        if not name_words or not all(any(_close(w, o) for o in offer_words) for w in name_words):
-            continue
+        return [w for w in name_words if not any(_close(w, o) for o in offer_words)]
+
+    # every word of the name; failing that, all but one describing word ("instant noodles" finds
+    # "Maggi Masala Noodles"), never the last word, which says what it is
+    fits = [o for o in offers if name_words and not missing(o)]
+    loose = not fits and len(name_words) >= 2
+    if loose:
+        fits = [o for o in offers if len(missing(o)) == 1 and missing(o)[0] != name_words[-1]]
+    found = []
+    for offer in fits:
+        offer_words = words(offer.name) + words(offer.brand)
         same_brand = not brand_words or all(any(_close(w, o) for o in offer_words) for w in brand_words)
         known = name_words + brand_words + words(offer.brand)  # another brand's name is not "extra"
         extra = len([o for o in words(offer.name) if not any(_close(o, w) for w in known) and o not in _SKIP])
@@ -76,7 +86,8 @@ def candidates(offers: list[Offer], product: Optional[Product], text: str, neede
         found.append(Candidate(offer=offer, packs=packs, cost=round(offer.price * packs, 2),
                                per_unit=offer.price / per_pack if per_pack else None, same_brand=same_brand,
                                extra_words=extra, sure=per_pack is not None or needed is None,
-                               chosen_before=choice is not None and choice.offer_key == offer.key))
+                               chosen_before=choice is not None and choice.offer_key == offer.key,
+                               missing_word=missing(offer)[0] if loose else None))
     return sorted(found, key=lambda c: (not c.chosen_before, not c.same_brand, c.extra_words,
                                         c.per_unit if c.per_unit is not None else float("inf"), c.cost))
 

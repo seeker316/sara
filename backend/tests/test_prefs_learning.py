@@ -208,6 +208,26 @@ def test_how_did_you_like_it(api, voice):
     assert api.get("/preferences/questions").json() == []
 
 
+def test_minus_down_to_zero_asks_too(api):
+    """The Pi's "−" button uses /use: emptying the first pack of something new asks, like finish."""
+    pepsodent = product(api, "Toothpaste", brand="Pepsodent", package_size="150 g", category="personal care")
+    colgate = product(api, "Toothpaste", brand="Colgate", package_size="150 g", category="personal care")
+    for product_id, days in ((pepsodent, 60), (colgate, 30)):
+        api.post("/inventory/lots", json={"product_id": product_id, "amount": 150, "unit": "g",
+                                          "purchased_at": days_ago(days)})
+    some = api.post(f"/inventory/products/{colgate}/use", json={"amount": 100, "unit": "g"}).json()
+    assert some["question"] is None and api.get("/preferences/questions").json() == []
+    rest = api.post(f"/inventory/products/{colgate}/use", json={"amount": 50, "unit": "g"})
+    assert rest.status_code == 200, rest.text
+    assert rest.json()["question"] == "How did you like the new Colgate Toothpaste?"
+    assert [q["question"] for q in api.get("/preferences/questions").json()] == [
+        "How did you like the new Colgate Toothpaste?"]
+    # asked once only, even after more is bought and finished
+    api.post("/inventory/lots", json={"product_id": colgate, "amount": 150, "unit": "g"})
+    again = api.post(f"/inventory/products/{colgate}/use", json={"amount": 150, "unit": "g"}).json()
+    assert again["question"] is None and len(api.get("/preferences/questions").json()) == 1
+
+
 def test_why_by_voice_and_summary(api, voice):
     from app.main import app
     raj = person(api, "Raj")

@@ -221,7 +221,7 @@ def test_split_only_when_fees_allow(api):
     assert [g["place"] for g in result["groups"]] == ["Zepto"]
     assert result["total"] == 310 and result["fees_total"] == 0
     assert result["saving"] == 0 and result["alternatives"][0]["label"] == "Everything on Zepto"
-    assert "Cheapest way: order Amul Milk and Aashirvaad Atta on Zepto, ₹310, free delivery." in result["summary"]
+    assert "Cheapest way: order Amul Taaza Milk and Aashirvaad Atta on Zepto, ₹310, free delivery." in result["summary"]
 
 
 def test_split_when_it_pays(api):
@@ -274,7 +274,7 @@ def test_substitutes_preferences_and_ratings(api):
     result = plan(api)
     picked = result["groups"][0]["items"][0]
     assert (picked["name"], picked["substitute"]) == ("Harvest Gold Brown Bread", True)
-    assert "For Britannia Brown Bread I picked Harvest Gold Brown Bread." in result["summary"]
+    assert "I went for Harvest Gold Brown Bread instead of Britannia Brown Bread." in result["summary"]
 
     # someone at home doesn't like that brand: never bought for everyone
     raj = api.post("/people", json={"name": "Raj"}).json()["id"]
@@ -398,7 +398,7 @@ def test_cheapest_way_by_voice(api, voice):
     groceries(api)
     two_apps(app)
     body = say(api, voice, {"kind": "plan_shopping"}, text="what's the cheapest way to buy the list?")
-    assert body["reply"].startswith("Cheapest way: order Amul Milk and Aashirvaad Atta on Zepto, ₹310")
+    assert body["reply"].startswith("Cheapest way: order Amul Taaza Milk and Aashirvaad Atta on Zepto, ₹310")
     assert body["pending"] is False
     assert "zepto: Zepto (used for prices)" in voice.prompts[-1]
 

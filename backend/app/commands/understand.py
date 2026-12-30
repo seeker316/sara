@@ -88,8 +88,9 @@ class Action(BaseModel):
     @field_validator("category")
     @classmethod
     def _known_category(cls, value: Optional[str]) -> Optional[str]:
-        value = (value or "").strip().lower()
-        return value if value in CATEGORIES else None
+        # one of CATEGORIES for a new product (act.py checks); for tastes also a kind of thing ("coffee")
+        value = " ".join((value or "").lower().split())[:40]
+        return value or None
 
     @field_validator("use_for")
     @classmethod

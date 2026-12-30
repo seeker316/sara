@@ -55,6 +55,8 @@ class Opinion:
     quality: float = 0.0  # + has qualities wanted, - has qualities avoided (count)
     style: str = "balanced"
     why: list[str] = field(default_factory=list)  # "Raj doesn't like Harvest Gold (too dry)"
+    # each quality that applies: (quality, want +1/-1, yes/no/unknown, the kind it was said for or None)
+    wants: list[tuple[str, int, str, Optional[str]]] = field(default_factory=list)
 
     @property
     def liking(self) -> Optional[float]:
@@ -130,15 +132,24 @@ def _level(tastes: Tastes, *, target_product: Optional[int], target_brand: Optio
         if (brand and target_brand.lower() == brand.lower()) or (words(target_brand) and words(target_brand) <= said):
             return 1
         return None
-    if target_category and category and target_category.lower() == category.lower():
-        return 2
+    if target_category and kind_fits(target_category, category, said):
+        return 2  # the category, or a kind of thing named in it ("coffee")
     return None
 
 
-def _style(tastes: Tastes, for_id: Optional[int], category: Optional[str]) -> str:
-    if not category:
-        return "balanced"
-    found = [s for s in tastes.styles if s.category.lower() == category.lower()]
+def kind_fits(kind: Optional[str], category: Optional[str], said: set[str]) -> bool:
+    """Whether a kind of thing named in a budget style or quality ("coffee", "biscuits",
+    "snacks") covers a product: its category, or every word of the kind in its name."""
+    if not kind:
+        return True
+    if category and kind.lower() == category.lower():
+        return True
+    kind_words = words(kind)
+    return bool(kind_words) and kind_words <= said
+
+
+def _style(tastes: Tastes, for_id: Optional[int], category: Optional[str], said: set[str]) -> str:
+    found = [s for s in tastes.styles if kind_fits(s.category, category, said)]
     for person in ([for_id] if for_id is not None else []) + [None]:
         mine = [s for s in found if s.person_id == person]
         if mine:
@@ -154,7 +165,7 @@ def taste(tastes: Tastes, for_id: Optional[int] = None, *, product: Optional[Pro
     category = category or (product.category if product else None)
     said = words(name) | words(product.name if product else None) | words(brand)
     voices = tastes.voices(for_id)
-    opinion = Opinion(style=_style(tastes, for_id, category))
+    opinion = Opinion(style=_style(tastes, for_id, category, said))
     match = dict(product=product, brand=brand, said=said, category=category)
     any_said = False
     for voice in voices:
@@ -178,8 +189,9 @@ def taste(tastes: Tastes, for_id: Optional[int] = None, *, product: Optional[Pro
             any_said = True
         for level in (0, 1, 2):
             for pref, _ in levels[level]:
-                text = (f"{tastes.who(voice)} {LIKINGS.get(pref.liking, 'rated')} {_about(tastes, pref)}"
-                        + (f" ({pref.note})" if pref.note else ""))
+                said_by = ("Nobody here likes" if voice is None and pref.liking == -1
+                           else f"{tastes.who(voice)} {LIKINGS.get(pref.liking, 'rated')}")
+                text = f"{said_by} {_about(tastes, pref)}" + (f" ({pref.note})" if pref.note else "")
                 opinion.why.append(text)
                 if pref.liking < 0 and level < 2 and (for_id is not None or voice is None or pref.liking <= -2):
                     opinion.blocked = True
@@ -201,15 +213,15 @@ def taste(tastes: Tastes, for_id: Optional[int] = None, *, product: Optional[Pro
         opinion.score += value
     opinion.learned = bool(opinion.score) and not any_said
     if rules:
-        _check_rules(tastes, opinion, voices, product, brand, name, category)
+        _check_rules(tastes, opinion, voices, product, brand, name, category, said)
     return opinion
 
 
 def _check_rules(tastes: Tastes, opinion: Opinion, voices: list[Optional[int]], product: Optional[Product],
-                 brand: Optional[str], name: Optional[str], category: Optional[str]) -> None:
+                 brand: Optional[str], name: Optional[str], category: Optional[str], said: set[str]) -> None:
     rules = [r for r in tastes.rules if r.person_id in voices] if (category or "").lower() not in NON_FOOD else []
     qualities = [q for q in tastes.qualities if q.person_id in voices
-                 and (not q.category or not category or q.category.lower() == category.lower())]
+                 and (not q.category or not category or kind_fits(q.category, category, said))]
     if not rules and not qualities:
         return
     wanted = [rule_trait(r.rule)[0] for r in rules] + [q.quality for q in qualities]
@@ -226,6 +238,7 @@ def _check_rules(tastes: Tastes, opinion: Opinion, voices: list[Optional[int]], 
                 if not rule.rule.startswith("avoid:") else \
                 f"check the label: couldn't confirm it has no {rule.rule.split(':', 1)[1]} ({who})"
     for quality in qualities:
+        opinion.wants.append((quality.quality, quality.want, found.get(quality.quality, UNKNOWN), quality.category))
         if found.get(quality.quality) == YES:
             opinion.quality += quality.want
             opinion.why.append(f"{quality.quality}" if quality.want > 0 else f"{quality.quality} (avoided)")

@@ -29,6 +29,7 @@ from sqlalchemy import func
 from sqlmodel import Session, SQLModel, col, select
 
 from app import choices
+from app.ai.schema import CATEGORIES
 from app.commands.understand import Action, ActionKind, display_name
 from app.config import get_settings
 from app.db.models import (BaseUnit, CategoryStyle, DietRule, Person, Preference, Product, QualityWant, Routine,
@@ -416,7 +417,8 @@ def _add_stock(session: Session, action: Action, changes: Changes) -> Done:
         owner = None if created else _owner_for_new(session, action, product, changes)
     if created:
         quantity, base = _new_amount(action, pack)
-        product = Product(name=_cap(action.name), brand=action.brand, category=action.category, base_unit=base,
+        category = action.category if action.category in CATEGORIES else None
+        product = Product(name=_cap(action.name), brand=action.brand, category=category, base_unit=base,
                           package_size=pack[0] if pack and pack[1] == base else None)
         session.add(product)
         session.flush()
@@ -1051,7 +1053,12 @@ def _set_app(session: Session, action: Action, changes: Changes) -> Done:
 
 
 def _subject(session: Session, action: Action, changes: Changes) -> Optional[Person]:
-    return _person(session, action.person, changes) if action.person else None
+    """Whose taste it is. "me" from an unknown speaker (the shared screen) means the home."""
+    if not action.person:
+        return None
+    if action.person.strip().lower() in _ME and changes.speaker_id is None:
+        return None
+    return _person(session, action.person, changes)
 
 
 def _who_words(person: Optional[Person], changes: Changes) -> tuple[str, bool]:
@@ -1124,6 +1131,8 @@ def _like(session: Session, action: Action, changes: Changes) -> Done:
     verb = LIKINGS[action.liking]
     if you:
         verb = {"hates": "hate", "doesn't like": "don't like", "likes": "like", "loves": "love"}[verb]
+    elif person is None and action.liking == -1:
+        who, verb = "nobody here", "likes"  # not "everyone doesn't like"
     about = display_name(product) if product else (brand or category)
     note = f" ({pref.note})" if pref.note else ""
     over = ""
@@ -1282,7 +1291,9 @@ def _ask_prefs(session: Session, action: Action, changes: Changes) -> Done:
 
 def _ask_why(session: Session, action: Action, changes: Changes) -> Done:
     from app.shops.plan import why
-    return Done(action.kind.value, why(session, f"{action.brand or ''} {action.name or ''}".strip()))
+    speaker = session.get(Person, changes.speaker_id) if changes.speaker_id is not None else None
+    return Done(action.kind.value, why(session, f"{action.brand or ''} {action.name or ''}".strip(),
+                                       speaker.name if speaker else None))
 
 
 def _nothing_waiting(session: Session, action: Action, changes: Changes) -> Done:

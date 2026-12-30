@@ -64,6 +64,9 @@ class PlannerConfig(BaseModel):
     # A product that is new to you counts this much dearer than its price when choosing
     # (0.05 = 5%), so a known one wins unless the new one is clearly cheaper.
     unfamiliar_markup: float = 0.05
+    # With the "best" style for a kind of thing: the best-rated option (or the one you like) up to
+    # this many times the cheapest one's price.
+    best_max_times: float = 2.0
     # Products rated below this (stars out of 5, with at least min_ratings ratings) are left out.
     min_rating: float = 3.5
     min_ratings: int = 20

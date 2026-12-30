@@ -167,6 +167,74 @@ def test_wanted_quality_wins(api):
     assert item["name"] == "Britannia Sugar Free Biscuits" and "low sugar" in item["notes"]
 
 
+def test_wanted_and_avoided_qualities_choose(api):
+    """A quality said for a kind of thing is a filter, not a nudge: even at a much higher price."""
+    from app.db.models import ProductTrait
+    from app.db.session import get_engine
+    from app.main import app
+    from app.reviews.service import review_key
+    biscuits = product(api, "Biscuits", brand="Parle-G", package_size="250 g", category="snacks")
+    api.post("/shopping", json={"product_id": biscuits, "name": "Biscuits"})
+    parle = offer("zepto", "Parle-G Biscuits", 25, "250 g", key="parle", brand="Parle-G")
+    nutri = offer("zepto", "Britannia NutriChoice Sugar Free Biscuits", 40, "250 g", key="nutri", brand="Britannia")
+    use_shops(app, [(FakeApp("zepto", "Zepto", [parle, nutri]), {}, True)])
+    wanted = api.post("/preferences/qualities", json={"quality": "low sugar", "category": "biscuits"}).json()
+
+    result = plan(api, look_up_traits=0, refresh=True)
+    assert result["groups"][0]["items"][0]["name"] == "Britannia NutriChoice Sugar Free Biscuits"
+    assert "I skipped Parle-G Biscuits (₹15 less): not known to be low sugar." in result["summary"]
+    left_out = api.get("/shops/plan/last").json()["items"][0]["left_out"]
+    assert left_out == [{"name": "Parle-G Biscuits", "place": "Zepto", "why": "not known to be low sugar"}]
+
+    # none has it: everything competes, and SARA says so
+    use_shops(app, [(FakeApp("zepto", "Zepto", [parle]), {}, True)])
+    result = plan(api, look_up_traits=0, refresh=True)
+    assert "I couldn't find low sugar biscuits, so I got Parle-G Biscuits." in result["summary"]
+
+    # avoided: those known to have it are left out while another is there
+    api.delete(f"/preferences/qualities/{wanted['id']}")
+    api.post("/preferences/qualities", json={"quality": "palm oil", "want": -1, "category": "biscuits"})
+    with Session(get_engine()) as session:
+        session.add(ProductTrait(key=review_key("Parle-G", "Parle-G Biscuits"), trait="palm oil", value="yes",
+                                 source="test"))
+        session.commit()
+    use_shops(app, [(FakeApp("zepto", "Zepto", [parle, nutri]), {}, True)])
+    result = plan(api, look_up_traits=0, refresh=True)
+    assert result["groups"][0]["items"][0]["name"] == "Britannia NutriChoice Sugar Free Biscuits"
+    assert "I skipped Parle-G Biscuits (₹15 less): has palm oil, which is avoided." in result["summary"]
+
+
+def test_best_style_picks_the_best_rated(api):
+    from app.main import app
+    coffee = product(api, "Coffee", brand="Nescafe", package_size="100 g", category="beverages")
+    api.post("/shopping", json={"product_id": coffee, "name": "Coffee"})
+
+    def coffees(davidoff_price):
+        return [offer("zepto", "Bru Instant Coffee", 250, "100 g", key="bru", brand="Bru", rating=4.0,
+                      rating_count=9000),
+                offer("zepto", "Nescafe Classic Instant Coffee", 320, "100 g", key="nes", brand="Nescafe", rating=4.3,
+                      rating_count=21000),
+                offer("zepto", "Davidoff Rich Aroma Coffee", davidoff_price, "100 g", key="dav", brand="Davidoff",
+                      rating=4.6, rating_count=5000)]
+
+    use_shops(app, [(FakeApp("zepto", "Zepto", coffees(480)), {}, True)])
+    assert plan(api, look_up_traits=0, refresh=True)["groups"][0]["items"][0]["name"] == "Bru Instant Coffee"  # balanced
+    assert api.put("/preferences/styles", json={"category": "coffee", "style": "best"}).status_code == 200
+    result = plan(api, look_up_traits=0, refresh=True)
+    assert result["groups"][0]["items"][0]["name"] == "Davidoff Rich Aroma Coffee"
+    assert ("I skipped Bru Instant Coffee (₹230 less): rated 4.0, Davidoff Rich Aroma Coffee 4.6, and you want "
+            "the best.") in result["summary"]
+
+    # more than twice the cheapest: the best-rated one below that
+    use_shops(app, [(FakeApp("zepto", "Zepto", coffees(600)), {}, True)])
+    assert plan(api, look_up_traits=0, refresh=True)["groups"][0]["items"][0]["name"] == "Nescafe Classic Instant Coffee"
+
+    # your own liking comes first
+    api.post("/preferences", json={"brand": "Bru", "liking": 1})
+    use_shops(app, [(FakeApp("zepto", "Zepto", coffees(480)), {}, True)])
+    assert plan(api, look_up_traits=0, refresh=True)["groups"][0]["items"][0]["name"] == "Bru Instant Coffee"
+
+
 # ---------- by voice ----------
 
 def say(client, action, person=None, text="something") -> dict:

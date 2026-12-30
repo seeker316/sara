@@ -167,6 +167,9 @@ class UseResultRead(BaseModel):
     used_display: str
     short: float = Field(description="Asked for but not in stock (the count may have been low)")
     lots: list[LotRead]
+    question: Optional[str] = Field(None, description="When this finished the first pack of something new: "
+                                    "\"How did you like the new Colgate Toothpaste?\" (it also waits in "
+                                    "GET /preferences/questions)")
 
 
 class ExpiringLot(BaseModel):

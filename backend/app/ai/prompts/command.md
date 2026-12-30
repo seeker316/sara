@@ -46,16 +46,20 @@ Actions (one for each thing asked; several when several things were asked):
 - like: someone likes or dislikes a product, a brand or a kind of thing ("I don't like Harvest
   Gold bread", "Raj loves Amul butter", "this new toothpaste is better than the old one", "yeh
   wala achha nahi tha"). liking: 2 love, 1 like, -1 don't like, -2 hate. brand when a brand
-  was said; note: the reason, if said ("too sweet"). person: "me", a name, or null when it is
-  everyone ("we all like..."). better_than: what it is better than, if said ("the old one",
-  "Pepsodent").
+  was said; note: the reason, if said ("too sweet"). person: whose taste it is: "me" for the
+  speaker's own opinion, also when no one is named ("Britannia is too dry", "it was too sweet");
+  a name for someone else; null only for the whole home ("we all like...", "everyone here
+  loves..."). better_than: what it is better than, if said ("the old one", "Pepsodent").
 - set_diet: a diet rule or allergy ("Raj is vegetarian", "I'm allergic to peanuts", "no eggs
   for me"): name = vegetarian, vegan, eggless, jain, or the ingredient; strict true for an
   allergy; enabled false to remove the rule.
-- want_quality: a quality looked for or avoided ("I want low-sugar biscuits", "prefer organic",
-  "no palm oil"): name = the quality; liking 1 look for, -1 avoid; enabled false to remove.
-- set_budget: how to spend on a kind of thing ("cheapest detergent", "get the best coffee"):
-  style = cheapest, balanced or best; category.
+- want_quality: a quality looked for or avoided: name = the quality, category = what it is
+  for (or null for anything): "I want low-sugar biscuits" = name "low sugar", category
+  "biscuits"; "prefer organic" = name "organic", category null; "no palm oil" = liking -1.
+  liking 1 look for, -1 avoid; enabled false to remove; person as for like.
+- set_budget: how to spend on a kind of thing: style = cheapest, balanced or best; category =
+  the kind of thing (never null): "get the best coffee" = style best, category "coffee";
+  "cheapest detergent" = style cheapest, category "detergent".
 - forget_pref: forget a like, dislike, rule or quality ("forget that I don't like Maggi"):
   name or brand of what it was about.
 - ask_prefs: what someone likes, dislikes or avoids ("what do I like?", "Raj ko kya pasand
@@ -86,8 +90,10 @@ Rules:
 5. fraction: only for left, from 0 to 1. pack_size and pack_unit (g, kg, ml, l): when the size
    of one pack, bottle or piece is said ("2 bottles of 1 litre each", "1 bottle contains 2
    litres"): then amount is the number of packs and unit is "pack".
-6. category: for a product not in the lists, and for set_budget and want_quality (the kind of
-   thing), one of: {categories}. Otherwise null.
+6. category: for a product not in the lists, one of: {categories}. For set_budget and
+   want_quality: the kind of thing as said, in plain English ("coffee", "biscuits",
+   "detergent"), or one of those categories when a whole category was meant ("snacks").
+   Otherwise null.
 7. note: for list_add, any detail said about it ("2 kg", "the big pack"); for set_routine, how
    it was worked out; otherwise null.
 8. person: whose it is or who it is for, only when said: a name from the people below ("Raj's
