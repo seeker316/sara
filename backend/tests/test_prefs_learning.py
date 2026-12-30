@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from helpers import FakeApp, FakeSource, ScriptedProvider, act, offer, use_fakes, use_shops
+from helpers import FakeApp, FakeSource, ScriptedProvider, act, offer, use_fakes, use_shops, full
 
 ZEPTO_FEES = {"delivery_fee": 35, "free_delivery_from": 199}
 
@@ -38,7 +38,7 @@ def to_buy(client, product_id, name, for_id=None) -> int:
 
 
 def person(client, name) -> int:
-    return client.post("/people", json={"name": name}).json()["id"]
+    return client.post("/people", json={"name": full(name)}).json()["id"]
 
 
 def like(client, **body) -> dict:
@@ -175,7 +175,7 @@ def test_better_than_and_budget_styles(api):
 def test_how_did_you_like_it(api, voice):
     pepsodent = product(api, "Toothpaste", brand="Pepsodent", package_size="150 g", category="personal care")
     colgate = product(api, "Toothpaste", brand="Colgate", package_size="150 g", category="personal care")
-    api.post("/people", json={"name": "Raj"})
+    api.post("/people", json={"name": "Raj Sharma"})
     for product_id, days in ((pepsodent, 60), (colgate, 30)):
         lot = api.post("/inventory/lots", json={"product_id": product_id, "amount": 150, "unit": "g",
                                                 "purchased_at": days_ago(days)})

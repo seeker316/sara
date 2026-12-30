@@ -22,6 +22,7 @@ from sqlmodel import Session, col, or_, select
 
 from app.db.models import BaseUnit, Person, Product, Routine, ShoppingItem, StockLot, as_utc, utcnow
 from app.inventory.units import format_quantity
+from app.people import called
 
 HISTORY_DAYS = 120  # lots finished longer ago than this don't teach the rate
 RECENT_OUT_DAYS = 30  # a product that ran out within this long still shows as "out"
@@ -110,7 +111,7 @@ def forecast(session: Session, *, now: Optional[datetime] = None, product_ids: O
     routines = list(session.exec(routine_query).all())
     products = {p.id: p for p in session.exec(select(Product).where(col(Product.id).in_(
         {lot.product_id for lot in lots} | {r.product_id for r in routines}))).all()}
-    people = {p.id: p.name for p in session.exec(select(Person)).all()}
+    people = {p.id: called(p) for p in session.exec(select(Person)).all()}
     listed = set(session.exec(select(ShoppingItem.product_id).where(
         col(ShoppingItem.done_at).is_(None), col(ShoppingItem.product_id).is_not(None))).all())
 

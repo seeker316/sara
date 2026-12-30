@@ -14,6 +14,14 @@ class ProviderError(RuntimeError):
     """The provider could not be reached or rejected the request."""
 
 
+class QuotaError(ProviderError):
+    """The model's quota is used up; `retry_after`: seconds until it's worth trying again."""
+
+    def __init__(self, message: str, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class MissingKeyError(ProviderError):
     """The model needs an API key that isn't configured."""
 

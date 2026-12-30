@@ -99,6 +99,31 @@ class Settings(BaseSettings):
     # recognising who is speaking later; at most this many per person.
     keep_voice_samples: bool = True
     voice_samples_max: int = 20
+    # SARA's personality (app.persona): every reply said her way, with her own mood and a bond
+    # with each person that grows with how they treat her. Off: plain replies. One more model
+    # call per reply (empty = the command model); slower than this many seconds: the plain reply.
+    personality: bool = True
+    personality_model: Optional[str] = None
+    personality_timeout: float = 5
+    personality_history: int = 3  # earlier exchanges with the same person she sees
+    personality_talk_timeout: float = 8  # chat and questions: nothing plain to say instead, so wait longer
+    # Free lookups for questions (app.lookup): the weather (Open-Meteo) and facts (Wikipedia)
+    lookups: bool = True
+    home_place: str = "Bengaluru"  # for the weather when no place is said; PUT /home changes it
+    bond_annoyance_half_life_hours: float = 6
+
+    # Restore defaults (app.reset): clears people, tastes, stock, the list and SARA's memory of
+    # people, never the collected data. Both approvers get a code by email; both are needed.
+    # Set these in the Jetson's env file only (never in git): the two approvers, comma-separated,
+    # and the Gmail account that sends the codes (an app password, not the account password).
+    reset_emails: Optional[str] = None
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 465
+    smtp_user: Optional[str] = None
+    smtp_password: Optional[str] = None
+    smtp_from: Optional[str] = None  # empty: smtp_user
+    reset_code_minutes: float = 10
+    reset_backup_days: float = 7  # what a reset cleared is kept this long (data/database/reset-backups)
     # Checking a product for a diet rule or a quality ("vegetarian", "low sugar") when its labels
     # and name don't tell: this model (empty = the command model); answers are kept this long.
     trait_model: Optional[str] = None

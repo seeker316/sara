@@ -99,7 +99,7 @@ def plan(client, **body) -> dict:
 
 def test_diet_rule_keeps_out_what_breaks_it(api):
     from app.main import app
-    raj = api.post("/people", json={"name": "Raj"}).json()["id"]
+    raj = api.post("/people", json={"name": "Raj Sharma"}).json()["id"]
     noodles = product(api, "Noodles", brand="Maggi", package_size="70 g", category="ready to eat")
     api.post("/shopping", json={"product_id": noodles, "name": "Noodles"})
     z = FakeApp("zepto", "Zepto", [offer("zepto", "Maggi Masala Noodles", 14, "70 g"),
@@ -118,7 +118,7 @@ def test_allergy_needs_a_confirmed_safe_product(api):
     from app.main import app
     from app.db.models import ProductTrait
     from app.db.session import get_engine
-    raj = api.post("/people", json={"name": "Raj"}).json()["id"]
+    raj = api.post("/people", json={"name": "Raj Sharma"}).json()["id"]
     bhujia = product(api, "Bhujia", brand="Haldiram's", package_size="200 g", category="snacks")
     api.post("/shopping", json={"product_id": bhujia, "name": "Bhujia"})
     z = FakeApp("zepto", "Zepto", [offer("zepto", "Haldiram's Aloo Bhujia", 50, "200 g"),
@@ -246,7 +246,7 @@ def say(client, action, person=None, text="something") -> dict:
 
 
 def test_rules_qualities_and_styles_by_voice(api):
-    api.post("/people", json={"name": "Raj"})
+    api.post("/people", json={"name": "Raj Sharma"})
     # an allergy is asked about first
     body = say(api, {"kind": "set_diet", "name": "peanuts", "strict": True, "person": "me"}, person="Raj")
     assert body["pending"] is True and body["reply"] == "Note that you are allergic to peanuts? Say yes or no."

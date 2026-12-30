@@ -2,7 +2,7 @@
 the shopping list keeps whose an entry is, and people can be renamed and deleted."""
 
 import pytest
-from helpers import FakeSource, ScriptedProvider, act, use_fakes
+from helpers import FakeSource, ScriptedProvider, act, use_fakes, full
 
 
 @pytest.fixture
@@ -29,7 +29,7 @@ def answer(client, word: str) -> dict:
 
 
 def person(client, name) -> int:
-    return client.post("/people", json={"name": name}).json()["id"]
+    return client.post("/people", json={"name": full(name)}).json()["id"]
 
 
 def juice(client) -> int:
@@ -153,7 +153,7 @@ def test_list_keeps_whose_it_is(client, fake_ai):
     reply = answer(client, "yes")["reply"] if body["pending"] else body["reply"]
     assert reply == "Added Juice (for Prateek) to the shopping list."
     entry = client.get("/shopping").json()[0]
-    assert (entry["for_id"], entry["for_name"], entry["label"]) == (prateek, "Prateek", "Juice (for Prateek)")
+    assert (entry["for_id"], entry["for_name"], entry["label"]) == (prateek, "Prateek Kumar", "Juice (for Prateek)")
     # a shared product is on the list once, whoever it is for
     body = ask(client, fake_ai, act("list_add", "juice", product_id=product_id, person="Raj"), person="Prateek")
     assert body["reply"] == "Juice (for Prateek) is already on the shopping list."
@@ -188,8 +188,9 @@ def test_rename_person(client, fake_ai):
     person(client, "Prateek")
     renamed = client.patch(f"/people/{raj}", json={"name": "  Raj   Kumar "})
     assert renamed.status_code == 200 and renamed.json()["name"] == "Raj Kumar"
-    assert client.patch(f"/people/{raj}", json={"name": "prateek"}).status_code == 409
-    assert client.patch("/people/999", json={"name": "X"}).status_code == 404
+    assert client.patch(f"/people/{raj}", json={"name": "prateek kumar"}).status_code == 409
+    assert client.patch(f"/people/{raj}", json={"name": "Raj"}).status_code == 422  # both names
+    assert client.patch("/people/999", json={"name": "X Y"}).status_code == 404
 
 
 def test_delete_person(client, fake_ai):
@@ -205,9 +206,9 @@ def test_delete_person(client, fake_ai):
     assert client.delete(f"/people/{raj}", params={"give_to": raj}).status_code == 422
     gone = client.delete(f"/people/{raj}")
     assert gone.status_code == 200, gone.text
-    assert gone.json() == {"deleted": "Raj", "stock_lots": 1, "given_to": None, "routines_removed": 1,
+    assert gone.json() == {"deleted": "Raj Sharma", "stock_lots": 1, "given_to": None, "routines_removed": 1,
                            "preferences_removed": 1, "list_entries_for_everyone": 1, "facts_removed": 0,
-                           "voice_samples_removed": 0}
+                           "voice_samples_removed": 0, "remembered": False}  # nothing to remember
     assert [p["text"] for p in client.get("/preferences").json()] == ["Everyone likes Dove"]
     assert [p["id"] for p in client.get("/people").json()] == [prateek]
     assert all(lot["owner_id"] is None for lot in lots(client, soap))
@@ -218,5 +219,5 @@ def test_delete_person(client, fake_ai):
     sam = person(client, "Sam")
     client.post("/inventory/lots", json={"product_id": soap, "amount": 1, "unit": "pcs", "owner_id": sam})
     gone = client.delete(f"/people/{sam}", params={"give_to": prateek})
-    assert gone.json()["given_to"] == "Prateek"
+    assert gone.json()["given_to"] == "Prateek Kumar"
     assert prateek in {lot["owner_id"] for lot in lots(client, soap)}

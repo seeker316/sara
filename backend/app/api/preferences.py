@@ -14,6 +14,7 @@ from sqlmodel import Session, col, select
 
 from app.config import get_settings
 from app.context.builder import preference_lines
+from app.people import called
 from app.db.models import (CategoryStyle, DietRule, Person, Preference, Product, QualityWant, TasteQuestion,
                            utcnow)
 from app.db.session import get_session
@@ -30,8 +31,9 @@ def _error(exc: PreferenceError) -> HTTPException:
 
 
 def _name(session: Session, person_id: Optional[int]) -> Optional[str]:
+    """How SARA says their name in these texts (first name, unless two share it)."""
     person = session.get(Person, person_id) if person_id is not None else None
-    return person.name if person else None
+    return called(person) if person else None
 
 
 # ---------- likes and dislikes ----------

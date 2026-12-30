@@ -8,15 +8,21 @@
 #   api_key_env   name of the key variable in .env (never put keys in this file)
 #   *_price_per_mtok  optional, USD per million tokens, for cost tracking
 #   options       provider settings, see app/ai/providers/<provider>.py
+#   fallback      the model used while this one's quota is used up (each Gemini model has its
+#                 own free quota); SARA goes back to this one when its quota resets
 
 default: gemini-flash-lite
 
 # Voices for speaking replies (GET /voices, ?voice=<id>, "switch to the Hindi voice").
 #   id            short name you use in SARA
-#   engine        piper (local) | openai_speech (OpenAI or a compatible server)
+#   engine        piper (local) | gemini_speech (Gemini, needs internet) | openai_speech (OpenAI
+#                 or a compatible server)
 #   voice         the engine's voice name; for piper, its files <voice>.onnx(.json) go in the
 #                 voices folder: python -m piper_tts.download_voices --download-dir data/voices <voice>
+#   languages     other languages it speaks itself (a Gemini voice speaks Hindi too: one voice)
+#   fallback      the voice that speaks when this one can't (no internet, no quota, too slow)
 #   options       engine settings, see app/speech/engines/<engine>.py
+# Switch by voice ("switch to the Gemini voice") or PUT /settings {"voice": "sara-gemini-lite"}.
 default_voice: sara
 
 voices:
@@ -31,6 +37,44 @@ voices:
     voice: hi_IN-priyamvada-medium
     language: hi
     description: Hindi, female, local (Piper); best for replies in Hindi
+
+  # Gemini voices: natural, the same voice in English and Hindi; Piper speaks when they can't.
+  # The free quota runs out after a few replies a day; daily use needs billing on the key.
+  - id: sara-gemini-lite
+    engine: gemini_speech
+    model: gemini-3.8-flash-lite-tts
+    voice: Kore
+    language: en
+    languages: [hi]
+    fallback: sara
+    api_key_env: GEMINI_API_KEY
+    description: English and Hindi, female, natural (Gemini 3.8 Flash Lite, about 3 s a reply)
+    options:
+      timeout: 10   # no `style`: the 3.8 models read it aloud (tested 2026-12-30); Kore is warm as it is
+
+  - id: sara-gemini
+    engine: gemini_speech
+    model: gemini-3.8-flash-tts
+    voice: Kore
+    language: en
+    languages: [hi]
+    fallback: sara
+    api_key_env: GEMINI_API_KEY
+    description: English and Hindi, female, natural (Gemini 3.8 Flash, about 4 s a reply)
+    options:
+      timeout: 10
+
+  - id: sara-gemini-2.5
+    engine: gemini_speech
+    model: gemini-2.5-flash-preview-tts
+    voice: Kore
+    language: en
+    languages: [hi]
+    fallback: sara
+    api_key_env: GEMINI_API_KEY
+    description: English and Hindi, female, natural (Gemini 2.5 Flash preview; slow, 12-30 s)
+    options:
+      timeout: 30
 
   # - id: openai-voice
   #   engine: openai_speech
@@ -48,6 +92,7 @@ models:
     model: gemini-3.8-flash
     api_key_env: GEMINI_API_KEY
     description: Google Gemini 3.8 Flash, newest Flash
+    fallback: gemini-flash-lite
     options:
       structured: true
 
@@ -56,6 +101,7 @@ models:
     model: gemini-3.5-flash-lite
     api_key_env: GEMINI_API_KEY
     description: Google Gemini 3.5 Flash-Lite, cheaper and faster
+    fallback: gemini-flash
 
   # gemini-2.5-flash was retired for new API users (404 on 2026-12-27).
 

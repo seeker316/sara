@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.db.session import reset_engine
+from helpers import copy_db
 
 
 def _milk(client, shelf_life_days=5):
@@ -95,8 +96,9 @@ def test_buying_ticks_off_the_shopping_list(client, toothpaste):
     assert line["on_shopping_list"] is False
 
 
-def test_token_protects_everything_but_health(tmp_path, monkeypatch):
+def test_token_protects_everything_but_health(tmp_path, monkeypatch, template_db):
     monkeypatch.setenv("SARA_DATA_DIR", str(tmp_path / "data"))
+    copy_db(template_db, tmp_path / "data")
     monkeypatch.setenv("SARA_API_TOKEN", "s3cret")
     get_settings.cache_clear()
     reset_engine()

@@ -70,8 +70,8 @@ def test_removed_stock_is_not_counted_as_use(client, fake_ai):
 
 
 def test_personal_stock_and_the_list_hint(client, fake_ai):
-    client.post("/people", json={"name": "Prateek"})
-    raj = client.post("/people", json={"name": "Raj"}).json()["id"]
+    client.post("/people", json={"name": "Prateek Kumar"})
+    raj = client.post("/people", json={"name": "Raj Sharma"}).json()["id"]
     soap = client.post("/products", json={"name": "Soap", "base_unit": "pcs", "personal": True}).json()["id"]
     prateek = client.get("/people").json()[0]["id"]
     for owner in (prateek, raj):

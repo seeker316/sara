@@ -27,6 +27,7 @@ from app.config import get_settings
 from app.db.models import CategoryStyle, DietRule, Person, Preference, Product, QualityWant, utcnow
 from app.prefs.learn import Learned, learned_tastes, said_fade
 from app.prefs.traits import NON_FOOD, UNKNOWN, YES, TraitChecker, rule_trait
+from app.people import called
 
 LIKINGS = {-2: "hates", -1: "doesn't like", 1: "likes", 2: "loves"}
 RULE_WORDS = {"vegetarian": "vegetarian", "vegan": "vegan", "eggless": "no eggs", "jain": "jain"}
@@ -101,7 +102,7 @@ def load_tastes(session: Session, traits: Optional[TraitChecker] = None, now: Op
                   rules=list(session.exec(select(DietRule)).all()),
                   qualities=list(session.exec(select(QualityWant)).all()),
                   styles=list(session.exec(select(CategoryStyle)).all()),
-                  names={p.id: p.name for p in session.exec(select(Person).order_by(Person.id)).all()},
+                  names={p.id: called(p) for p in session.exec(select(Person).order_by(Person.id)).all()},
                   now=now, traits=traits or TraitChecker(session, max_age_days=settings.trait_max_age_days),
                   half_life_days=settings.preference_half_life_days)
 

@@ -8,14 +8,15 @@ from fastapi.responses import JSONResponse
 from sqlmodel import Session
 
 from app import __version__
-from app.api import (ai, camera, drafts, intake, inventory, people, predict, preferences, products, purchases,
-                     reviews, shopping, shops, speech, stores, voice)
+from app.api import (ai, camera, drafts, home, intake, inventory, people, predict, preferences, products, purchases,
+                     reset, reviews, shopping, shops, speech, stores, voice)
 from app.api.auth import require_token
 from app.config import get_settings
 from app.db.migrate import upgrade
 from app.db.session import get_engine
 from app.inventory.service import StockError
 from app.inventory.units import UnitError
+from app.reset.clear import prune_backups
 from app.speech.base import SpeechError
 
 
@@ -40,6 +41,7 @@ async def lifespan(_app: FastAPI):
         logging.getLogger("sara").warning("SARA_API_TOKEN is not set: anyone who can reach the API can use it")
     settings.ensure_dirs()
     upgrade(settings.sara_db_path)
+    prune_backups()  # restore-defaults backups older than SARA_RESET_BACKUP_DAYS
     with Session(get_engine()) as session:
         stores.seed_default_stores(session)
     yield
@@ -66,5 +68,5 @@ def health():
 
 # Everything except /health needs the token (when one is configured).
 for module in (people, stores, products, inventory, shopping, drafts, purchases, predict, camera, ai, intake,
-               voice, speech, shops, preferences, reviews):
+               voice, speech, shops, preferences, reviews, reset, home):
     app.include_router(module.router, dependencies=[Depends(require_token)])

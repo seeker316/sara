@@ -11,7 +11,9 @@ Rules:
    it was said in English.
 4. language: the main language spoken, as a short code: "en", "hi", "kn", "ta", ...; "hi-en"
    for Hindi mixed with English.
-5. If there is no clear speech (silence, noise, a TV in the background), return empty text and
+5. tone: how their voice sounds, from the voice itself: calm, happy, excited, tired, stressed,
+   sad, angry, playful, flirty, or unclear.
+6. If there is no clear speech (silence, noise, a TV in the background), return empty text and
    english. Never invent words.
 {vocabulary}
 Reply with JSON only, matching this JSON Schema:

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from app import choices
+from app.ai import rest
 from app.ai.registry import ModelRegistry, UnknownVoiceError, get_registry
 from app.db.models import VoiceCommand
 from app.db.session import get_session
@@ -74,7 +75,7 @@ async def _say(session: Session, registry: ModelRegistry, text: str, voice: Opti
         registry.voice_spec(voice_id)
     except UnknownVoiceError as exc:
         raise HTTPException(404, f"No voice '{voice_id}'; see GET /voices") from exc
-    target = target_of(registry, voice_id) if translate else None
+    target = target_of(registry, voice_id, language) if translate else None
     try:
         speech = await run_in_threadpool(get_speaker().speak, registry, voice_id, text, target,
                                          choices.chosen(session, choices.COMMAND_MODEL))
@@ -108,17 +109,28 @@ async def speech_by_key(key: str, registry: ModelRegistry = Depends(get_registry
     return _audio(speech)
 
 
+def spoken_target(session: Session, registry: ModelRegistry, language: Optional[str]) -> Optional[str]:
+    """The language a reply will be put in before it's spoken (None: said in English)."""
+    try:
+        return target_of(registry, voice_for(session, registry, language), language)
+    except UnknownVoiceError:
+        return None
+
+
 def speech_url(session: Session, registry: ModelRegistry, text: Optional[str],
-               language: Optional[str] = None) -> Optional[str]:
+               language: Optional[str] = None, spoken: Optional[str] = None) -> Optional[str]:
     """Where an answer's reply can be heard (started now, when SARA_SPEAK_AHEAD is on), in the
-    language it was asked in when there's a voice for it (spoken Hindi: the Hindi voice)."""
+    language it was asked in when there's a voice for it (spoken Hindi: the Hindi voice).
+    `spoken`: the reply already in that language (app.persona), said as it is."""
     if not text:
         return None
     try:
         voice_id = voice_for(session, registry, language)
-        target = target_of(registry, voice_id)
+        target = target_of(registry, voice_id, language)
     except UnknownVoiceError:
         return None
+    if spoken and target:
+        text, target = spoken, None
     key = get_speaker().prepare(registry, voice_id, text, ahead=get_settings().speak_ahead, target=target,
                                 model_id=choices.chosen(session, choices.COMMAND_MODEL))
     return f"/speech/{key}" if key else None
@@ -179,4 +191,9 @@ def put_choices(body: SettingsUpdate, session: Session = Depends(get_session),
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
     session.commit()
+    if changes.get(choices.VOICE):  # choosing a voice tries it at once, even if it was resting
+        get_speaker().wake(changes[choices.VOICE])
+    for key, value in changes.items():  # so does choosing a model (e.g. after turning on billing)
+        if key != choices.VOICE and value:
+            rest.wake(value)
     return settings_read(session, registry)

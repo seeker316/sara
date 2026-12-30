@@ -109,8 +109,8 @@ def test_asks_back_instead_of_guessing(client, fake_ai, toothpaste):
     assert say(client, fake_ai, act("use", "chocolate", amount=1, unit="pcs")) == "I couldn't find chocolate in stock."
     assert say(client, fake_ai, act("add_stock", "toothpaste", product_id=toothpaste["id"], amount=1, unit="l")) == \
         "Colgate Toothpaste is measured in g, not l."
-    assert say(client, fake_ai, act("unclear")) == "Sorry, I can't do that yet."
-    assert say(client, fake_ai) == "Sorry, I can't do that yet."
+    assert say(client, fake_ai, act("unclear")) == "Sorry, I didn't catch that. Say it again?"
+    assert say(client, fake_ai) == "Sorry, I didn't catch that. Say it again?"
     assert stock(client) == {}
     # nothing changed, so there is nothing to undo
     assert client.post("/voice/undo").json()["reply"] == "There's nothing to undo."

@@ -53,6 +53,12 @@ class ActionKind(str, Enum):
     note_fact = "note_fact"
     get_to_know = "get_to_know"
     set_app = "set_app"
+    ask_people = "ask_people"
+    clear_stock = "clear_stock"
+    talk = "talk"
+    weather = "weather"
+    look_up = "look_up"
+    cant_do = "cant_do"
     undo = "undo"
     confirm = "confirm"
     cancel = "cancel"
@@ -211,11 +217,12 @@ def describe_household(session: Session) -> dict[str, str]:
 def build_command_prompt(text: str, english: Optional[str], household: dict[str, str],
                          today: Optional[date] = None, waiting: Optional[str] = None,
                          speaker: Optional[str] = None, earlier: Optional[tuple[str, str]] = None,
-                         switchable: str = "(none)", asked: Optional[str] = None) -> str:
+                         switchable: str = "(none)", asked: Optional[str] = None,
+                         recent: Optional[str] = None) -> str:
     """`waiting`: the question SARA asked and is waiting on ("Add 2 L of Milk? Say yes or no.").
     `earlier`: a request that SARA had to ask back about, and its question ("bought soap",
     "Whose Dove Soap is it?"), so "Raj's" can finish it. `asked`: a product SARA just asked
-    "How did you like it?" about."""
+    "How did you like it?" about. `recent`: the last few exchanges, for follow-ups ("aur kal?")."""
     english_line = f'\nIn English: "{english}"' if english and english != text else ""
     waiting_line = (f'\nSARA just asked: "{waiting}" If what was said answers that, use confirm (yes) or '
                     "cancel (no); if it is a new request instead, ignore the question.\n" if waiting else "")
@@ -229,17 +236,18 @@ def build_command_prompt(text: str, english: Optional[str], household: dict[str,
                         "short). If it is a new request instead, ignore the question.\n")
     return prompt_template("command.md").format(
         today=(today or date.today()).strftime("%A %d %B %Y"), text=text, english=english_line,
-        waiting=waiting_line, categories=", ".join(CATEGORIES), speaker=speaker or "not known", switchable=switchable,
+        waiting=waiting_line, recent=f"\nJust before (oldest first):\n{recent}\n" if recent else "",
+        categories=", ".join(CATEGORIES), speaker=speaker or "not known", switchable=switchable,
         schema=json.dumps(ACTIONS_SCHEMA, separators=(",", ":")), **household)
 
 
 def understand(provider: Provider, session: Session, text: str, english: Optional[str] = None,
                waiting: Optional[str] = None, speaker: Optional[str] = None,
                earlier: Optional[tuple[str, str]] = None, switchable: str = "(none)",
-               asked: Optional[str] = None) -> tuple[Understood, ModelCall]:
+               asked: Optional[str] = None, recent: Optional[str] = None) -> tuple[Understood, ModelCall]:
     """The actions a command asks for, and its language (text only, no audio). `switchable`: the
     voices and models that can be chosen, as text for the prompt."""
     prompt = build_command_prompt(text, english, describe_household(session), waiting=waiting, speaker=speaker,
-                                  earlier=earlier, switchable=switchable, asked=asked)
+                                  earlier=earlier, switchable=switchable, asked=asked, recent=recent)
     result, call = run_structured(provider, [], prompt, ACTIONS_SCHEMA, Understood)
     return result, call

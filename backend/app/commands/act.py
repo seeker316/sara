@@ -29,12 +29,13 @@ from sqlalchemy import func
 from sqlmodel import Session, SQLModel, col, select
 
 from app import choices
+from app import people as people_names
 from app.ai.schema import CATEGORIES
 from app.commands.understand import Action, ActionKind, display_name
 from app.config import get_settings
-from app.db.models import (BaseUnit, CategoryStyle, DietRule, Person, PersonFact, Preference, Product, ProfileChat,
-                           QualityWant, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot, TasteQuestion, VoiceCommand, as_utc,
-                           utcnow)
+from app.db.models import (BaseUnit, Bond, CategoryStyle, DietRule, Person, PersonFact, Preference, Product,
+                           ProfileChat, QualityWant, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot,
+                           TasteQuestion, VoiceCommand, VoiceSample, as_utc, utcnow)
 from app.ingest.catalog import find_product
 from app.inventory.service import (ANY_OWNER, StockError, add_lot, expiring_lots, finish_one, inventory_summary,
                                    open_entries_for, remove_stock, set_remaining, shopping_label, use_product)
@@ -71,6 +72,10 @@ class Done:
     if_no: Optional[Action] = None
     whose: Optional[str] = None  # for `ask`: "yours" or "Raj's"
     person_id: Optional[int] = None  # get_to_know: whom to get to know
+    # talking rather than doing (app.persona answers it her way): greeting, chat, question,
+    # cant_do, unclear, weather or look_up; `message` is what is said if her reply fails
+    talk: Optional[str] = None
+    facts: Optional[str] = None  # what a lookup found, for her to answer from
 
 
 @dataclass
@@ -84,6 +89,7 @@ class Changes:
     shopping_created: list[int] = field(default_factory=list)
     lots_before: dict[str, dict] = field(default_factory=dict)
     shopping_before: dict[str, Optional[str]] = field(default_factory=dict)
+    shopping_notes_before: dict[str, Optional[str]] = field(default_factory=dict)  # amount changed on the list
     products_before: dict[str, dict] = field(default_factory=dict)
     events_before: dict[str, Optional[float]] = field(default_factory=dict)
     people_created: list[int] = field(default_factory=list)
@@ -236,18 +242,22 @@ def _person(session: Session, said: str, changes: Changes) -> Person:
         if speaker is None:
             raise NeedMore("Who is speaking? Say the name, for example \"Raj's soap\".")
         return speaker
-    people = list(session.exec(select(Person)).all())
-    exact = [p for p in people if p.name.lower() == key]
-    if exact:
-        return exact[0]
-    close = [p for p in people if key in _words(p.name) or _close(key, p.name.lower())]
+    found = people_names.matching(session, said)
+    if len(found) > 1:
+        raise NeedMore(people_names.which(found))  # "Which Raj: Raj Kumar or Raj Sharma?"
+    if found:
+        return found[0]
+    everyone = list(session.exec(select(Person)).all())
+    close = [p for p in everyone if key in _words(p.name) or _close(key, p.name.lower())]
     if len(close) == 1:
         return close[0]
+    if len(close) > 1 and len({people_names.first_name(p).lower() for p in close}) == 1:
+        raise NeedMore(people_names.which(close))
     raise NeedMore(f"I don't know {_cap(said)} yet. Say \"add {_cap(said)}\" first.")
 
 
 def _whose(person: Optional[Person], product: Product) -> str:
-    return f"{person.name}'s {display_name(product)}" if person else display_name(product)
+    return f"{people_names.called(person)}'s {display_name(product)}" if person else display_name(product)
 
 
 def _owner_for_new(session: Session, action: Action, product: Product, changes: Changes) -> Optional[Person]:
@@ -266,7 +276,7 @@ def _owner_for_new(session: Session, action: Action, product: Product, changes: 
 
 
 def _ask_whose(product: Product, people: list[Person]) -> Person:
-    names = [p.name for p in people]
+    names = [people_names.called(p) for p in people]
     choice = f" {', '.join(names[:-1])} or {names[-1]}?" if 1 < len(names) <= 4 else ""
     raise NeedMore(f"Whose {display_name(product)} is it?{choice}")
 
@@ -386,7 +396,7 @@ def _measure(session: Session, product: Product, size: float, base: BaseUnit, ch
 # ---------- the actions (each checks first, then writes without committing) ----------
 
 def _yours(person: Person, changes: Changes) -> str:
-    return "yours" if person.id == changes.speaker_id else f"{person.name}'s"
+    return "yours" if person.id == changes.speaker_id else f"{people_names.called(person)}'s"
 
 
 def _ask_if_personal(session: Session, action: Action, product: Optional[Product],
@@ -450,7 +460,7 @@ def _add_stock(session: Session, action: Action, changes: Changes) -> Done:
     name = display_name(product)
     what = f"{format_quantity(quantity, product.base_unit)} of {name}"
     new = " (new product)" if created else ""
-    whose = f" for {owner.name}" if owner else ""
+    whose = f" for {people_names.called(owner)}" if owner else ""
     shared = " to the shared stock" if action.personal is False else ""
     message = f"Added {what}{whose}{shared}{new}."
     if made_personal:
@@ -552,7 +562,7 @@ def _judge_finish(session: Session, product: Product, lot: StockLot,
     if usual < CHECK_MIN_DAYS or took >= usual * CHECK_SHARE:
         return True, None
     since = f"the last one ran out {_ago(took)}" if start is last_end else f"this one was bought {_ago(took)}"
-    who = f" {person.name}" if person else ""
+    who = f" {people_names.called(person)}" if person else ""
     piece = "pack of " if product.base_unit != BaseUnit.pcs and product.package_size else ""
     return False, (f"Just checking: one {piece}{display_name(product)} usually lasts{who} {days_text(usual)}, "
                    f"but {since}.")
@@ -621,7 +631,7 @@ def _finished(session: Session, action: Action, changes: Changes) -> Done:
     name = _whose(person, product)
     if left > 0:
         amount = format_quantity(left, product.base_unit)
-        one = f"{person.name}'s current {display_name(product)}" if person else f"one {name}"
+        one = f"{people_names.called(person)}'s current {display_name(product)}" if person else f"one {name}"
         return Done(action.kind.value, f"Marked {one} as finished; {amount} still in stock.", True,
                     product.id, name, plan=f"mark {one} as finished ({amount} stays in stock)", check=check,
                     expected=expected)
@@ -699,12 +709,18 @@ def _list_add(session: Session, action: Action, changes: Changes) -> Done:
     existing = _find_entry(session, action, product,
                            person.id if person and product is not None and product.personal else ANY_OWNER)
     name = display_name(product) if product else _cap(_said(action))
-    if existing is not None:
-        return Done(action.kind.value, f"{_label(session, existing)} is already on the shopping list.",
-                    product_id=product.id if product else None, product=name)
     note = action.note
     if note is None and action.amount is not None:
         note = f"{action.amount:g} {action.unit or ''}".strip()
+    if existing is not None:
+        if note and (existing.quantity_note or "").strip().lower() != note.lower():
+            changes.shopping_notes_before.setdefault(str(existing.id), existing.quantity_note)
+            existing.quantity_note = note
+            session.add(existing)
+            return Done(action.kind.value, f"{existing.name} on the shopping list is now {note}.", True,
+                        product.id if product else None, name, plan=f"change {existing.name} on the list to {note}")
+        return Done(action.kind.value, f"{_label(session, existing)} is already on the shopping list.",
+                    product_id=product.id if product else None, product=name)
     entry = ShoppingItem(product_id=product.id if product else None, name=name, quantity_note=note, source="voice",
                          for_id=person.id if person else None, added_by=changes.speaker_id)
     session.add(entry)
@@ -894,7 +910,7 @@ def _set_routine(session: Session, action: Action, changes: Changes) -> Done:
                            commit=False)
     if existing is None:
         changes.routines_created.append(routine.id)
-    who = person.name if person else "the household"
+    who = people_names.called(person) if person else "the household"
     what = f"{who} uses {format_quantity(quantity, product.base_unit)} of {name} {_every(period)}"
     detail = f" ({action.note})" if action.note else ""
     return Done(action.kind.value, f"Noted: {what}{detail}.", True, product.id, name,
@@ -931,8 +947,8 @@ def _set_personal(session: Session, action: Action, changes: Changes) -> Done:
         messages.append(f"{name} is personal now.")
     if unowned:
         amount = format_quantity(sum(lot.remaining for lot in unowned), product.base_unit)
-        plans.append(f"give the {amount} of {name} in stock to {person.name}")
-        messages.append(f"The {amount} in stock is {person.name}'s.")
+        plans.append(f"give the {amount} of {name} in stock to {people_names.called(person)}")
+        messages.append(f"The {amount} in stock is {people_names.called(person)}'s.")
     elif any(lot.owner_id is None for lot in _active_lots(session, product)):
         messages.append(f"Say whose the {name} at home is, for example \"the {product.name.lower()} in stock "
                         "is mine\".")
@@ -960,10 +976,14 @@ def _add_person(session: Session, action: Action, changes: Changes) -> Done:
     said = action.person or action.name
     if not said or said.lower() in _ME:
         raise NeedMore("What's their name?")
-    name = " ".join(w[:1].upper() + w[1:] for w in said.split())
-    if session.exec(select(Person).where(func.lower(Person.name) == name.lower())).first():
+    first, last = people_names.split_name(said)
+    if not last:  # so two Rajs are never mixed up
+        raise NeedMore(f"What's {first}'s last name?")
+    name = people_names.full_name(first, last)
+    if people_names.named(session, name):
         return Done(action.kind.value, f"{name} is already in the household.")
-    person = Person(name=name)
+    person = Person()
+    people_names.set_name(person, first, last)
     session.add(person)
     session.flush()
     changes.people_created.append(person.id)
@@ -1067,7 +1087,7 @@ def _who_words(person: Optional[Person], changes: Changes) -> tuple[str, bool]:
     """("you", True) for the speaker, else the name or "everyone"."""
     if person is not None and person.id == changes.speaker_id:
         return "you", True
-    return (person.name if person else "everyone"), False
+    return (people_names.called(person) if person else "everyone"), False
 
 
 def _old_one(session: Session, product: Product) -> Optional[Product]:
@@ -1316,14 +1336,14 @@ def _note_fact(session: Session, action: Action, changes: Changes) -> Done:
     same = session.exec(select(PersonFact).where(PersonFact.person_id == person.id,
                                                  func.lower(PersonFact.fact) == fact.lower())).first()
     if same is not None:
-        return Done(action.kind.value, f"I already know that about {person.name}.")
+        return Done(action.kind.value, f"I already know that about {people_names.called(person)}.")
     row = PersonFact(person_id=person.id, topic=topic, fact=fact[:200], chat_id=changes.chat_id,
                      source="chat" if changes.chat_id else "voice")
     session.add(row)
     session.flush()
     _taste_row(changes, row, [])
     who, you = _who_words(person, changes)
-    about = "you" if you else person.name
+    about = "you" if you else people_names.called(person)
     return Done(action.kind.value, f"Noted about {about}: {fact}.", True,
                 plan=f"remember about {about}: {fact}", expected=True)
 
@@ -1335,6 +1355,92 @@ def _get_to_know(session: Session, action: Action, changes: Changes) -> Done:
         raise NeedMore("Who should I get to know? Say \"get to know Raj\", with the name.")
     person = _person(session, said, changes)
     return Done(action.kind.value, "", person_id=person.id)
+
+
+def _ask_people(session: Session, action: Action, changes: Changes) -> Done:
+    everyone = session.exec(select(Person).order_by(Person.first_name, Person.name)).all()
+    if not everyone:
+        return Done(action.kind.value, "Nobody is in the household yet. Say \"add\" and a full name to add someone.")
+    names = [people_names.called(p) for p in everyone]
+    if len(names) == 1:
+        return Done(action.kind.value, f"Just {names[0]} lives here.")
+    return Done(action.kind.value, f"{_and(names)} live here, {len(names)} people.")
+
+
+def _clear_stock(session: Session, action: Action, changes: Changes) -> Done:
+    """Everything out of the stock (not counted as use). Always asked about first."""
+    products = session.exec(select(Product).where(col(Product.id).in_(
+        select(StockLot.product_id).where(col(StockLot.finished_at).is_(None))))).all()
+    products = [p for p in products if _active_lots(session, p)]
+    if not products:
+        return Done(action.kind.value, "The stock is already empty.")
+    for product in products:
+        changes.remember_lots(session, product)
+        remove_stock(session, product, _active_lots(session, product), None, person_id=changes.speaker_id,
+                     note="voice", commit=False)
+    what = f"all {len(products)} things" if len(products) > 1 else display_name(products[0])
+    return Done(action.kind.value, f"Removed everything from the stock ({what}).", True,
+                plan="empty the whole stock", check=f"This removes {what} from the stock.")
+
+
+TALK_KINDS = ("greeting", "chat", "question")
+# Said only when her own reply fails (app.persona), so never "Sorry, I can't do that yet."
+FALLBACK = {"greeting": "Haan, bolo? I'm here.", "chat": "My brain's lagging a bit, say that again?",
+            "question": "My brain's lagging a bit, ask me again?"}
+NOT_CAUGHT = "Sorry, I didn't catch that. Say it again?"
+
+
+def _talk(session: Session, action: Action, changes: Changes) -> Done:
+    note = (action.note or "").strip().lower()
+    kind = next((k for k in TALK_KINDS if note == k), None)
+    if kind is None:  # the model put their words there instead: a question if it asks one
+        kind = "question" if "?" in note else "chat"
+    return Done(action.kind.value, FALLBACK[kind], talk=kind)
+
+
+def _cant_do(session: Session, action: Action, changes: Changes) -> Done:
+    reason = (action.note or "").strip().rstrip(".")
+    return Done(action.kind.value, f"{_cap(reason)}." if reason else "I can't do that yet.", talk="cant_do")
+
+
+def _unclear(session: Session, action: Action, changes: Changes) -> Done:
+    ask = (action.note or "").strip()
+    if ask and not ask.endswith("?"):
+        ask += "?"
+    return Done(action.kind.value, f"Sorry, I missed part of that. {_cap(ask)}" if ask else NOT_CAUGHT,
+                talk="unclear")
+
+
+def _weather(session: Session, action: Action, changes: Changes) -> Done:
+    from app.lookup import Unavailable
+    from app.lookup import weather
+    if not get_settings().lookups:
+        return Done(action.kind.value, "I can't check the weather yet.", talk="cant_do")
+    place = action.name or weather.home_place(session)
+    try:
+        line = weather.report(place, weather.day_offset(action.period_days))
+    except weather.NotFound:
+        return Done(action.kind.value, f"I couldn't find a place called {place}.", talk="weather")
+    except Unavailable:
+        return Done(action.kind.value, "I couldn't check the weather just now.", talk="weather")
+    return Done(action.kind.value, line, talk="weather", facts=line)
+
+
+def _look_up(session: Session, action: Action, changes: Changes) -> Done:
+    from app.lookup import Unavailable
+    from app.lookup import wiki
+    topic = action.name or action.note or ""
+    if not get_settings().lookups or not topic:
+        return Done(action.kind.value, FALLBACK["question"], talk="question")
+    try:
+        found = wiki.summary(topic)
+    except Unavailable:
+        return Done(action.kind.value, f"I couldn't look up {topic} just now.", talk="look_up")
+    if found is None:
+        return Done(action.kind.value, f"I couldn't find anything about {topic}.", talk="look_up")
+    title, text = found
+    first = re.split(r"(?<=[.!?])\s+", text)[0]
+    return Done(action.kind.value, first, talk="look_up", facts=f"{title}: {text}")
 
 
 def _nothing_waiting(session: Session, action: Action, changes: Changes) -> Done:
@@ -1353,11 +1459,15 @@ _HANDLERS = {
     ActionKind.forget_pref: _forget_pref, ActionKind.ask_prefs: _ask_prefs, ActionKind.ask_why: _ask_why,
     ActionKind.note_fact: _note_fact, ActionKind.get_to_know: _get_to_know,
     ActionKind.confirm: _nothing_waiting, ActionKind.cancel: _nothing_waiting,
+    ActionKind.ask_people: _ask_people, ActionKind.clear_stock: _clear_stock, ActionKind.talk: _talk,
+    ActionKind.cant_do: _cant_do, ActionKind.unclear: _unclear, ActionKind.weather: _weather,
+    ActionKind.look_up: _look_up,
 }
 
 
 _QUESTIONS = {ActionKind.ask_stock, ActionKind.ask_list, ActionKind.ask_expiring, ActionKind.ask_low,
-              ActionKind.plan_shopping, ActionKind.ask_prefs, ActionKind.ask_why}
+              ActionKind.plan_shopping, ActionKind.ask_prefs, ActionKind.ask_why, ActionKind.ask_people,
+              ActionKind.weather, ActionKind.look_up}
 
 
 def _run(session: Session, actions: list[Action], changes: Changes,
@@ -1433,10 +1543,16 @@ class Outcome:
     language: Optional[str] = None  # what to say the reply in (the language spoken), when known
     chat_id: Optional[int] = None  # set when this answered a getting-to-know chat (app.profile.chat)
     chat_person_id: Optional[int] = None  # ...whose chat it is (the voice is kept as theirs)
+    spoken: Optional[str] = None  # the reply already in the spoken language (app.persona), to say as it is
+    talk: Optional[str] = None  # how SARA should answer when it is talk, not a change (Done.talk)
+    facts: Optional[str] = None  # what a lookup found
+    details: Optional[str] = None  # a fuller answer for the screen (app.persona), not spoken
 
     @property
     def pending(self) -> bool:
         return self.command.status == PENDING
+
+
 
 
 def carry_out(session: Session, text: str, english: Optional[str], actions: list[Action], *,
@@ -1451,9 +1567,16 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
                       speaker_id=speaker_id, registry=registry, shops=shops, chat_id=chat_id)
     actions = _merge(actions)
     results = _run(session, actions, changes, questions_first=confirm)
+    if any(d.talk is None for _, d in results):  # something was done: chat around it isn't a reply of its own
+        results = [(a, d) for a, d in results if d.talk not in ("greeting", "chat", "question", "unclear")]
+    elif any(d.talk not in TALK_KINDS for _, d in results):  # "you're sweet, give me money": the can't-do
+        results = [(a, d) for a, d in results if d.talk not in TALK_KINDS]
     done = [d for _, d in results]
     if not done:
-        done.append(Done(ActionKind.unclear.value, "Sorry, I can't do that yet." if text else ""))
+        done.append(Done(ActionKind.unclear.value, NOT_CAUGHT if text else "", talk="unclear" if text else None))
+    talks = [d for d in done if d.talk]
+    talk = talks[0].talk if talks and len(talks) == len(done) else None
+    facts = "\n".join(d.facts for d in done if d.facts) or None
     changing = [a for a, d in results if d.changed]
     checks = [d.check for _, d in results if d.changed and d.check]
     asks = [d for _, d in results if d.changed and d.ask]
@@ -1496,7 +1619,39 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
     session.commit()
     session.refresh(command)
     return Outcome(reply=command.reply, done=done, command=command, yes_means=yes_means, no_means=no_means,
-                   language=language)
+                   language=language, talk=talk, facts=facts)
+
+
+# Only her name ("SARA", "Hey SARA"): answered at once, without a model
+_ONLY_NAME = re.compile(r"^\W*(?:(?:hey|hi|ok|okay|oye)\W+)?(?:sara|saara|sarah|saaraa)\W*$", re.I)
+NAME_ANSWERS = ("Haan, bolo?", "Yes? I'm listening.", "Bolo, kya chahiye?", "Hmm? I'm here, go on.")
+
+
+def only_my_name(text: Optional[str]) -> bool:
+    return bool(text) and bool(_ONLY_NAME.match(text.strip()))
+
+
+def answer_my_name(session: Session, text: str, english: Optional[str], *, source: str = "voice",
+                   speaker_id: Optional[int] = None, language: Optional[str] = None) -> Outcome:
+    """"Haan, bolo?": a different short line each time, and the HMI keeps listening."""
+    count = session.exec(select(func.count()).select_from(VoiceCommand)).one()
+    command = VoiceCommand(source=source, text=text, english=english, language=language, person_id=speaker_id,
+                           actions=json.dumps([{"kind": ActionKind.talk.value, "note": "name"}]),
+                           reply=NAME_ANSWERS[count % len(NAME_ANSWERS)], status=DONE)
+    session.add(command)
+    session.commit()
+    session.refresh(command)
+    return Outcome(reply=command.reply, done=[Done(ActionKind.talk.value, command.reply, talk="name")],
+                   command=command, language=language, talk="name")
+
+
+def recent_exchanges(session: Session, count: int = 3, minutes: float = 10) -> Optional[str]:
+    """The last few things said to SARA and her replies, for follow-ups ("aur kal?")."""
+    since = utcnow() - timedelta(minutes=minutes)
+    rows = session.exec(select(VoiceCommand).order_by(col(VoiceCommand.id).desc()).limit(count)).all()
+    lines = [f'They: "{r.text}" / SARA: "{r.reply}"' for r in reversed(rows)
+             if r.reply and as_utc(r.created_at) >= since]
+    return "\n".join(lines) or None
 
 
 def _dump(actions: list[Action]) -> str:
@@ -1545,12 +1700,25 @@ def pending_command(session: Session, max_age_seconds: float) -> Optional[VoiceC
     return newest
 
 
+_TALK_ONLY = {ActionKind.talk.value, ActionKind.weather.value, ActionKind.look_up.value, ActionKind.cant_do.value}
+
+
+def _just_talk(command: VoiceCommand) -> bool:
+    try:
+        kinds = {a.get("kind") for a in json.loads(command.actions or "[]")}
+    except (ValueError, AttributeError):
+        return False
+    return bool(kinds) and kinds <= _TALK_ONLY
+
+
 def recent_question(session: Session, max_age_seconds: float) -> Optional[tuple[str, str]]:
     """The last command, if SARA had to ask back about it just now ("Whose Dove Soap is it?"):
     what was said and the question, so the answer can finish it."""
     last = session.exec(select(VoiceCommand).order_by(col(VoiceCommand.id).desc())).first()
     if (last is None or last.status != DONE or last.changed or not last.reply.rstrip().endswith("?")
             or last.source == "chat"  # a getting-to-know question: app.profile.chat takes the answer
+            or last.reply in NAME_ANSWERS  # "Haan, bolo?" after only her name: not a question to finish
+            or _just_talk(last)  # her chat questions are followed up through the recent exchanges
             or as_utc(last.created_at) < utcnow() - timedelta(seconds=max_age_seconds)):
         return None
     return last.text, last.reply
@@ -1605,16 +1773,28 @@ def _in_use(session: Session, row_id: int, ignore: frozenset[str] | set[str] = f
     return False
 
 
+def _returned(session: Session, person: Person) -> bool:
+    """Whether someone was reconnected with who SARA remembers (their bond, facts or recordings
+    are older than their profile)."""
+    created = person.created_at
+    return any(session.exec(select(table).where(table.person_id == person.id,
+                                                table.created_at < created)).first() is not None
+               for table in (Bond, PersonFact, VoiceSample))
+
+
 _TASTE_TABLES = {"DietRule": DietRule, "QualityWant": QualityWant, "CategoryStyle": CategoryStyle,
                  "PersonFact": PersonFact}
 
 
 def undo_last(session: Session) -> str:
     """Put back what the last command changed. Refused when that stock changed since."""
-    command = session.exec(select(VoiceCommand).where(VoiceCommand.changed == True,  # noqa: E712
-                                                      VoiceCommand.status == DONE,
-                                                      col(VoiceCommand.undone_at).is_(None))
-                           .order_by(col(VoiceCommand.id).desc())).first()
+    from app.reset.clear import undo_barrier
+    query = select(VoiceCommand).where(VoiceCommand.changed == True,  # noqa: E712
+                                       VoiceCommand.status == DONE, col(VoiceCommand.undone_at).is_(None))
+    barrier = undo_barrier(session)  # nothing from before a restore defaults
+    if barrier is not None:
+        query = query.where(VoiceCommand.id > barrier)
+    command = session.exec(query.order_by(col(VoiceCommand.id).desc())).first()
     if command is None:
         return "There's nothing to undo."
     changes = json.loads(command.changes or "{}")
@@ -1706,6 +1886,11 @@ def undo_last(session: Session) -> str:
         if entry is not None:
             entry.done_at = _time(done_at)
             session.add(entry)
+    for entry_id, note in changes.get("shopping_notes_before", {}).items():
+        entry = session.get(ShoppingItem, int(entry_id))
+        if entry is not None:
+            entry.quantity_note = note
+            session.add(entry)
     session.flush()
     for product_id in changes.get("products_created", []):
         product = session.get(Product, product_id)
@@ -1714,10 +1899,14 @@ def undo_last(session: Session) -> str:
     session.flush()
     for person_id in changes.get("people_created", []):
         person = session.get(Person, person_id)
-        if person is not None and not _in_use(session, person_id, ignore={"voicecommand", "profilechat", "voicesample"},
-                                              table_name="person"):
+        if person is not None and _returned(session, person):
+            people_names.remember(session, person)  # they had come back: SARA keeps remembering them
+        if person is not None and not _in_use(session, person_id, ignore={"voicecommand", "profilechat", "voicesample",
+                                                                           "bond"}, table_name="person"):
+            from app.persona.bond import forget as forget_bond
             from app.profile.chat import forget_chats
             forget_chats(session, person_id)  # the chat that started when they were added, and its recordings
+            forget_bond(session, person_id)
             for said in session.exec(select(VoiceCommand).where(VoiceCommand.person_id == person_id)).all():
                 said.person_id = None  # what they said in it stays in the history, without the name
                 session.add(said)

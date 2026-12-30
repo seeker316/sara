@@ -1,5 +1,6 @@
 """The list of AI models SARA can use, loaded from models.yaml. Adding a model is a config change."""
 
+import logging
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
@@ -8,7 +9,8 @@ from typing import Any, Optional
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
-from app.ai.base import MissingKeyError, Provider, ProviderError, Usage
+from app.ai import rest
+from app.ai.base import ImageInput, MissingKeyError, Provider, ProviderError, QuotaError, RawResponse, Usage
 from app.ai.providers.anthropic import AnthropicProvider
 from app.ai.providers.gemini import GeminiProvider
 from app.ai.providers.openai_compat import OpenAICompatProvider, OpenAIProvider
@@ -16,6 +18,8 @@ from app.ai.providers.whisper import WhisperProvider
 from app.config import get_secret, get_settings
 from app.speech.base import SpeechEngine, VoiceSpec
 from app.speech.engines import ENGINES
+
+log = logging.getLogger("sara.ai")
 
 PROVIDERS: dict[str, type[Provider]] = {
     "gemini": GeminiProvider,
@@ -36,6 +40,8 @@ class ModelSpec(BaseModel):
     input_price_per_mtok: Optional[float] = None  # USD per million input tokens
     output_price_per_mtok: Optional[float] = None
     options: dict[str, Any] = Field(default_factory=dict)
+    # used while this one's quota is used up (each Gemini model has its own free quota)
+    fallback: Optional[str] = None
 
     def cost(self, usage: Usage) -> Optional[float]:
         if self.input_price_per_mtok is None or self.output_price_per_mtok is None:
@@ -63,6 +69,9 @@ class ModelsConfig(BaseModel):
             raise ValueError(f"Duplicate model ids: {sorted(duplicates)}")
         if self.default not in ids:
             raise ValueError(f"Default model '{self.default}' is not in the list")
+        missing = {m.fallback for m in self.models if m.fallback and m.fallback not in ids}
+        if missing:
+            raise ValueError(f"Fallback models not in the list: {sorted(missing)}")
         unknown = {m.provider for m in self.models} - set(PROVIDERS)
         if unknown:
             raise ValueError(f"Unknown providers {sorted(unknown)}; known: {sorted(PROVIDERS)}")
@@ -76,6 +85,51 @@ class ModelsConfig(BaseModel):
         if self.default_voice and self.default_voice not in (voice_ids or [v.id for v in DEFAULT_VOICES]):
             raise ValueError(f"Default voice '{self.default_voice}' is not in the list")
         return self
+
+
+class FallbackProvider(Provider):
+    """Calls the first model of a chain that isn't resting; one whose quota runs out mid-way rests
+    (app.ai.rest) and the next is called at once. `spec` is the one that answered last."""
+
+    def __init__(self, registry: "ModelRegistry", chain: list[ModelSpec], first: Provider, http_client: Any = None):
+        super().__init__(chain[0], first.api_key, http_client)
+        self._registry, self._chain, self._first, self._http = registry, chain, first, http_client
+        self.accepts_audio, self.searches_web = first.accepts_audio, first.searches_web
+
+    def _each(self, ask: Callable[[Provider], Any], needs_audio: bool = False, needs_search: bool = False) -> Any:
+        problems = []
+        for spec in self._chain:
+            left = rest.resting(spec.id)
+            if left is not None:
+                problems.append(f"'{spec.id}' rests for {rest.duration(left)}")
+                continue
+            try:
+                provider = self._first if spec is self._chain[0] else self._registry._make(spec, self._http)
+            except MissingKeyError as exc:
+                problems.append(str(exc))
+                continue
+            if (needs_audio and not provider.accepts_audio) or (needs_search and not provider.searches_web):
+                continue
+            try:
+                answer = ask(provider)
+            except QuotaError as exc:
+                rest.rest(spec.id, exc.retry_after or 3600)
+                log.warning("model %s: quota used up (%s); trying the next", spec.id, exc)
+                problems.append(str(exc))
+                continue
+            if spec is not self._chain[0]:
+                log.info("model %s answered for %s", spec.id, self._chain[0].id)
+            self.spec, self.options = spec, dict(spec.options)
+            return answer
+        raise QuotaError("No model can answer now: " + "; ".join(problems),
+                         retry_after=min((rest.resting(s.id) or 0) for s in self._chain) or None)
+
+    def generate(self, prompt: str, images: list[ImageInput], schema: dict) -> RawResponse:
+        audio = any(i.mime_type.startswith("audio/") for i in images)
+        return self._each(lambda p: p.generate(prompt, images, schema), needs_audio=audio)
+
+    def generate_with_search(self, prompt: str, schema: dict) -> tuple[RawResponse, list[dict]]:
+        return self._each(lambda p: p.generate_with_search(prompt, schema), needs_search=True)
 
 
 class UnknownModelError(KeyError):
@@ -130,7 +184,21 @@ class ModelRegistry:
         return bool(getattr(self._providers.get(self.spec(model_id).provider), "accepts_audio", False))
 
     def provider(self, model_id: Optional[str] = None, http_client: Any = None) -> Provider:
-        spec = self.spec(model_id)
+        """The model to call: itself, or (while its quota is used up) its fallback."""
+        chain = self.chain(model_id)
+        first = self._make(chain[0], http_client)
+        if (len(chain) == 1 and rest.resting(chain[0].id) is None) or hasattr(first, "transcribe"):
+            return first
+        return FallbackProvider(self, chain, first, http_client)
+
+    def chain(self, model_id: Optional[str] = None) -> list[ModelSpec]:
+        """The model, then its fallback, the fallback's fallback... (each once)."""
+        chain = [self.spec(model_id)]
+        while chain[-1].fallback and chain[-1].fallback not in {s.id for s in chain}:
+            chain.append(self.spec(chain[-1].fallback))
+        return chain
+
+    def _make(self, spec: ModelSpec, http_client: Any = None) -> Provider:
         provider_cls = self._providers.get(spec.provider)
         if provider_cls is None:
             raise ProviderError(f"Unknown provider '{spec.provider}'")

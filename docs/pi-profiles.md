@@ -34,7 +34,9 @@ two optional changes on the `home-app` branch:
 Without this, SARA only knows whose soap it is when someone says so ("Raj's soap", "for Raj").
 With it, "my soap" works too. Send the person's name (or their id from `GET /people`) as
 `?person=` on `/voice` and `/voice/text`. The `X-Sara-Person` header works as well. The name must
-already exist on the backend: add it once by saying "add Raj", or with `POST /people`.
+already exist on the backend: add it once by saying "add Raj Sharma", or with `POST /people`. A
+first name works when only one person has it; with two Rajs, send the id or the full name (just
+"Raj" gets **409** "Which Raj: Raj Kumar or Raj Sharma?"). The id is safest.
 
 In `server/jetson.py`, `typed_command`:
 

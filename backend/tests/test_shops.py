@@ -277,7 +277,7 @@ def test_substitutes_preferences_and_ratings(api):
     assert "I went for Harvest Gold Brown Bread instead of Britannia Brown Bread." in result["summary"]
 
     # someone at home doesn't like that brand: never bought for everyone
-    raj = api.post("/people", json={"name": "Raj"}).json()["id"]
+    raj = api.post("/people", json={"name": "Raj Sharma"}).json()["id"]
     pref = api.post("/preferences", json={"person_id": raj, "brand": "harvest gold", "liking": -1, "note": "dry"})
     assert pref.status_code == 201, pref.text
     assert pref.json()["text"] == "Raj doesn't like harvest gold (dry)"
@@ -405,7 +405,7 @@ def test_cheapest_way_by_voice(api, voice):
 
 def test_likes_by_voice_and_undo(api, voice):
     from app.main import app
-    api.post("/people", json={"name": "Raj"})
+    api.post("/people", json={"name": "Raj Sharma"})
     bread = product(api, "Brown Bread", "g", brand="Britannia", package_size="400 g")
     to_buy(api, bread, "Brown Bread")
     z = FakeApp("zepto", "Zepto", [offer("zepto", "Britannia Brown Bread", 50, "400 g"),

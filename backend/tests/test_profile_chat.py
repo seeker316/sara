@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from helpers import FakeSource, ScriptedProvider, act, chat_answer, use_fakes, wav
+from helpers import FakeSource, ScriptedProvider, act, chat_answer, use_fakes, wav, full
 
 FIRST = "What do you do: work, study, something else?"
 
@@ -35,7 +35,7 @@ def command(client, ai, action, said="something", person=None) -> dict:
 
 
 def person(client, name) -> int:
-    return client.post("/people", json={"name": name}).json()["id"]
+    return client.post("/people", json={"name": full(name)}).json()["id"]
 
 
 def fact(topic, value):
@@ -43,10 +43,10 @@ def fact(topic, value):
 
 
 def test_adding_someone_by_voice_starts_a_chat_that_saves_answers(client, ai):
-    asked = command(client, ai, {"kind": "add_person", "person": "Raj"}, "add Raj")
-    assert asked["pending"] and asked["reply"] == "Add Raj to the household? Say yes or no."
+    asked = command(client, ai, {"kind": "add_person", "person": "Raj Sharma"}, "add Raj Sharma")
+    assert asked["pending"] and asked["reply"] == "Add Raj Sharma to the household? Say yes or no."
     added = text(client, "yes")
-    assert added["reply"] == (f"Added Raj to the household. Let's get to know you a little, Raj. {FIRST} "
+    assert added["reply"] == (f"Added Raj Sharma to the household. Let's get to know you a little, Raj. {FIRST} "
                               "You can say skip, or stop, any time.")
     raj = client.get("/people").json()[0]["id"]
 
@@ -175,7 +175,7 @@ def test_screen_chat(client, ai):
 
 
 def test_undo_in_the_chat(client, ai):
-    command(client, ai, {"kind": "add_person", "person": "Raj"}, "add Raj")
+    command(client, ai, {"kind": "add_person", "person": "Raj Sharma"}, "add Raj Sharma")
     text(client, "yes")
     ai.chat = chat_answer("Nice!", "What's your favourite food?", facts=[fact("hobby", "plays badminton")])
     text(client, "badminton")
@@ -184,11 +184,11 @@ def test_undo_in_the_chat(client, ai):
     raj = client.get("/people").json()[0]["id"]
     assert client.get(f"/people/{raj}/about").json() == []
     # undoing again takes Raj out, chat and all
-    assert text(client, "undo")["reply"] == "Undone: Added Raj to the household."
+    assert text(client, "undo")["reply"] == "Undone: Added Raj Sharma to the household."
     assert client.get("/people").json() == []
 
 
-def test_voice_answers_are_kept_and_deleted_with_the_person(client, ai):
+def test_voice_answers_are_kept_and_remembered_after_the_person_is_deleted(client, ai):
     from app.config import get_settings
     raj = person(client, "Raj")
     command(client, ai, {"kind": "get_to_know", "person": "Raj"}, "get to know Raj")
@@ -207,8 +207,22 @@ def test_voice_answers_are_kept_and_deleted_with_the_person(client, ai):
     assert oct(os.stat(folder).st_mode & 0o777) == "0o700"
 
     gone = client.delete(f"/people/{raj}").json()
-    assert gone["voice_samples_removed"] == 1 and gone["facts_removed"] == 1
-    assert not files[0].exists()
+    assert gone["remembered"] and gone["voice_samples_removed"] == 0 and gone["facts_removed"] == 0
+    assert files[0].exists()  # SARA still remembers their voice, in case they come back
+
+
+def test_a_recording_that_cant_be_kept_still_gets_its_reply(client, ai):
+    from app.config import get_settings
+    raj = person(client, "Raj")
+    get_settings().voice_samples_dir.write_text("not a folder")  # as when SARA may not write there
+    command(client, ai, {"kind": "get_to_know", "person": "Raj"}, "get to know Raj")
+    ai.heard = {"text": "I play badminton on Sundays", "english": "I play badminton on Sundays", "language": "en"}
+    ai.chat = chat_answer("Nice!", "What's your favourite food?", facts=[fact("hobby", "plays badminton on Sundays")])
+    response = client.post("/voice", content=wav(2), headers={"Content-Type": "audio/wav"})
+    assert response.status_code == 200, response.text
+    assert response.json()["reply"] == "Nice! What's your favourite food?"
+    assert client.get(f"/people/{raj}/voice-samples").json() == []
+    assert [f["fact"] for f in client.get(f"/people/{raj}/about").json()] == ["plays badminton on Sundays"]
 
 
 def test_facts_by_voice_outside_a_chat(client, ai):

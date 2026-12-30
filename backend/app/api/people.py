@@ -12,9 +12,10 @@ from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, update
 from sqlmodel import Session, SQLModel, col, select
 
+from app import people
 from app.ai.registry import ModelRegistry, get_registry
 from app.api.ai import http_errors
-from app.api.schemas import (ChatAnswer, ChatTurnRead, FactCreate, FactRead, PersonCreate, PersonDeleted, PersonRead,
+from app.api.schemas import (BondRead, ChatAnswer, ChatTurnRead, FactCreate, FactRead, PersonCreate, PersonDeleted, PersonRead,
                              VoiceSampleRead)
 from app.api.speech import speech_url
 from app.commands.act import FACT_TOPICS, PENDING
@@ -22,6 +23,7 @@ from app.config import get_settings
 from app.db.models import (CategoryStyle, DietRule, Person, PersonFact, Preference, ProfileChat, QualityWant, Routine,
                            ShoppingItem, StockLot, TasteQuestion, TasteSignal, VoiceCommand, VoiceSample)
 from app.db.session import get_session
+from app.persona import bond as bonds
 from app.profile import chat as profile_chat
 from app.shops.registry import ShopRegistry, get_shop_registry
 
@@ -35,15 +37,15 @@ def _get(session: Session, person_id: int) -> Person:
     return person
 
 
-def _clean(name: str) -> str:
-    return " ".join(name.split())
-
-
-def _taken(session: Session, name: str, but: int | None = None) -> bool:
-    query = select(Person).where(func.lower(Person.name) == name.lower())
-    if but is not None:
-        query = query.where(Person.id != but)
-    return session.exec(query).first() is not None
+def _names(body: PersonCreate) -> tuple[str, str]:
+    """The first and last name asked for (both needed, so two Rajs aren't mixed up)."""
+    if body.first_name and body.first_name.strip():
+        first, last = " ".join(body.first_name.split()), " ".join((body.last_name or "").split()) or None
+    else:
+        first, last = people.split_name(body.name or "")
+    if not first or not last:
+        raise HTTPException(422, "Please give a first and last name")
+    return first, last
 
 
 @router.get("", response_model=list[PersonRead])
@@ -53,10 +55,13 @@ def list_people(session: Session = Depends(get_session)):
 
 @router.post("", response_model=PersonRead, status_code=201)
 def create_person(body: PersonCreate, session: Session = Depends(get_session)):
-    name = _clean(body.name)
-    if _taken(session, name):
-        raise HTTPException(409, f"'{name}' already exists")
-    person = Person(name=name)
+    """Add someone, with a first and a last name. If SARA remembers someone of that name (their
+    profile was deleted), she asks them if that's them when they first talk, or in their
+    getting-to-know chat."""
+    person = Person()
+    people.set_name(person, *_names(body))
+    if people.named(session, person.name):
+        raise HTTPException(409, f"'{person.name}' already exists")
     session.add(person)
     session.commit()
     session.refresh(person)
@@ -67,10 +72,10 @@ def create_person(body: PersonCreate, session: Session = Depends(get_session)):
 def rename_person(person_id: int, body: PersonCreate, session: Session = Depends(get_session)):
     """Rename someone. Everything of theirs follows (it is stored by id, not by name)."""
     person = _get(session, person_id)
-    name = _clean(body.name)
-    if _taken(session, name, but=person.id):
-        raise HTTPException(409, f"'{name}' already exists")
-    person.name = name
+    first, last = _names(body)
+    if people.named(session, people.full_name(first, last), but=person.id):
+        raise HTTPException(409, f"'{people.full_name(first, last)}' already exists")
+    people.set_name(person, first, last)
     session.add(person)
     session.commit()
     session.refresh(person)
@@ -79,7 +84,7 @@ def rename_person(person_id: int, body: PersonCreate, session: Session = Depends
 
 # their own rows, deleted with them
 _THEIRS = ("routine", "preference", "dietrule", "qualitywant", "categorystyle", "tastesignal", "tastequestion",
-           "personfact", "profilechat", "voicesample")
+           "personfact", "profilechat", "voicesample", "bond")
 
 
 @router.delete("/{person_id}", response_model=PersonDeleted)
@@ -87,10 +92,11 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
                                                                    "stock to this person instead of nobody"),
                   session: Session = Depends(get_session)):
     """Remove someone from the household. Their personal stock stays, belonging to nobody (say or
-    set whose it is) or to `give_to`; their routines, likes, diet rules, what SARA learned about them
-    and their kept voice recordings go, their shopping-list entries become
-    everyone's, and their name is taken off the history (who bought, used or said what). Can't be
-    undone."""
+    set whose it is) or to `give_to`; their routines, likes and diet rules go; their shopping-list
+    entries become everyone's, and their name is taken off the history (who bought, used or said
+    what). SARA still remembers them: how she feels about them, what she learnt about them and
+    their voice recordings are kept, and if a new profile with the same full name turns out to be
+    them (she asks), it all comes back. Can't be undone."""
     person = _get(session, person_id)
     if give_to is not None and (give_to == person.id or session.get(Person, give_to) is None):
         raise HTTPException(422, "give_to must be someone else in the household")
@@ -113,7 +119,13 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
     facts = session.exec(select(func.count()).select_from(PersonFact).where(PersonFact.person_id == person.id)).one()
     samples = session.exec(select(func.count()).select_from(VoiceSample).where(
         VoiceSample.person_id == person.id)).one()
+    former = people.remember(session, person)  # before their chats go (her notes and recordings stay)
+    facts -= session.exec(select(func.count()).select_from(PersonFact).where(PersonFact.former_id == former.id)).one() \
+        if former else 0
+    samples -= session.exec(select(func.count()).select_from(VoiceSample).where(
+        VoiceSample.former_id == former.id)).one() if former else 0
     profile_chat.forget_chats(session, person.id)
+    bonds.forget(session, person.id)
     if give_to is not None:
         session.execute(update(StockLot).where(StockLot.owner_id == person.id).values(owner_id=give_to))
     session.flush()
@@ -127,7 +139,8 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
                             routines_removed=len(routines),
                             preferences_removed=len(preferences) + len(tastes) - sum(isinstance(t, (TasteSignal,
                                                                                    TasteQuestion)) for t in tastes),
-                            list_entries_for_everyone=entries, facts_removed=facts, voice_samples_removed=samples)
+                            list_entries_for_everyone=entries, facts_removed=facts, voice_samples_removed=samples,
+                            remembered=former is not None)
     session.delete(person)
     session.commit()
     return deleted
@@ -249,3 +262,19 @@ def delete_voice_samples(person_id: int, session: Session = Depends(get_session)
     removed = profile_chat.delete_samples(session, person_id)
     session.commit()
     return {"removed": removed}
+
+
+@router.get("/{person_id}/bond", response_model=BondRead)
+def get_bond(person_id: int, session: Session = Depends(get_session)):
+    """How SARA feels about them (never shown on the screen; for a look behind the scenes):
+    -100..100 each, her note on how she wants to be with them, and how they talk to her.
+    Read only on purpose: her feelings change only through how she's treated, and with time."""
+    _get(session, person_id)
+    bond = bonds.bond_of(session, person_id)
+    bonds.fade(bond)
+    mood, strength = bonds.mood_of(session)
+    return BondRead(person_id=person_id, warmth=round(bond.warmth, 1), trust=round(bond.trust, 1),
+                    play=round(bond.play, 1), flirt=round(bond.flirt, 1), annoyed=round(bond.annoyed, 1),
+                    stance=bond.stance or None, style=bond.style or None, talks=bond.talks,
+                    last_talk_at=bond.last_talk_at, sara_mood=mood, sara_mood_strength=strength)
+

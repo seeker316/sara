@@ -32,6 +32,8 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Catalog | `/products`, `GET /barcodes/{code}`, `POST /barcodes/scan`, `/people`, `/stores` |
 | Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
 | AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models), `GET /ai/usage?days=7` (calls, tokens, cost) |
+| Home | `GET/PUT /home` (the city used for the weather) |
+| Reset | `GET /reset`, `POST /reset/start`, `POST /reset/{id}/confirm` (restore defaults, approved by two emailed codes) |
 
 With `SARA_API_TOKEN` set, every endpoint except `/health` needs the header `X-Sara-Token`.
 Confirmed drafts also go to the training archive (`data/dataset/`); export it with
@@ -138,8 +140,20 @@ SARA works out when each thing runs out, without writing anything in the backgro
 - **The shopping list** is one list; each entry can be for someone (`for_id`, "Juice (for
   Prateek)", shown in `label`). A personal product can be on it once per person, and buying
   someone's ticks off only their entry.
+- **People** have a first and a last name (`POST /people` with `first_name` and `last_name`, or
+  `name: "Raj Sharma"`; one name alone is refused), so two Rajs aren't mixed up. "add Raj" by
+  voice asks "What's Raj's last name?" first. SARA calls people by their first name, or the full
+  name when two share it; "Raj's soap" with two Rajs asks "Which Raj: Raj Kumar or Raj Sharma?".
+  People added before last names were asked get asked for theirs (about once a day, after a
+  command of theirs) until they answer.
 - **People** can be renamed (`PATCH /people/{id}`) and deleted (`DELETE /people/{id}`,
   `?give_to=` hands their stock to someone else). These should need a login later.
+- **SARA remembers deleted people.** Their tastes, rules, routines and chats go, but her bond
+  with them, what she learnt about them and their voice recordings are kept (`remembered` in the
+  answer). When a new profile has the same full name, she asks "Are you the Raj Sharma who was
+  here before?" (in their getting-to-know chat, or after their next command): yes brings it all
+  back and she says she remembers them; no starts fresh. With voice recognition (later) their
+  voice will have to match too. Undoing "add Raj" after that keeps remembering them.
 
 The HMI side of all this is in [docs/hmi-people-and-stock.md](../docs/hmi-people-and-stock.md).
 
@@ -152,16 +166,32 @@ the Jetson as soon as the reply is ready, so it is usually waiting by the time t
 "2 litres", "₹45/kg" is "45 rupees per kilogram").
 
 - **Voices** are listed in `models.yaml` under `voices:` (`GET /voices`). Engines: `piper`
-  (local, on the Jetson, about 3× faster than real time there) and `openai_speech` (any
-  OpenAI-compatible `/audio/speech` API). Without a `voices:` section there is one voice,
+  (local, on the Jetson, about 3× faster than real time there), `gemini_speech` (below) and
+  `openai_speech` (any OpenAI-compatible `/audio/speech` API). Without a `voices:` section there is one voice,
   `sara` (Piper, en_US-lessac-medium). Piper voice files go in `data/voices` (on the Jetson,
   `/srv/sara/config/voices`): `python -m piper_tts.download_voices --download-dir <folder>
   en_US-lessac-medium hi_IN-priyamvada-medium`.
+- **Gemini voices** (`gemini_speech`: `sara-gemini-lite`, `sara-gemini`, `sara-gemini-2.5` in
+  `models.example.yaml`) sound natural and keep one voice (Kore) for English and Hindi
+  (`languages: [hi]`: spoken Hindi gets the reply in Hindi from the same voice). Leave out
+  `options.style`: the 3.8 models read a style instruction aloud. Each reply takes about 3–5 s
+  on Gemini 3.8 Flash Lite or Flash (12–30 s on 2.5) and needs the internet and the Gemini key.
+  The free tier allows 10 replies a day per model (and 3 a minute), so daily use needs billing
+  (about ₹0.15–0.25 a reply). When a Gemini voice can't speak (no internet, no quota, too slow:
+  `options.timeout`, 10 s), its `fallback` (Piper) speaks instead, in Hindi too when there's a
+  Piper Hindi voice; that recording isn't kept, and the fallback speaks straight away for a
+  minute, or until the quota resets when Gemini says so (at most a day). Choosing the voice
+  again with `PUT /settings` tries it at once.
 - **Switching.** The voice and the models for commands, listening and photos can be changed
   while SARA runs: `GET /settings` shows each choice, where it comes from (`set`, `env` or
   `default`) and the options; `PUT /settings` with `{"voice": "sara-hindi"}` or
   `{"command_model": null}` (back to the .env choice) changes them. By voice: "switch to the
   Hindi voice", "use the fast model for photos". Undo works for both.
+- **Used-up quotas.** When a model's quota runs out (Gemini's free tier: a daily limit per
+  model), SARA doesn't retry or wait: that model rests until the time the provider gives, and its
+  `fallback` in models.yaml is used meanwhile (each Gemini model has its own free quota). With no
+  fallback left, it says so at once. Choosing the model again with `PUT /settings` tries it at
+  once.
 - **In the language spoken.** Spoken (or typed) Hindi and Hinglish get the reply said in Hindi,
   by a voice whose `language` is `hi`: the command model puts the English reply into Devanagari
   first (in the background; the screen keeps the English text). English stays English. If it
@@ -266,10 +296,99 @@ stocked. It reacts to each answer and picks the next question from what was said
   /voice/{id}/confirm` or `/cancel`, then the chat goes on.
 - Spoken answers are kept on the Jetson in `data/voice-samples/<person>/` (readable by SARA only,
   never sent anywhere, at most `SARA_VOICE_SAMPLES_MAX`, 20, each), for recognising voices
-  later. `GET/DELETE /people/{id}/voice-samples`; deleting the person deletes them too. Turn it
+  later. `GET/DELETE /people/{id}/voice-samples`; deleting the person keeps them (SARA remembers
+  them, see People). Turn it
   off with `SARA_KEEP_VOICE_SAMPLES=false`, or the chat with `SARA_PROFILE_CHAT=false`.
 - One model call per answer, about 1.1k input tokens (`SARA_PROFILE_CHAT_MODEL`, else the
   command model).
+
+## SARA's personality
+
+Every reply is said SARA's way (`app/persona/`): caring and warm at heart, with her own moods,
+and a bond with each person that grows from how they treat her. Nerdy talk gets nerdy back, care
+gets care, rudeness and insults get roasted (no holding back, and she holds a grudge until
+an apology), and flirting is sometimes dodged, sometimes played along
+with (more often the closer she is to them). With time she decides for herself how she wants to
+be with each person.
+
+- One model call per reply (`SARA_PERSONALITY_MODEL`, else the command model; about 800 input
+  tokens). It sees who is talking (the person picked or named), her note on how she is with
+  them, what she knows about them, the last `SARA_PERSONALITY_HISTORY` (3) exchanges, their tone
+  of voice (from the speech call) and the plain reply. A reply in Hindi comes from the same
+  call, so it takes no extra translation call.
+- The plain reply is the truth: hers is used only when it keeps every number and name, still
+  asks when the plain one asks, and isn't too long. A failing, resting or slow model (more than
+  `SARA_PERSONALITY_TIMEOUT`, 5 s) gives the plain reply, so commands never fail because of it.
+- Her bond with each person (warmth, trust, play, flirt, annoyed, from -100 to 100) moves at most
+  10 per exchange; annoyance halves every `SARA_BOND_ANNOYANCE_HALF_LIFE_HOURS` (6). She rewrites
+  her note on how to be with someone at the first talk, after 3, 6 and 12 talks, then every 10,
+  and after a big moment. Small talk ("thanks", "how's it going") is answered as herself. Her
+  mood (one for the home) fades back to content within about 3 hours. New things people tell
+  her are kept as facts about them.
+- Part of SARA, not a setting: nothing on the screen or in `PUT /settings` changes her moods or
+  how she is with someone; only how she's treated (and time) does. To look behind the scenes,
+  read only: `GET /people/{id}/bond`. Deleting the person (or undoing "add Raj") removes it.
+- `SARA_PERSONALITY=false` gives the plain replies.
+
+### Talking to SARA
+
+Not everything is a chore: greetings, chat and questions are answered by SARA as herself.
+- The command model tells talk apart: a greeting, chat or a question (`talk`), the weather
+  (`weather`), a fact worth checking (`look_up`), something she can't do (`cant_do`, with the
+  reason), or something she didn't catch or that was cut off (`unclear`, with a question back).
+  It sees the last 3 exchanges from the past 10 minutes, so follow-ups work ("aur kal?").
+- She answers questions from what she knows (recipes, maths, advice), up to about 60 spoken
+  words; when a fuller answer helps (a recipe's steps) it comes as `details` for the screen.
+  Home actions stay at about 30 words.
+- Free lookups, no keys (`app/lookup/`, `SARA_LOOKUPS`): the weather from Open-Meteo, for the
+  home city (`SARA_HOME_PLACE`, Bengaluru; `PUT /home` changes it) or a place named; facts from
+  Wikipedia. Only the place or topic is sent, never anyone's name. Live news, scores and prices
+  aren't available yet: she says so.
+- Only her name ("SARA", "Hey SARA") gets "Haan, bolo?" straight away, with no model call.
+- Talk waits up to `SARA_PERSONALITY_TALK_TIMEOUT` (8 s) for her; if her reply fails, she says a
+  short line of her own ("My brain's lagging a bit, ask me again?"), never "can't do that".
+- Limits, in character: roasts, flirting and teasing stay; explicit sexual talk, dangerous
+  how-tos and asks for money get a joke and a dodge; health and legal worries get the general
+  idea and "see a doctor or lawyer".
+- `listening` in the voice answer is true when she asked something (or was only called by
+  name): the screen keeps the mic open for the answer.
+- Cost: talk is 2 model calls (3 when spoken), like a command; her name alone is none.
+
+## Restore defaults
+
+Clears the household back to a fresh SARA, once two people agree: each gets a 6-digit code by
+email, and both codes are needed. On the screen only, never by voice.
+
+- **Cleared:** everyone's profiles, what SARA knows about them, her bond with each person (and
+  with people deleted before), voice recordings, likes, diet rules and other preferences,
+  routines, the stock and the shopping list, every `PUT /settings` choice (voice, models, apps
+  on/off, her mood) and the spoken-reply cache. Products go back to shared, with the default
+  warning time.
+- **Kept:** the training archive (`data/dataset/`, `data/uploads/`), what was said to SARA (with
+  the names taken off), the AI's guesses and the AI-call log, the product catalog and prices,
+  bills and spending, and the shop app sign-ins. Undo can't reach past a reset.
+- **How:** `POST /reset/start` with both approvers' emails (exactly the two configured, any
+  order) emails a code to each; `POST /reset/{request_id}/confirm` with both codes, within
+  `SARA_RESET_CODE_MINUTES` (10), does it. 5 wrong tries void the request; at most 3 requests an
+  hour. Both approvers get an email when it's done. Codes are kept only as hashes in memory: a
+  restart voids a request.
+- **Backup:** just before clearing, the database and the voice recordings are copied to
+  `data/database/reset-backups/<time>/` (on the Jetson, `/srv/sara/database/reset-backups/`) and
+  deleted after `SARA_RESET_BACKUP_DAYS` (7).
+
+Set up in the env file (never in git):
+
+```
+SARA_RESET_EMAILS=first@example.com,second@example.com
+SARA_SMTP_USER=the.sending.account@gmail.com
+SARA_SMTP_PASSWORD=the app password
+# SARA_SMTP_HOST=smtp.gmail.com  SARA_SMTP_PORT=465  SARA_SMTP_FROM= (empty: the user)
+```
+
+The Gmail app password: on the sending account turn on 2-Step Verification, then
+myaccount.google.com/apppasswords, make one named "SARA" and paste the 16 letters (spaces don't
+matter). It only sends mail; remove it there to stop. `GET /reset` says `ready: true` once
+everything is set (the emails are never shown).
 
 ## Try grocery photos from the terminal
 

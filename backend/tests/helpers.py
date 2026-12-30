@@ -2,6 +2,7 @@
 
 import io
 import json
+import sqlite3
 import wave
 from io import BytesIO
 from typing import Optional
@@ -117,11 +118,19 @@ class ScriptedProvider(Provider):
         self.trait_prompts = []
         self.chat = chat_answer()  # the getting-to-know answer, or a list of them (one per turn)
         self.chat_prompts = []
+        self.persona = persona_answer()  # SARA's way of saying the reply, or a list (one per reply)
+        self.persona_prompts = []
         self.prompts = []
         self.images = []
         self.media = []
 
     def generate(self, prompt, images, schema):
+        if "voice and personality of a home assistant" in prompt:  # the reply said SARA's way: kept apart
+            self.persona_prompts.append(prompt)
+            answer = self.persona.pop(0) if isinstance(self.persona, list) else self.persona
+            if isinstance(answer, Exception):
+                raise answer
+            return RawResponse(answer if isinstance(answer, str) else json.dumps(answer), Usage(800, 120), "STOP")
         if "voice of SARA" in prompt:  # a reply put in Hindi to be spoken, in the background: kept apart
             self.said_in_prompts.append(prompt)
             text = self.said_in if isinstance(self.said_in, str) else json.dumps(self.said_in)
@@ -145,6 +154,15 @@ class ScriptedProvider(Provider):
             answer = self.command
         text = answer if isinstance(answer, str) else json.dumps(answer)
         return RawResponse(text, Usage(1000, 100), "STOP")
+
+
+def persona_answer(reply="Done, love! Anything else?", read=("neutral",), mood="content", strength=0.3,
+                   stance=None, style=None, remember=None, spoken=None, **bond):
+    """One answer of the persona model (app.persona)."""
+    steps = {k: 0 for k in ("warmth", "trust", "play", "flirt", "annoyed")}
+    steps.update(bond)
+    return {"reply": reply, "spoken": spoken, "read": list(read), "bond": steps, "mood": mood,
+            "mood_strength": strength, "style": style, "stance": stance, "remember": remember}
 
 
 def chat_answer(reaction="Nice!", next_question="What's your favourite food?", **fields):
@@ -278,3 +296,21 @@ def use_shops(app, apps, stores=None, planner=None, shops_dir=None):
     registry = ShopRegistry(config, Path(shops_dir or "."), apps={a.id: a for a, _, _ in apps})
     app.dependency_overrides[get_shop_registry] = lambda: registry
     return registry
+
+
+def copy_db(template, data_dir) -> None:
+    """Give a test its own copy of the template database."""
+    target = data_dir / "database" / "sara.db"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(template) as source, sqlite3.connect(target) as copy:
+        source.backup(copy)
+    source.close()
+    copy.close()
+
+
+SURNAMES = {"Prateek": "Kumar", "Raj": "Sharma"}
+
+
+def full(name: str) -> str:
+    """A full name for a test person ("Raj" -> "Raj Sharma"); names with a last name stay."""
+    return name if " " in name.strip() else f"{name} {SURNAMES.get(name, 'Singh')}"

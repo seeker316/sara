@@ -16,6 +16,7 @@ anywhere) for recognising voices later, and deleted with them.
 One model call per answer (about 2k tokens); the opening question, skip and stop need none.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -27,7 +28,7 @@ from typing import Optional
 from pydantic import BaseModel
 from sqlmodel import Session, col, select
 
-from app import choices
+from app import choices, people
 from app.ai.base import ProviderError
 from app.ai.extract import ExtractionFailedError, prompt_template, run_structured
 from app.ai.usage import note_call
@@ -178,7 +179,10 @@ def start(session: Session, person: Person, source: str = "voice") -> ProfileCha
     for other in session.exec(select(ProfileChat).where(ProfileChat.status == OPEN)).all():
         other.status, other.question, other.queued = STOPPED, None, None
         session.add(other)
-    chat = ProfileChat(person_id=person.id, source=source, question=QUESTIONS[0], asked=1)
+    if people.former_match(session, person) is not None:  # first: are they who she remembers?
+        chat = ProfileChat(person_id=person.id, source=source, purpose=RECONNECT, question=_were_you_here(person))
+    else:
+        chat = ProfileChat(person_id=person.id, source=source, question=QUESTIONS[0], asked=1)
     session.add(chat)
     session.commit()
     session.refresh(chat)
@@ -187,9 +191,11 @@ def start(session: Session, person: Person, source: str = "voice") -> ProfileCha
 
 
 def opening(chat: ProfileChat, person: Person) -> str:
+    if chat.purpose != GET_TO_KNOW:
+        return chat.question or ""
     keep = (" I'll keep your spoken answers here at home, to learn your voice."
             if get_settings().keep_voice_samples and chat.source == "voice" else "")
-    return (f"Let's get to know you a little, {person.name}. {chat.question} "
+    return (f"Let's get to know you a little, {people.first_name(person)}. {chat.question} "
             f"You can say skip, or stop, any time.{keep}")
 
 
@@ -223,7 +229,7 @@ def _end(session: Session, chat: ProfileChat, status: str) -> str:
     _touch(session, chat)
     session.flush()
     person = session.get(Person, chat.person_id)
-    name = person.name if person else "you"
+    name = people.first_name(person) if person else "you"
     noted = notes(session, chat)
     if not noted:
         return (f"Thanks, {name}, nice to meet you!" if status == FINISHED
@@ -296,6 +302,11 @@ def follow_up(session: Session, outcome: Optional[Outcome]) -> Optional[Outcome]
         chat = start(session, person, source="voice" if command.source == "voice" else "screen")
         extra.append(opening(chat, person))
         outcome.chat_id = chat.id
+    if not extra and person is None and not outcome.pending and not outcome.reply.rstrip().endswith("?"):
+        asked = _ask_about_name(session, command)  # never on top of a question of her own
+        if asked is not None:
+            extra.append(opening(asked, session.get(Person, asked.person_id)))
+            outcome.chat_id = asked.id
     if extra:
         outcome.reply = " ".join(p for p in [outcome.reply, *extra] if p)
         if not command.reply:  # "get to know me" (else the command keeps its own reply, for undo)
@@ -322,12 +333,13 @@ def _said(session: Session, chat: Optional[ProfileChat], text: str, english: Opt
 def _prompt(session: Session, chat: ProfileChat, person: Person, text: str, english: Optional[str]) -> str:
     from app.context.builder import preference_lines
     turns = _list(chat.turns)[-6:]
-    earlier = "\n".join(f'SARA: "{t["q"]}" {person.name}: "{t["a"]}"' for t in turns) or "(this was the first question)"
+    name = people.first_name(person)
+    earlier = "\n".join(f'SARA: "{t["q"]}" {name}: "{t["a"]}"' for t in turns) or "(this was the first question)"
     known = preference_lines(session, person.id, max_chars=400)
     left = max(0, get_settings().profile_chat_max_questions - chat.asked)
     english_line = f'\nIn English: "{english}"' if english and english != text else ""
     return prompt_template("profile_chat.md").format(
-        person=person.name, question=chat.question, answer=text, english=english_line, turns=earlier,
+        person=name, question=chat.question, answer=text, english=english_line, turns=earlier,
         known="\n".join(known) or "(nothing yet)", left=left, schema=json.dumps(SCHEMA, separators=(",", ":")))
 
 
@@ -360,6 +372,8 @@ def answer(session: Session, registry, chat: ProfileChat, text: str, english: Op
         _touch(session, chat)
         session.commit()
         return None, 0
+    if chat.purpose != GET_TO_KNOW:
+        return _answer_about_name(session, chat, person, text, english, language, force)
     if _is(text, english, _STOP):
         return _said(session, chat, text, english, _end(session, chat, STOPPED), language), 0
     if _is(text, english, _UNDO):
@@ -427,6 +441,161 @@ def answer(session: Session, registry, chat: ProfileChat, text: str, english: Op
     return outcome, call.latency_ms
 
 
+# ---------- names: "what's your last name?" and "are you the Raj Sharma who was here before?" ----------
+
+GET_TO_KNOW, RECONNECT, LAST_NAME = "get_to_know", "reconnect", "last_name"
+ASK_AGAIN_AFTER = timedelta(hours=20)  # at most about once a day
+_YES = {"yes", "yeah", "yep", "yup", "haan", "ha", "han", "hanji", "haanji", "sure", "correct", "right", "exactly"}
+_NO = {"no", "nope", "nah", "nahi", "nahin", "na", "never", "not"}
+_ME_PHRASES = ("that's me", "thats me", "it's me", "its me", "it is me", "that was me", "same person", "main hi")
+_NAME_FILLER = re.compile(r"^(?:(?:yes|yeah|okay|ok|so|well|haan|ha|ji|sara)[ ,.!]+)*(?:(?:it'?s|it is|my|mera|meri|"
+                          r"last name|surname|family name|is|hai|i'?m|i am|main|naam|the)\s+)*", re.I)
+_NAME_TAIL = re.compile(r"\s+(?:hai|hain|he|ji|only|bas)$", re.I)
+_NAME_WORD = re.compile(r"^[^\W\d_][\w'.-]*$")
+
+
+def _were_you_here(person: Person) -> str:
+    return f"Wait, {person.name}? Are you the {person.name} who was here before?"
+
+
+def _due(person: Person, now) -> bool:
+    return person.name_asked_at is None or now - as_utc(person.name_asked_at) >= ASK_AGAIN_AFTER
+
+
+def _ask_about_name(session: Session, command: VoiceCommand) -> Optional[ProfileChat]:
+    """After a command from someone known: if they may be someone SARA remembers, ask that; if
+    they were added without a last name, ask for it. At most about once a day, never in the middle
+    of something else."""
+    if command.person_id is None or command.source == SOURCE or command.status != DONE or open_chat(session):
+        return None
+    person = session.get(Person, command.person_id)
+    now = utcnow()
+    if person is None or not _due(person, now):
+        return None
+    if people.former_match(session, person) is not None:
+        purpose, question = RECONNECT, _were_you_here(person)
+    elif not person.last_name:
+        purpose, question = LAST_NAME, (f"By the way, {people.first_name(person)}, sorry, I never asked your "
+                                        "last name, so I don't mix you up with someone else. What is it?")
+    else:
+        return None
+    person.name_asked_at = now
+    session.add(person)
+    chat = ProfileChat(person_id=person.id, source="voice" if command.source == "voice" else "screen",
+                       purpose=purpose, question=question)
+    session.add(chat)
+    session.flush()
+    log.info("asking person %d about their name (%s)", person.id, purpose)
+    return chat
+
+
+def _yes_no(text: str, english: Optional[str]) -> Optional[bool]:
+    for said in (text, english or ""):
+        low = said.lower()
+        if any(p in low for p in _ME_PHRASES):
+            return True
+        words = re.findall(r"[a-z']+", low)
+        if not words or len(words) > 8:
+            continue
+        if words[0] in _NO or "not me" in low:
+            return False
+        if words[0] in _YES:
+            return True
+    return None
+
+
+def _last_name_in(text: str) -> Optional[str]:
+    said = " ".join(text.strip().strip(".!?").split())
+    said = _NAME_TAIL.sub("", _NAME_FILLER.sub("", said)).strip(" ,.!?")
+    words = said.split()
+    if 1 <= len(words) <= 3 and all(_NAME_WORD.match(w) for w in words):
+        return people.tidy(said)
+    return None
+
+
+def _remembered(session: Session, person: Person) -> str:
+    """One thing SARA remembers about someone who's back, for the plain reply."""
+    fact = session.exec(select(PersonFact).where(PersonFact.person_id == person.id)
+                        .order_by(col(PersonFact.id).desc())).first()
+    return f" I remember: {fact.fact}." if fact else ""
+
+
+def _name_said(session: Session, chat: ProfileChat, text: str, english: Optional[str], reply: str,
+               language: Optional[str]) -> Outcome:
+    outcome = _said(session, chat, text, english, reply, language)
+    outcome.chat_id, outcome.chat_person_id = chat.id, chat.person_id
+    return outcome
+
+
+def _answer_about_name(session: Session, chat: ProfileChat, person: Person, text: str, english: Optional[str],
+                       language: Optional[str], force: bool) -> tuple[Optional[Outcome], int]:
+    """The answer to "what's your last name?" or "are you the Raj Sharma who was here before?".
+    Something else ends the question (asked again another day) and is done as usual."""
+    now = utcnow()
+    first = people.first_name(person)
+    if _is(text, english, _STOP | _SKIP):
+        chat.status, chat.question = STOPPED, None
+        _touch(session, chat)
+        return _name_said(session, chat, text, english, "No problem.", language), 0
+    if chat.purpose == RECONNECT:
+        yes = _yes_no(text, english)
+        former = people.former_match(session, person)
+        if yes is None or former is None:
+            return _not_about_name(session, chat, text, english, language, force)
+        if yes:
+            people.reconnect(session, person, former, now)
+            chat.status, chat.question = FINISHED, None
+            reply = f"I knew it! Welcome back, {first}.{_remembered(session, person)}"
+            log.info("person %d is someone SARA remembered (former %d)", person.id, former.id)
+        else:
+            person.former_answered_at = now
+            session.add(person)
+            reply = f"Oh, sorry, my mistake! Nice to meet you, {first}."
+            if get_settings().profile_chat:  # a fresh start: get to know them
+                chat.purpose, chat.question, chat.asked = GET_TO_KNOW, QUESTIONS[0], 1
+                reply += f" Let's get to know you a little. {chat.question}"
+            else:
+                chat.status, chat.question = FINISHED, None
+        _touch(session, chat)
+        session.commit()
+        return _name_said(session, chat, text, english, reply, language), 0
+    last = _last_name_in(text) or (_last_name_in(english) if english else None)
+    if last is None:
+        return _not_about_name(session, chat, text, english, language, force)
+    full = people.full_name(first, last)
+    if people.named(session, full, but=person.id):
+        chat.status, chat.question = STOPPED, None
+        _touch(session, chat)
+        session.commit()
+        return _name_said(session, chat, text, english, f"Hmm, there's already a {full} here. I'll ask you again "
+                     "another time.", language), 0
+    people.set_name(person, first, last)
+    session.add(person)
+    session.flush()
+    reply = f"{person.name}, got it. Thanks!"
+    if people.former_match(session, person) is not None:  # the full name is someone she remembers
+        chat.purpose, chat.question = RECONNECT, _were_you_here(person)
+        reply = f"{person.name}, got it. {chat.question}"
+    else:
+        chat.status, chat.question = FINISHED, None
+    _touch(session, chat)
+    session.commit()
+    return _name_said(session, chat, text, english, reply, language), 0
+
+
+def _not_about_name(session: Session, chat: ProfileChat, text: str, english: Optional[str],
+                    language: Optional[str], force: bool) -> tuple[Optional[Outcome], int]:
+    if force:  # typed into the chat card: ask again
+        _touch(session, chat)
+        session.commit()
+        again = ("Just yes or no: " if chat.purpose == RECONNECT else "Sorry, just your last name: ") + (chat.question or "")
+        return _said(session, chat, text, english, again, language), 0
+    chat.status, chat.question = STOPPED, None
+    _touch(session, chat)
+    session.commit()
+    return None, 0
+
+
 # ---------- voice samples ----------
 
 _EXTENSIONS = {"audio/wav": ".wav", "audio/x-wav": ".wav", "audio/wave": ".wav", "audio/webm": ".webm",
@@ -445,14 +614,20 @@ def keep_sample(session: Session, person_id: int, chat_id: Optional[int], audio:
         return None
     root = settings.voice_samples_dir
     folder = root / str(person_id)
-    folder.mkdir(parents=True, exist_ok=True)
-    for path in (root, folder):
-        os.chmod(path, 0o700)
     ext = _EXTENSIONS.get((content_type or "").split(";")[0].strip().lower(), ".bin")
     name = f"{utcnow():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}{ext}"
     target = folder / name
-    target.write_bytes(audio)
-    os.chmod(target, 0o600)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for path in (root, folder):
+            os.chmod(path, 0o700)
+        target.write_bytes(audio)
+        os.chmod(target, 0o600)
+    except OSError as exc:  # a recording SARA can't keep must never cost the reply
+        log.warning("couldn't keep a voice sample in %s: %s", root, exc)
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
+        return None
     sample = VoiceSample(person_id=person_id, path=f"voice-samples/{person_id}/{name}", seconds=seconds,
                          chat_id=chat_id)
     session.add(sample)

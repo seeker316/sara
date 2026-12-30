@@ -16,9 +16,15 @@ def test_default_stores_seeded_once(client):
 
 
 def test_people(client):
-    assert client.post("/people", json={"name": "Prateek"}).status_code == 201
-    assert client.post("/people", json={"name": "Prateek"}).status_code == 409
-    assert [p["name"] for p in client.get("/people").json()] == ["Prateek"]
+    assert client.post("/people", json={"name": "Prateek Kumar"}).status_code == 201
+    assert client.post("/people", json={"name": "Prateek Kumar"}).status_code == 409
+    assert [(p["name"], p["first_name"], p["last_name"]) for p in client.get("/people").json()] == [
+        ("Prateek Kumar", "Prateek", "Kumar")]
+    # both names are needed, so two Prateeks aren't mixed up; separate fields work too
+    one = client.post("/people", json={"name": "Prateek"})
+    assert one.status_code == 422 and "first and last name" in one.text
+    assert client.post("/people", json={"first_name": "prateek", "last_name": "kumar"}).status_code == 409
+    assert client.post("/people", json={"first_name": "Prateek", "last_name": "Verma"}).json()["name"] == "Prateek Verma"
 
 
 def test_product_create_search_and_barcode(client, toothpaste):
@@ -42,7 +48,7 @@ def test_package_size_must_match_unit(client):
 
 
 def test_stock_lifecycle(client, toothpaste):
-    person = client.post("/people", json={"name": "Prateek"}).json()
+    person = client.post("/people", json={"name": "Prateek Kumar"}).json()
     blinkit = next(s for s in client.get("/stores").json() if s["name"] == "Blinkit")
 
     lot = client.post("/inventory/lots", json={
