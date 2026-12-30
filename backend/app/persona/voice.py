@@ -10,6 +10,7 @@ reply, so a command never fails because of her personality.
 import json
 import logging
 import re
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Optional
@@ -21,7 +22,6 @@ from app import choices
 from app.ai.base import ProviderError
 from app.ai.extract import ExtractionFailedError, prompt_template, run_structured
 from app.ai.usage import note_call
-from app.commands.act import CANT_DO
 from app.config import get_settings
 from app.db.models import Person, PersonFact, VoiceCommand
 from app import people
@@ -33,6 +33,8 @@ TAGS = ("caring", "thankful", "nerdy", "playful", "flirty", "rude", "insulting",
         "tired", "neutral")
 LONG_PLAIN_WORDS = 35  # a longer plain reply (a list) is kept word for word; she only adds a line
 MAX_WORDS = 30  # spoken aloud: short; the guard allows 10 more
+TALK_WORDS = 60  # chat and answers to questions; a fuller answer goes on the screen (`more`)
+TALK_HISTORY = 5  # exchanges she sees when it is a conversation
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="persona")
 
 
@@ -54,6 +56,7 @@ class Said(BaseModel):
     style: Optional[str] = None
     stance: Optional[str] = None
     remember: Optional[str] = None
+    more: Optional[str] = None  # a fuller answer for the screen (a recipe's steps), not spoken
 
 
 _NUMBER = {"type": "number"}
@@ -71,8 +74,10 @@ SCHEMA: dict = {
         "style": _TEXT_OR_NULL,
         "stance": _TEXT_OR_NULL,
         "remember": _TEXT_OR_NULL,
+        "more": _TEXT_OR_NULL,
     },
-    "required": ["reply", "spoken", "read", "bond", "mood", "mood_strength", "style", "stance", "remember"],
+    "required": ["reply", "spoken", "read", "bond", "mood", "mood_strength", "style", "stance", "remember",
+                 "more"],
     "additionalProperties": False,
 }
 
@@ -107,20 +112,39 @@ def _facts(session: Session, person_id: Optional[int]) -> str:
 BACK = ("\nThey deleted their profile before and have just come back: you remember them. Say so, "
         "and bring up something you know about them (or how they treated you).")
 
-# Small talk (or something the home system can't do): she answers as herself, nothing to keep.
-JUST_TALK = ("(nothing for the home system to do: they are just talking to you, or asked for something "
-             "you can't do yet. Answer them as yourself. If they asked you to do something, say lightly "
-             "that you can't do that yet. Never claim you did anything.)")
+# Talk (app.commands.act Done.talk): nothing for the home system to do, so she answers as herself.
+# Each replaces the plain reply in the prompt; {plain} and {facts} are filled in.
+TALK = {
+    "greeting": "(they greeted you; nothing for the home system to do) Greet them back as yourself, by name "
+                "if you know it, with a touch of your mood or something from earlier.",
+    "chat": "(they are just talking to you; nothing for the home system to do) Talk back like a friend: react, "
+            "say what you think, and ask them something back if it fits.",
+    "question": "(they asked you something; nothing for the home system to do) Answer it correctly and "
+                "directly from what you know, in your own way. If you aren't sure, say so. You can't check live "
+                "news, scores or prices: say that instead of guessing.",
+    "cant_do": "(they asked for something you can't do: \"{plain}\") Say why, lightly and your way. Never "
+               "claim you did anything.",
+    "unclear": "(you didn't catch all of it: \"{plain}\") Ask them again in your own words, lightly; "
+               "still ask what's missing.",
+    "look_up": "(they asked about something real; what you found: \"{facts}\") Answer from this only, in your "
+               "own words. Don't add facts that aren't in it.",
+}
+LOOKED_UP_NOTHING = ("(they asked about something real, but looking it up found nothing: \"{plain}\") Say so; "
+                     "add what you know only if you are sure of it.")
 
 
 def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tuple[str, float], said: str,
                  tone: Optional[str], plain: str, asks: bool, plays_along: bool, spoken_in: Optional[str],
-                 command_id: Optional[int] = None) -> str:
+                 command_id: Optional[int] = None, talk: Optional[str] = None, facts: Optional[str] = None,
+                 now: Optional[datetime] = None) -> str:
     long = _words(plain) > LONG_PLAIN_WORDS
     rules = []
-    if plain == CANT_DO:
-        plain = JUST_TALK
-        rules.append(f"At most about {MAX_WORDS} words.")
+    if talk in TALK or talk == "look_up":
+        mode = TALK[talk] if facts or talk != "look_up" else LOOKED_UP_NOTHING
+        plain = mode.replace("{plain}", plain).replace("{facts}", facts or "")
+        rules.append(f"At most about {TALK_WORDS} words.")
+    elif talk == "weather":
+        rules.append(f"At most about {TALK_WORDS} words; say the weather like a friend would.")
     elif long:
         rules.append("The plain reply is long: keep it word for word, and only add a short line of yours "
                      "before or after it.")
@@ -140,11 +164,18 @@ def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tupl
         "style": bond.style or "not known yet",
         "facts": _facts(session, person.id if person else None),
         "away": (BACK if bond.returned_at else f"\nThey haven't talked to you for {away} days." if away else ""),
-        "history": _history(session, person.id if person else None, command_id, get_settings().personality_history),
+        "history": _history(session, person.id if person else None, command_id,
+                            max(get_settings().personality_history, TALK_HISTORY) if talk
+                            else get_settings().personality_history),
         "said": said,
         "tone": f" (their voice sounded {tone})" if tone and tone != "unclear" else "",
         "plain": plain,
         "rules": " ".join(rules),
+        "now": f"{(now or datetime.now().astimezone()).strftime('%A %d %B %Y, %I:%M %p')} at home in "
+               f"{_home(session)}",
+        "more": ("a fuller answer for the screen when one would help (the steps of a recipe, a list, an "
+                 "explanation), plain text, at most 120 words; otherwise null." if talk in ("question", "look_up")
+                 else "null."),
         "spoken": (f"your reply in {spoken_in}, as it should be said aloud (the same meaning, natural "
                    f"{spoken_in}, in its usual script)." if spoken_in else "null."),
         "stance_rule": ("in a sentence or two, how you want to be with this person from now on, from "
@@ -161,12 +192,18 @@ NUMBER_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "
                 "eleven", "twelve")  # "two litres" keeps the 2
 
 
-def keeps_facts(plain: str, reply: str, names: list[str], asks: bool) -> Optional[str]:
+def keeps_facts(plain: str, reply: str, names: list[str], asks: bool, talk: Optional[str] = None) -> Optional[str]:
     """Why her reply can't be used, or None when it keeps what matters."""
     if not reply.strip():
         return "empty"
-    if plain == CANT_DO:  # small talk: nothing to keep, only keep it short
-        return "too long" if _words(reply) > MAX_WORDS + 10 else None
+    if talk in TALK:  # talk: nothing to keep, only keep it short and keep asking when it asked
+        if asks and "?" not in reply:
+            return "no longer asks"
+        return "too long" if _words(reply) > TALK_WORDS + 10 else None
+    if talk == "weather":
+        names, limit = [], TALK_WORDS
+    else:
+        limit = MAX_WORDS
     low = reply.lower()
     for number in re.findall(r"\d+(?:[.,]\d+)?", plain):
         word = NUMBER_WORDS[int(number)] if number.isdigit() and int(number) < len(NUMBER_WORDS) else None
@@ -185,7 +222,7 @@ def keeps_facts(plain: str, reply: str, names: list[str], asks: bool) -> Optiona
             return "changed a long reply"
         if _words(reply) > _words(plain) + 25:
             return "too long"
-    elif _words(reply) > MAX_WORDS + 10:
+    elif _words(reply) > limit + 10:
         return "too long"
     return None
 
@@ -194,6 +231,11 @@ def _names(session: Session, outcome) -> list[str]:
     names = [d.product for d in outcome.done if getattr(d, "product", None)]
     names += [people.first_name(p) for p in session.exec(select(Person)).all()]  # "Raj" keeps "Raj Sharma"
     return names
+
+
+def _home(session: Session) -> str:
+    from app.lookup.weather import home_place
+    return home_place(session)
 
 
 def _first_names(session: Session, text: str) -> str:
@@ -230,17 +272,20 @@ def say_it_her_way(session: Session, registry, outcome, said: str, person: Optio
     bond = bonds.bond_of(session, person.id if person else None)
     bonds.fade(bond)
     mood = bonds.mood_of(session)
-    asks = bool(outcome.pending or plain.rstrip().endswith("?"))
+    talk, facts = getattr(outcome, "talk", None), getattr(outcome, "facts", None)
+    # her fallback lines ("ask me again?") don't make talk a question she must keep asking
+    asks = bool(outcome.pending or (plain.rstrip().endswith("?") and talk in (None, "unclear", "weather")))
     prompt = build_prompt(session, person=person, bond=bond, mood=mood, said=said, tone=tone, plain=plain,
                           asks=asks, plays_along=bonds.plays_along(bond, mood[0], rng), spoken_in=spoken_in,
-                          command_id=outcome.command.id)
+                          command_id=outcome.command.id, talk=talk, facts=facts)
+    timeout = settings.personality_talk_timeout if talk else settings.personality_timeout
     model = settings.personality_model or choices.chosen(session, choices.COMMAND_MODEL)
     try:
         provider = registry.provider(model)
         answer, call = _pool.submit(run_structured, provider, [], prompt, SCHEMA, Said).result(
-            timeout=settings.personality_timeout)
+            timeout=timeout)
     except FutureTimeout:
-        log.warning("persona: no answer within %.0f s; the plain reply", settings.personality_timeout)
+        log.warning("persona: no answer within %.0f s; the plain reply", timeout)
         session.commit()
         return outcome
     except (ProviderError, ExtractionFailedError, KeyError, ValueError) as exc:
@@ -249,7 +294,7 @@ def say_it_her_way(session: Session, registry, outcome, said: str, person: Optio
         return outcome
     note_call(session, "persona", call)
     _keep(session, person, bond, answer)
-    problem = keeps_facts(_first_names(session, plain), answer.reply, _names(session, outcome), asks)
+    problem = keeps_facts(_first_names(session, plain), answer.reply, _names(session, outcome), asks, talk)
     if problem:
         log.info("persona: her reply %s; the plain reply", problem)
     else:
@@ -258,6 +303,8 @@ def say_it_her_way(session: Session, registry, outcome, said: str, person: Optio
         bond.returned_at = None  # "you're back" is said once, in a reply of hers that was used
         if spoken_in and answer.spoken and answer.spoken.strip():
             outcome.spoken = answer.spoken.strip()
+        if talk in ("question", "look_up") and answer.more and answer.more.strip():
+            outcome.details = answer.more.strip()
     session.commit()
     log.info("persona model=%s read=%s mood=%s latency_ms=%d used=%s", call.model_id, answer.read,
              answer.mood, call.latency_ms, problem is None)

@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from sqlmodel import Session
 
 from app import __version__
-from app.api import (ai, camera, drafts, intake, inventory, people, predict, preferences, products, purchases,
+from app.api import (ai, camera, drafts, home, intake, inventory, people, predict, preferences, products, purchases,
                      reset, reviews, shopping, shops, speech, stores, voice)
 from app.api.auth import require_token
 from app.config import get_settings
@@ -68,5 +68,5 @@ def health():
 
 # Everything except /health needs the token (when one is configured).
 for module in (people, stores, products, inventory, shopping, drafts, purchases, predict, camera, ai, intake,
-               voice, speech, shops, preferences, reviews, reset):
+               voice, speech, shops, preferences, reviews, reset, home):
     app.include_router(module.router, dependencies=[Depends(require_token)])

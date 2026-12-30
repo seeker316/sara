@@ -187,15 +187,15 @@ def test_stance_is_rethought_soon_then_every_ten_talks_and_absence_is_noticed():
 
 def test_small_talk_is_answered_as_herself(client, ai):
     ai.persona = persona_answer("Black holes eating and getting bigger? Same as me with your compliments.", play=4)
-    ai.command = {"actions": [], "language": "en"}
+    ai.command = {"actions": [act("talk", note="chat")], "language": "en"}
     body = client.post("/voice/text", json={"text": "did you know black holes grow when they eat?"}).json()
     assert body["reply"].startswith("Black holes eating")
     prompt = ai.persona_prompts[-1]
-    assert "they are just talking to you" in prompt and "can't do that yet" in prompt
-    # nothing to keep, but still short
-    ai.persona = persona_answer("word " * 60)
+    assert "they are just talking to you" in prompt and "At most about 60 words" in prompt
+    # nothing to keep, but still not too long: then the fallback line, never "can't do that yet"
+    ai.persona = persona_answer("word " * 75)
     body = client.post("/voice/text", json={"text": "tell me a story"}).json()
-    assert body["reply"] == "Sorry, I can't do that yet."
+    assert body["reply"] == "My brain's lagging a bit, say that again?"
 
 
 def test_flirting_she_plays_along_more_the_closer_you_are():

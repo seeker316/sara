@@ -69,3 +69,17 @@ def no_resting_models():
     rest.clear()
     yield
     rest.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_internet_lookups(monkeypatch):
+    """Weather and Wikipedia lookups (app.lookup) never reach the internet in tests: they fail
+    unless a test gives them a fake web."""
+    import httpx
+    from app import lookup
+
+    def refuse(request):
+        raise httpx.ConnectError("no internet in tests")
+
+    monkeypatch.setattr(lookup, "transport", httpx.MockTransport(refuse))
+    lookup.clear_caches()

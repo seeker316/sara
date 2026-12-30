@@ -168,6 +168,11 @@ Errors: show the `detail` text (403 wrong emails or codes, with tries left; 410 
 up, start again; 429 too many requests; 503 not set up or the email couldn't be sent). Never
 store or prefill the emails on the Pi.
 
+**Home city** (Settings). `GET /home` shows the city used for the weather (`place`, and
+`resolved`, e.g. "Bengaluru, Karnataka, India"). A text field and Save send
+`PUT /home {"place": "..."}`; show the `resolved` name it answers, or the `detail` on 422 (no
+such place) or 503 (the weather service didn't answer).
+
 ## 8. SARA's personality (built in, nothing to tune)
 
 | Feature | Calls | Details | Status |
@@ -186,6 +191,16 @@ Rules for the screen:
 - Show her reply exactly as it comes, even when she roasts someone who was rude. Don't soften it
   or filter it.
 - If her model is slow or down she gives the plain reply. Nothing changes on the screen.
+
+## 9. Talking to SARA (new fields on the voice answer)
+
+SARA now chats, greets and answers questions. Nothing changes on existing screens; two new
+fields come with every answer from `POST /voice` and `POST /voice/text`:
+
+| Field | What to do | Status |
+|---|---|---|
+| `details` | When it's there (a recipe's steps, a longer answer), show it under the reply. Only `reply` is spoken. | ✗ new |
+| `listening` | When true, SARA asked something (or was only called by name): keep the mic open for about 8 s without needing "Hey SARA" again, so the conversation can go back and forth; stop at silence. | ✗ new |
 
 ## Coming next: SARA knows who is talking from their voice
 

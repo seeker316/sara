@@ -32,6 +32,7 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Catalog | `/products`, `GET /barcodes/{code}`, `POST /barcodes/scan`, `/people`, `/stores` |
 | Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
 | AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models), `GET /ai/usage?days=7` (calls, tokens, cost) |
+| Home | `GET/PUT /home` (the city used for the weather) |
 | Reset | `GET /reset`, `POST /reset/start`, `POST /reset/{id}/confirm` (restore defaults, approved by two emailed codes) |
 
 With `SARA_API_TOKEN` set, every endpoint except `/health` needs the header `X-Sara-Token`.
@@ -328,6 +329,30 @@ be with each person.
   how she is with someone; only how she's treated (and time) does. To look behind the scenes,
   read only: `GET /people/{id}/bond`. Deleting the person (or undoing "add Raj") removes it.
 - `SARA_PERSONALITY=false` gives the plain replies.
+
+### Talking to SARA
+
+Not everything is a chore: greetings, chat and questions are answered by SARA as herself.
+- The command model tells talk apart: a greeting, chat or a question (`talk`), the weather
+  (`weather`), a fact worth checking (`look_up`), something she can't do (`cant_do`, with the
+  reason), or something she didn't catch or that was cut off (`unclear`, with a question back).
+  It sees the last 3 exchanges from the past 10 minutes, so follow-ups work ("aur kal?").
+- She answers questions from what she knows (recipes, maths, advice), up to about 60 spoken
+  words; when a fuller answer helps (a recipe's steps) it comes as `details` for the screen.
+  Home actions stay at about 30 words.
+- Free lookups, no keys (`app/lookup/`, `SARA_LOOKUPS`): the weather from Open-Meteo, for the
+  home city (`SARA_HOME_PLACE`, Bengaluru; `PUT /home` changes it) or a place named; facts from
+  Wikipedia. Only the place or topic is sent, never anyone's name. Live news, scores and prices
+  aren't available yet: she says so.
+- Only her name ("SARA", "Hey SARA") gets "Haan, bolo?" straight away, with no model call.
+- Talk waits up to `SARA_PERSONALITY_TALK_TIMEOUT` (8 s) for her; if her reply fails, she says a
+  short line of her own ("My brain's lagging a bit, ask me again?"), never "can't do that".
+- Limits, in character: roasts, flirting and teasing stay; explicit sexual talk, dangerous
+  how-tos and asks for money get a joke and a dodge; health and legal worries get the general
+  idea and "see a doctor or lawyer".
+- `listening` in the voice answer is true when she asked something (or was only called by
+  name): the screen keeps the mic open for the answer.
+- Cost: talk is 2 model calls (3 when spoken), like a command; her name alone is none.
 
 ## Restore defaults
 

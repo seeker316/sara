@@ -106,6 +106,10 @@ class Settings(BaseSettings):
     personality_model: Optional[str] = None
     personality_timeout: float = 5
     personality_history: int = 3  # earlier exchanges with the same person she sees
+    personality_talk_timeout: float = 8  # chat and questions: nothing plain to say instead, so wait longer
+    # Free lookups for questions (app.lookup): the weather (Open-Meteo) and facts (Wikipedia)
+    lookups: bool = True
+    home_place: str = "Bengaluru"  # for the weather when no place is said; PUT /home changes it
     bond_annoyance_half_life_hours: float = 6
 
     # Restore defaults (app.reset): clears people, tastes, stock, the list and SARA's memory of

@@ -34,8 +34,9 @@ from app.ai.registry import ModelRegistry, get_registry
 from app.shops.registry import ShopRegistry, get_shop_registry
 from app.api.ai import http_errors
 from app.api.speech import speech_url, spoken_target
-from app.commands.act import (CANCELLED, DONE, EXPIRED, PENDING, Outcome, cancel_command, carry_out,
-                              confirm_command, pending_command, recent_question, stops, undo_last, yes_or_no)
+from app.commands.act import (CANCELLED, DONE, EXPIRED, PENDING, Outcome, answer_my_name, cancel_command,
+                              carry_out, confirm_command, only_my_name, pending_command, recent_exchanges,
+                              recent_question, stops, undo_last, yes_or_no)
 from app.commands.understand import ActionKind
 from app.commands.understand import display_name, understand
 from app import people
@@ -81,6 +82,10 @@ class VoiceResponse(BaseModel):
     # where no is an answer: what ✓ and ✗ do, for their labels. Otherwise ✗ cancels.
     yes_means: Optional[str] = None  # "keep Juice as yours"
     no_means: Optional[str] = None  # "add Juice to the shared stock"
+    # true when SARA asked something (or was only called by name): keep the mic open for the
+    # answer without "Hey SARA" again
+    listening: bool = False
+    details: Optional[str] = None  # a fuller answer for the screen (a recipe's steps); not spoken
 
 
 class TextCommand(BaseModel):
@@ -173,6 +178,9 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
     model was needed). `language`: what it was said in, when the speech model knows; the
     outcome's `language` is what the reply should be said in. The reply is then said SARA's way
     (app.persona); `tone`: how their voice sounded."""
+    if only_my_name(text) or only_my_name(english):  # "सारा" too, through its English
+        return answer_my_name(session, text, english, source=source, speaker_id=person.id if person else None,
+                              language=language), 0
     outcome, latency = _act_on(session, registry, text, english, source, person, language, shops)
     outcome = profile_chat.follow_up(session, outcome)
     if outcome is not None and getattr(outcome, "chat_person_id", None):  # a chat answer is theirs
@@ -193,6 +201,9 @@ def her_way(session: Session, registry: ModelRegistry, outcome: Optional[Outcome
 
 def _person_of(session: Session, command: VoiceCommand) -> Optional[Person]:
     return session.get(Person, command.person_id) if command.person_id else None
+
+
+_JUST_TALK = {ActionKind.talk, ActionKind.weather, ActionKind.look_up, ActionKind.cant_do}
 
 
 def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str], source: str,
@@ -232,7 +243,8 @@ def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optio
         understood, call = understand(registry.provider(choices.chosen(session, choices.COMMAND_MODEL)), session,
                                       text, english, switchable=_switchable(session, registry, shops),
                                       waiting=waiting.reply if waiting else None,
-                                      speaker=person.name if person else None, earlier=earlier, asked=asked)
+                                      speaker=person.name if person else None, earlier=earlier, asked=asked,
+                                      recent=recent_exchanges(session))
     except (ProviderError, ExtractionFailedError) as exc:
         log.warning("command not understood: %s", exc)
         return None, 0
@@ -249,7 +261,8 @@ def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optio
                            language), call.latency_ms
         if kinds & {ActionKind.cancel, ActionKind.undo}:
             return said_in(cancel_command(session, waiting), language), call.latency_ms
-        cancel_command(session, waiting)  # a new request replaces the one waiting for yes/no
+        if not kinds <= _JUST_TALK:  # chat in between leaves the question waiting
+            cancel_command(session, waiting)  # a new request replaces the one waiting for yes/no
     outcome = carry_out(session, text, english, actions, confirm=settings.voice_confirm, source=source,
                         model_id=call.model_id, latency_ms=call.latency_ms, speaker_id=person.id if person else None,
                         registry=registry, language=language, shops=shops)
@@ -257,6 +270,13 @@ def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optio
              [a.kind.value for a in actions], language, call.latency_ms, outcome.command.status,
              outcome.command.changed)
     return said_in(outcome, language), call.latency_ms + chat_ms
+
+
+def keeps_listening(outcome: Optional[Outcome]) -> bool:
+    """Whether the HMI should keep listening: SARA asked something, or was only called by name."""
+    if outcome is None:
+        return False
+    return outcome.pending or outcome.reply.rstrip().endswith("?") or outcome.talk == "name"
 
 
 def _actions(outcome: Optional[Outcome]) -> list[ActionInfo]:
@@ -320,6 +340,7 @@ async def voice(
         speech_url=speech_url(session, registry, reply, outcome.language if outcome else heard.language,
                               outcome.spoken if outcome else None),
         yes_means=outcome.yes_means if outcome else None, no_means=outcome.no_means if outcome else None,
+        listening=keeps_listening(outcome), details=outcome.details if outcome else None,
     )
 
 
@@ -344,7 +365,8 @@ async def text_command(body: TextCommand, person: Optional[str] = _PERSON_QUERY,
                          speech_url=speech_url(session, registry, reply, outcome.language if outcome else None,
                                                outcome.spoken if outcome else None),
                          yes_means=outcome.yes_means if outcome else None,
-                         no_means=outcome.no_means if outcome else None)
+                         no_means=outcome.no_means if outcome else None,
+                         listening=keeps_listening(outcome), details=outcome.details if outcome else None)
 
 
 def _waiting(session: Session, command_id: int) -> VoiceCommand:
