@@ -1,0 +1,31 @@
+[Unit]
+Description=SARA: a speaker in the Spotify app
+Wants=network-online.target
+After=network-online.target sara-host.service
+ConditionPathExists=/opt/sara/music/soloist
+ConditionPathExists=/var/lib/sara-music/key-saved
+
+[Service]
+User=sara-music
+ExecStart=/opt/sara/music/run.sh
+Environment=XDG_RUNTIME_DIR=/run/sara-music XDG_CONFIG_HOME=/opt/sara/music/config HOME=/var/lib/sara-music
+RuntimeDirectory=sara-music
+RuntimeDirectoryMode=0700
+StateDirectory=sara-music
+StateDirectoryMode=0700
+CacheDirectory=sara-music
+CacheDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=10
+Nice=-5
+MemoryMax=250M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

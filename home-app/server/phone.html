@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#111816">
+<meta name="theme-color" content="#0b1d29">
 <title>SARA</title>
 <link rel="icon" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png">
 <link rel="manifest" href="/manifest.json">
 <style>
-:root { --bg:#111816; --panel:#192320; --raised:#283631; --text:#f0eee4; --muted:#9eaca4; --accent:#f0b23e; --ink:#1e1606; --warn:#f07a62 }
+:root { --bg:#0b1d29; --panel:#142d3c; --raised:#224355; --text:#f3f7f5; --muted:#a3bdc8; --accent:#ffb627; --ink:#2a1a00; --warn:#ff896e }
 * { box-sizing:border-box; margin:0 }
 [hidden] { display:none !important }
 body { background:var(--bg); color:var(--text); font:17px/1.4 system-ui,sans-serif; padding:0 16px 104px; max-width:640px; margin:auto }
@@ -16,7 +16,7 @@ header { display:flex; gap:12px; align-items:center; padding:14px 0 } header h1 
 #answerFrom { margin-top:20px } .said { font-size:21px; margin:6px 0; overflow-wrap:anywhere } #talkButton { width:100%; min-height:72px; font-size:21px; margin:20px 0 }
 h1 { font-size:26px } header span, .muted { color:var(--muted); font-size:15px }
 h2 { font-size:21px; margin:4px 0 14px }
-button, .button { font:inherit; font-weight:600; color:var(--text); background:var(--raised); border:0; border-radius:10px; min-height:48px; padding:0 16px; display:inline-flex; align-items:center; justify-content:center; cursor:pointer }
+button, .button { font:inherit; font-weight:600; color:var(--text); background:var(--raised); border:0; border-radius:14px; min-height:48px; padding:0 16px; display:inline-flex; align-items:center; justify-content:center; cursor:pointer }
 .main { background:var(--accent); color:var(--ink) }
 button:disabled { opacity:.45 }
 :focus-visible, input:focus + .button { outline:3px solid var(--accent); outline-offset:2px }
@@ -25,6 +25,7 @@ button:disabled { opacity:.45 }
 .row b { min-width:64px; text-align:center; font-variant-numeric:tabular-nums } .warn { color:var(--warn) }
 label { display:block; color:var(--muted); font-size:15px; margin:14px 0 6px }
 input[type=text], input[type=number], select { width:100%; font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--muted); border-radius:10px; height:50px; padding:0 12px }
+.tick { display:flex; gap:12px; align-items:center; min-height:48px; margin:0; color:var(--text); font-size:17px } .tick input { width:24px; height:24px; accent-color:var(--accent) }
 .pair { display:grid; grid-template-columns:1fr 1fr; gap:12px } .pair > * { min-width:0 }
 .actions { display:flex; gap:10px; margin:20px 0 } .actions > * { flex:1 }
 nav { position:fixed; inset:auto 0 0; background:var(--panel); display:flex; gap:8px; justify-content:center; padding:12px 16px calc(12px + env(safe-area-inset-bottom)) }
@@ -33,13 +34,19 @@ nav > * { flex:1; max-width:200px; padding:0 6px } nav [aria-current=true] { box
 .sum { font-size:34px; font-weight:700; font-variant-numeric:tabular-nums } .sum + p { margin-bottom:16px }
 .hide { position:absolute; opacity:0; width:1px; height:1px }
 #toast { position:fixed; left:16px; right:16px; bottom:92px; max-width:608px; margin:auto; background:var(--text); color:var(--bg); font-weight:600; border-radius:10px; padding:14px 16px }
+.filters { display: flex; gap: 8px; margin-bottom: 8px; } .filters[hidden] { display: none; }
+.filters select { flex: 1; min-width: 0; padding-left: 10px; padding-right: 4px; font-size: 16px; }
+[data-emoji]::before { content: attr(data-emoji) "\00a0"; }
+.emojis { display: flex; gap: 6px; overflow-x: auto; margin-top: 10px; } .emojis button { flex: none; width: 50px; height: 50px; padding: 0; font-size: 26px; }
+.emojis button.chosen { background: var(--accent); }
 </style>
 </head>
 <body>
-<header><h1>SARA</h1><span id="state">Connecting</span><button class="main" id="talkOpen">Talk</button></header>
+<header><img src="/icon.png" alt="" width="56" height="56" style="margin:-8px -6px -8px -10px"><h1>SARA</h1><span id="state">Connecting</span><button class="main" id="talkOpen">Talk</button></header>
 <main>
-  <section id="inventory"><h2>Inventory</h2><div id="items"></div></section>
-  <section id="shopping" hidden><h2>Shopping</h2><div id="buy"></div>
+  <section id="inventory"><h2>Inventory</h2><div class="filters" id="itemsFilters" hidden><select data-filter="whose" aria-label="Whose"></select><select data-filter="type" aria-label="Type"></select><select data-filter="show" aria-label="Show"></select></div><div id="items"></div></section>
+  <section id="shopping" hidden><h2>Shopping</h2><div class="filters" id="buyFilters" hidden><select data-filter="whose" aria-label="Whose"></select><select data-filter="type" aria-label="Type"></select></div><div id="buy"></div>
+    <div id="low" hidden><h2 style="margin-top:28px">Running low</h2><div id="lowItems"></div></div>
     <div class="actions"><button id="spendOpen">Spending</button></div></section>
   <section id="spend" hidden><h2>Spending</h2>
     <select id="period" aria-label="Period"><option value="week">This week</option><option value="month" selected>This month</option><option value="last_month">Last month</option><option value="year">This year</option></select>
@@ -56,21 +63,31 @@ nav > * { flex:1; max-width:200px; padding:0 6px } nav [aria-current=true] { box
       <label for="code">Barcode (optional)</label>
       <div style="display:flex;gap:10px"><input id="code" type="text" inputmode="numeric" maxlength="13" autocomplete="off"><button type="button" id="find">Find</button></div>
       <label for="name">Name</label><input id="name" type="text" maxlength="40" required autocomplete="off">
+      <div class="emojis" id="emojis" role="group" aria-label="Picture"></div>
       <div class="pair"><div><label for="quantity">Amount</label><input id="quantity" type="number" min="0.001" step="any" value="1" required></div>
       <div><label for="unit">Unit</label><select id="unit"></select></div>
       <div><label for="category">Type</label><select id="category"></select></div>
       <div><label for="shelf">Keeps for</label><select id="shelf"></select></div></div>
+      <div id="ownerBox" hidden><label for="owner">Whose</label><select id="owner"></select></div>
       <div class="actions"><button type="button" id="cancel">Cancel</button><button class="main" id="save">Save</button></div>
     </form>
   </section>
   <section id="talk" hidden>
     <h2 id="talkTitle" role="status">Talk to SARA</h2><p class="muted" id="talkHint"></p>
     <button class="main" id="talkButton">Start</button>
-    <div id="heard" hidden><p class="muted">You said</p><p class="said" id="said"></p><p class="muted" id="english"></p><p class="muted" id="answerFrom">SARA</p><p class="said" id="answer"></p>
-      <div class="actions" id="decide" hidden><button id="no">No</button><button class="main" id="yes">Yes, do it</button></div></div>
+    <div id="heard" hidden><p class="muted">You said</p><p class="said" id="said"></p><p class="muted" id="english"></p><p class="muted" id="answerFrom">SARA</p><p class="said" id="answer"></p><p id="details" style="white-space:pre-line;overflow-wrap:anywhere" hidden></p>
+      <div class="actions" id="decide" hidden><button id="no">No</button><button class="main" id="yes">Yes, do it</button></div><div class="actions" id="dropBox" hidden><button id="drop">Cancel</button></div></div>
     <form id="typed"><label for="command">Or type it</label><div style="display:flex;gap:10px"><input id="command" type="text" maxlength="300" autocomplete="off" placeholder="add 2 litres of milk"><button id="send">Send</button></div></form>
+    <div id="whoBox" hidden><label for="who">Who uses this phone?</label><select id="who"></select><p class="muted" style="margin-top:6px">Then "my soap" means yours. To add someone, say or type "add Raj".</p></div>
+    <label class="tick" id="aloudBox"><input type="checkbox" id="aloud"> Read answers out when I speak</label>
+    <div id="appBox" hidden><h2 style="margin-top:32px">This phone</h2><p class="muted" id="appState" role="status"></p>
+      <label class="tick"><input type="checkbox" data-set="listen"> Listen for "Hey Sara"</label>
+      <label class="tick"><input type="checkbox" data-set="charging"> Only while charging</label>
+      <label class="tick"><input type="checkbox" data-set="speak"> Read answers out</label>
+      <div class="actions"><button id="appBattery">Keep listening with the screen off</button></div>
+      <div class="actions"><button id="appConnect">Connect to SARA again</button></div></div>
   </section>
-  <section id="locked" hidden><h2>Connect this phone</h2><p>On SARA's screen, open Status and tap Connect a phone. Then scan the code with this phone's camera.</p></section>
+  <section id="locked" hidden><h2>Connect this phone</h2><p>On SARA's screen, open the Developer page and tap Connect a phone. Then scan the code<span id="lockedHow"> with this phone's camera</span>.</p><div class="actions"><button class="main" id="lockedScan" hidden>Scan the code</button></div></section>
 </main>
 <nav id="nav">
   <button data-page="inventory">Inventory</button><button data-page="shopping">Shopping</button>
@@ -85,14 +102,15 @@ const TYPES = ["Vegetables","Fruit","Dairy","Drinks","Grains","Spices","Snacks",
 const SHELF = [["No expiry",""],["3 days",3],["1 week",7],["1 month",30],["6 months",180]];
 const opened = new URLSearchParams(location.hash.slice(1)), key = opened.get("k");
 if (key) { localStorage.setItem("sara", key); history.replaceState(null, "", location.pathname); }
-let page = "inventory", toastTimer;
+let page = "inventory", toastTimer, person = +localStorage.getItem("person") || 0;  // whose phone this is
+const speaker = () => person ? "?person=" + person : "";
 for (const u of UNITS) $("unit").add(new Option(u));
 for (const t of TYPES) $("category").add(new Option(t));
 for (const [label, days] of SHELF) $("shelf").add(new Option(label, days));
 
 function toast(text) { $("toast").textContent = text; $("toast").hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").hidden = true, 4000); }
 function show(next) {
-  if (next !== "talk") dropTalk();
+  if (next !== "talk") { dropTalk(); hush(); }
   page = next;
   for (const id of ["inventory","shopping","spend","trip","add","talk","locked"]) $(id).hidden = id !== next;
   $("nav").hidden = $("talkOpen").hidden = next === "locked";
@@ -124,27 +142,75 @@ function expiry(date) {
   const now = new Date(), days = Math.round((new Date(date + "T00:00") - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
   return [days < 0 ? "Expired" : days === 0 ? "Expires today" : days === 1 ? "Expires tomorrow" : days + " days left", days < 2];
 }
+// ---- Filters: whose, type and state ----
+const whose = row => row.owner_id ? String(row.owner_id) : row.personal ? "nobody" : "shared";
+function filtered(id, rows, people, kind, states = {}) {
+  const options = {
+    whose: people.length ? [["", "Anyone's"], ["shared", "Shared"], ...people.map(p => [String(p.id), p.name]), ...(rows.some(r => whose(r) === "nobody") ? [["nobody", "Nobody's yet"]] : [])] : [],
+    type: [["", "All types"], ...TYPES.filter(t => rows.some(r => kind(r) === t)).map(t => [t, t])],
+    show: [["", "Everything"], ...Object.keys(states).map(s => [s, s])] };
+  const test = { whose: (r, v) => whose(r) === v, type: (r, v) => kind(r) === v, show: (r, v) => states[v](r) };
+  $(id + "Filters").hidden = !rows.length;
+  for (const box of document.querySelectorAll(`#${id}Filters select`)) {
+    const list = options[box.dataset.filter], old = box.value;
+    if (document.activeElement !== box || box.options.length !== list.length) {  // don't disturb an open menu
+      box.replaceChildren(...list.map(([value, label]) => new Option(label, value)));
+      box.value = list.some(([value]) => value === old) ? old : "";
+    }
+    box.hidden = !list.length;
+    const value = box.value;
+    if (value) rows = rows.filter(r => test[box.dataset.filter](r, value));
+  }
+  return rows;
+}
 async function refresh() {
-  const [items, buy] = await Promise.all([api("/items"), api("/shopping")]);
+  const [allItems, allBuy, low, people] = await Promise.all([api("/items"), api("/shopping"), api("/alerts" + speaker()).catch(() => []), api("/people").catch(() => [])]);
+  const isLow = i => low.some(a => !a.out && a.product_id === i.id && (a.owner_id ?? null) === (i.owner_id ?? null));
+  const items = filtered("items", allItems, people, i => i.category, { "In stock": i => i.quantity > 0, "Running low": isLow, "Run out": i => i.quantity <= 0,
+    "Use soon": i => i.expires_on && (new Date(i.expires_on) - Date.now()) / 864e5 <= 5 });
+  const buy = filtered("buy", allBuy, people, b => b.type || b.category);
+  $("low").hidden = !low.length;
+  $("lowItems").replaceChildren(...low.map(a => {
+    const row = el("div", undefined, "row"), info = el("div");
+    info.append(el("div", a.message, a.out ? "warn" : ""), ...(a.where ? [el("div", a.where, "muted")] : []));
+    const list = act(a.on_list ? "Listed" : "Buy", "Add to shopping: " + a.message, () => api("/shopping", { product_id: a.product_id, owner_id: a.owner_id }), "wide");
+    list.disabled = a.on_list; row.append(info, list);
+    return row;
+  }));
   $("items").replaceChildren(...items.map(i => {
     const row = el("div", undefined, "row"), info = el("div"), left = expiry(i.expires_on), step = STEP[i.unit] || 1;
-    info.append(el("div", i.name), el("div", left ? left[0] : i.category, left && left[1] ? "muted warn" : "muted"));
-    const less = act("−", "Use " + i.name, () => api(`/items/${i.id}/adjust`, { delta: -step, unit: i.unit }));
+    info.append(picture(el("div", i.name), i), el("div", left ? left[0] : i.category, left && left[1] ? "muted warn" : "muted"));
+    const less = act("−", "Use " + i.name, () => api(`/items/${i.id}/adjust`, { delta: -step, unit: i.unit, ...(i.personal && { owner_id: i.owner_id }) }));
     less.disabled = i.quantity <= 0;
-    row.append(info, less, el("b", i.quantity > 0 ? i.quantity + " " + i.unit : "Out"), act("+", "Add " + i.name, () => api(`/items/${i.id}/adjust`, { delta: step, unit: i.unit })));
-    const list = act(i.on_list ? "Listed" : "Buy", "Add " + i.name + " to shopping", () => api("/shopping", { product_id: i.id }), "wide");
+    row.append(info, less, el("b", i.quantity > 0 ? i.quantity + " " + i.unit : "Out"), act("+", "Add " + i.name, () => api(`/items/${i.id}/adjust`, { delta: step, unit: i.unit, ...(i.personal && { owner_id: i.owner_id }) })));
+    const list = act(i.on_list ? "Listed" : "Buy", "Add " + i.name + " to shopping", () => api("/shopping", { product_id: i.id, owner_id: i.owner_id }), "wide");
     list.disabled = !!i.on_list; row.append(list);
     return row;
   }));
-  if (!items.length) $("items").append(el("p", "No items yet. Tap Scan to add your first one.", "muted"));
+  if (!items.length) $("items").append(el("p", allItems.length ? "Nothing matches these filters." : "No items yet. Tap Scan to add your first one.", "muted"));
   $("buy").replaceChildren(...buy.map(b => {
     const row = el("div", undefined, "row"), info = el("div");
-    info.append(el("div", b.name), el("div", b.category, "muted"));
+    info.append(picture(el("div", b.name), b), el("div", b.category, "muted"));
     row.append(info, act("Remove", "Remove " + b.name, () => api(`/shopping/${b.id}/done`, {}), "wide"));
     return row;
   }));
-  if (!buy.length) $("buy").append(el("p", "Nothing to buy. Tap Buy next to an item.", "muted"));
+  if (!buy.length) $("buy").append(el("p", allBuy.length ? "Nothing matches these filters." : "Nothing to buy. Tap Buy next to an item.", "muted"));
 }
+// ---- Pictures: suggested from the name, as on SARA's screen ----
+let pictures = [], chosenPicture = null;  // rows of [picture, name, type, other words]
+const picture = (e, row) => { if (row.emoji) e.dataset.emoji = row.emoji; return e; };
+function suggestPictures() {
+  const said = $("name").value.toLowerCase().match(/\p{L}+/gu) || [], one = w => w.replace(/(?<=to|ch)es$|(?<=[^s])s$/, "").replace(/ie$/, "y");
+  const score = row => Math.max(0, ...`${row[1]} ${row[3]}`.toLowerCase().split(" ").flatMap(w => said.map((s, i) => one(s) === one(w) ? 100 + i : i === said.length - 1 && w.startsWith(s) ? 50 : 0)));
+  const scored = pictures.map(row => [score(row), row]).sort((a, b) => b[0] - a[0]), type = scored[0]?.[0] ? scored[0][1][2] : $("category").value;
+  const rows = [...scored.filter(([n]) => n), ...scored.filter(([n, row]) => !n && row[2] === type)].slice(0, 12).map(([, row]) => row);
+  $("emojis").replaceChildren(...rows.map(row => {
+    const b = el("button", row[0]); b.type = "button"; b.setAttribute("aria-label", row[1]); b.classList.toggle("chosen", row[0] === chosenPicture);
+    b.onclick = () => { chosenPicture = row[0]; if (!$("name").value.trim()) $("name").value = row[1]; $("category").value = row[2]; suggestPictures(); };
+    return b;
+  }));
+}
+async function loadPictures() { try { if (!pictures.length) pictures = await api("/emojis"); suggestPictures(); } catch {} }
 function fill(found) {
   $("form").reset();
   $("code").value = found.barcode || ""; $("name").value = found.name || "";
@@ -152,7 +218,7 @@ function fill(found) {
   if (found.known) { $("unit").value = found.unit; $("quantity").value = STEP[found.unit] || 1; $("shelf").value = found.shelf_life_days ?? ""; }
   if (UNITS.includes(found.pack_unit)) { $("unit").value = found.pack_unit; $("quantity").value = found.pack; }  // one pack, such as 250 g
   if ($("shelf").selectedIndex < 0) $("shelf").value = "";
-  show("add");
+  chosenPicture = null; show("add"); loadPeople(); loadPictures();
   if (found.barcode) toast(found.known ? `You have ${found.quantity} ${found.unit} of ${found.name}.` : found.name ? "Found online. Check the details, then save." : "New barcode. Type a name for it.");
 }
 // Barcodes read best at about 800 pixels wide, so try the whole photo and its middle at modest sizes.
@@ -190,7 +256,7 @@ $("form").onsubmit = guard(async e => {
   try {
     const name = $("name").value.trim();
     const saved = await api("/items", { name, quantity: +$("quantity").value, unit: $("unit").value, category: $("category").value,
-      shelf_life_days: $("shelf").value ? +$("shelf").value : null, barcode: $("code").value.trim() || null }, 45000);
+      shelf_life_days: $("shelf").value ? +$("shelf").value : null, barcode: $("code").value.trim() || null, person: person || null, owner: +$("owner").value || null, emoji: chosenPicture }, 45000);
     await refresh(); show("inventory"); toast(saved.message || name + " added");
   } finally { $("save").disabled = false; }
 });
@@ -305,10 +371,11 @@ $("spendOpen").onclick = guard(async () => { show("spend"); await spending(); })
 $("period").onchange = guard(spending);
 // ---- Talk: record until tapped again, then send one WAV file ----
 const TALK_LIMIT = 15000;
+const app = window.SaraApp;  // set inside the Android app
 let turn = null;  // the command in progress; replaced or cleared to drop it
 function talkText(title, hint, button) { $("talkTitle").textContent = title; $("talkHint").textContent = hint; $("talkButton").textContent = button; $("talkButton").disabled = !button; if (!button) $("talkButton").textContent = "Please wait"; }
 function endTalk(t) { clearTimeout(t.timer); t.stream?.getTracks().forEach(track => track.stop()); if (turn === t) turn = null; }
-function dropTalk() { if (turn) endTalk(turn); }
+function dropTalk() { if (turn) { if (app) app.stop(); endTalk(turn); } }
 // 16-bit mono at 16 kHz: what speech models expect, and only 32 KB a second.
 async function toWav(blob) {
   const context = new OfflineAudioContext(1, 1, 16000);
@@ -325,77 +392,194 @@ async function toWav(blob) {
 }
 // SARA asks before it changes anything. The Jetson drops the question after 2 minutes.
 let question = null;
-function ask(id) {
-  clearTimeout(question?.timer); question = id ? { id } : null; $("decide").hidden = !id;
+function ask(id, yes, no) {  // yes, no: what they do, for "Should it be just yours?", where no is an answer too
+  const label = s => s[0].toUpperCase() + s.slice(1);
+  clearTimeout(question?.timer); question = id ? { id } : null; $("decide").hidden = !id; $("dropBox").hidden = !id || !no;
+  $("yes").textContent = no && yes ? label(yes) : "Yes, do it"; $("no").textContent = no ? label(no) : "No";
   if (id) question.timer = setTimeout(() => { ask(null); $("answer").textContent = "Nothing was changed. To do it now, say it again."; }, 110000);
 }
+const showDetails = text => { $("details").textContent = text || ""; $("details").hidden = !text; };  // a recipe's steps
 function showAnswer(answer) {
   const plain = s => s.toLowerCase().replace(/[ .]+$/, "");
-  $("said").textContent = answer.text; $("answer").textContent = answer.reply; $("answerFrom").hidden = !answer.reply; $("heard").hidden = false;
+  $("said").textContent = answer.text; $("answer").textContent = answer.reply; $("answerFrom").hidden = !answer.reply; $("heard").hidden = false; showDetails(answer.details);
   $("english").textContent = !answer.reply && answer.english && plain(answer.english) !== plain(answer.text) ? "In English: " + answer.english : "";
-  ask(answer.pending ? answer.command_id : null);
+  ask(answer.pending ? answer.command_id : null, answer.yes_means, answer.no_means);
 }
+// ---- SARA's voice, for spoken commands. The text is on the page first; without the sound it is enough. ----
+let sound = null, spoke = false;  // sound: { context, source }, made when Talk is tapped, or phones keep it silent
+function hush() { try { sound?.source?.stop(); } catch {} if (sound) { sound.source = null; sound.turn = {}; sound.over?.(); } }
+async function readOut(key) {  // finishes when all of it has been said, or hush() stopped it
+  if (!key || app || !spoke || !sound || !$("aloud").checked) return;
+  const mine = sound.turn = {};
+  try {
+    const reply = await fetch("/speech/" + key, { headers: { "X-Sara-Token": localStorage.getItem("sara") || "" }, signal: AbortSignal.timeout(25000) });
+    if (!reply.ok) return;
+    const buffer = await sound.context.decodeAudioData(await reply.arrayBuffer());
+    if (sound.turn !== mine || page !== "talk") return;
+    const source = sound.source = sound.context.createBufferSource();
+    source.buffer = buffer; source.connect(sound.context.destination);
+    const over = new Promise(done => { sound.over = done; source.onended = done; setTimeout(done, buffer.duration * 1000 + 2000); });
+    source.start(); await over;
+  } catch {}
+}
+$("aloud").checked = localStorage.getItem("aloud") !== "no"; $("aloudBox").hidden = !!app;
+$("aloud").onchange = () => { localStorage.setItem("aloud", $("aloud").checked ? "yes" : "no"); if (!$("aloud").checked) hush(); };
 const decide = decision => guard(async () => {
   if (!question) return;
-  const id = question.id; ask(null); $("answer").textContent = "One moment";
-  try { $("answer").textContent = (await api(`/voice/${id}/${decision}`, {}, 30000)).reply; }
-  catch (e) { $("answer").textContent = e.message; }
-  await refresh();
+  const id = question.id; ask(null); dropTalk(); hush(); $("answer").textContent = "One moment"; showDetails();
+  let done;
+  try { done = await api(`/voice/${id}/${decision}`, {}, 30000); $("answer").textContent = done.reply; showDetails(done.details); }
+  catch (e) { $("answer").textContent = e.message; talkText("Talk to SARA", "", "Talk again"); return refresh(); }
+  if (done.asks && spoke && sound && !app && !turn && page === "talk") {  // more to answer: someone new was just added
+    const t = turn = {};
+    try { await converse(t, { text: $("said").textContent, ...done }); }
+    catch (e) { if (turn === t) talkText("That didn't work", e.message, "Try again"); }
+    finally { endTalk(t); }
+  } else {
+    if (!turn) talkText("Talk to SARA", done.asks ? "Tap Talk again and answer, or type it." : "", "Talk again");
+    readOut(done.speech); await refresh();
+  }
 });
-$("yes").onclick = decide("confirm"); $("no").onclick = decide("cancel");
+$("yes").onclick = decide("confirm"); $("no").onclick = decide("cancel"); $("drop").onclick = decide("drop");
 $("typed").onsubmit = guard(async e => {
   e.preventDefault();
   const text = $("command").value.trim();
   if (!text || turn || $("send").disabled) return;
+  hush(); spoke = false;
   $("send").disabled = $("talkButton").disabled = true; $("send").textContent = "Wait"; $("heard").hidden = true; ask(null);
-  try { showAnswer(await api("/voice/text", { text }, 60000)); $("command").value = ""; await refresh(); }
+  try { showAnswer(await api("/voice/text", { text, person: person || null }, 60000)); $("command").value = ""; await refresh(); loadPeople(); }
   finally { $("send").disabled = $("talkButton").disabled = false; $("send").textContent = "Send"; }
 });
+async function loadPeople() {
+  let people;
+  try { people = await api("/people"); } catch { return; }  // an older backend, or the Pi's own inventory
+  // After SARA was restored to defaults, someone new can get this person's number: then the name is another one.
+  const mine = people.find(p => p.id === person), known = localStorage.getItem("personName");
+  if (person && (!mine || known && known !== mine.name)) choosePerson(0);
+  else if (mine) localStorage.setItem("personName", mine.name);
+  $("who").replaceChildren(new Option("Anyone", ""), ...people.map(p => new Option(p.name, p.id)));
+  $("who").value = person || ""; $("whoBox").hidden = false;
+  const owner = $("owner").value;
+  $("owner").replaceChildren(new Option("Everyone", ""), ...people.map(p => new Option(p.name, p.id)));
+  $("owner").value = people.some(p => p.id === +owner) ? owner : ""; $("ownerBox").hidden = !people.length;
+}
+function choosePerson(id, name = "") { person = id; localStorage.setItem("person", id || ""); localStorage.setItem("personName", name); app?.person?.(String(id || "")); }
+$("who").onchange = guard(async () => { const id = +$("who").value; choosePerson(id, id ? $("who").selectedOptions[0].text : ""); await refresh(); });
+// Records until the person has finished speaking. Returns nothing when nobody spoke, or when the turn was dropped.
+async function listen(t, title) {
+  try { t.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+  catch (e) { throw new Error(e.name === "NotFoundError" ? "This phone has no microphone available." : "The microphone is blocked. Allow it in Chrome's settings for this page."); }
+  if (turn !== t) return endTalk(t);
+  const parts = [], recorder = t.recorder = new MediaRecorder(t.stream), stop = () => recorder.state === "recording" && recorder.stop();
+  const finished = new Promise(done => { recorder.onstop = done; });
+  recorder.ondataavailable = e => parts.push(e.data);
+  recorder.start();
+  t.timer = setTimeout(stop, TALK_LIMIT);
+  const ear = sound.context.createAnalyser(), from = sound.context.createMediaStreamSource(t.stream), wave = new Float32Array(ear.fftSize = 2048);
+  from.connect(ear);
+  let spoken = 0, quiet = 0, floor = 1, ticks = 0;
+  const watch = setInterval(() => {
+    if (turn !== t) return stop();
+    if (sound.context.state !== "running") return;  // can't tell; Done and the time limit still work
+    ear.getFloatTimeDomainData(wave);
+    const level = Math.sqrt(wave.reduce((sum, v) => sum + v * v, 0) / wave.length);
+    if (++ticks > 2) floor = Math.min(floor, Math.max(level, .002));
+    if (level > Math.max(.01, 3 * floor)) { spoken++; quiet = 0; } else quiet++;
+    if (spoken >= 3 ? quiet >= 15 : ticks >= 80) stop();  // 1.5 s of quiet after speaking, or 8 s of nothing
+  }, 100);
+  talkText(title, "SARA stops by itself when you finish.", "Done");
+  try { await finished; } finally { clearInterval(watch); clearTimeout(t.timer); from.disconnect(); t.stream.getTracks().forEach(track => track.stop()); }
+  if (turn !== t) return;
+  talkText("Working it out", "Sending what you said to SARA.", "");
+  const [wav, seconds, peak] = await toWav(new Blob(parts, { type: recorder.mimeType }));
+  return seconds < .5 || peak < .01 ? undefined : wav;
+}
+// Shows and reads an answer. While SARA has a question, listens for the reply and goes on.
+async function converse(t, answer) {
+  for (let n = 0; ; n++) {
+    showAnswer(answer); refresh().catch(() => {});
+    if (!(answer.pending || answer.asks) || n >= (answer.chat ? 20 : 8)) break;
+    t.reading = true;
+    talkText(answer.pending ? "Yes or no?" : "SARA asks", "SARA listens after reading this out.", "Answer now");
+    await readOut(answer.speech);
+    t.reading = false;
+    if (turn !== t) return;
+    const said = await listen(t, answer.pending ? "Listening for yes or no" : "Listening for your answer");
+    if (turn !== t) return;
+    const next = said && await api("/voice" + speaker(), said, 60000);
+    if (turn !== t) return;
+    if (!next?.text && !answer.pending && !answer.chat) return talkText("Talk to SARA", "Tap Talk again to go on.", "Talk again");  // small talk needs no answer
+    if (!next?.text) return talkText("I didn't hear an answer", answer.pending ? "Use the buttons, or tap Talk again and say yes or no." : "Tap Talk again and answer.", "Talk again");
+    answer = next;
+  }
+  talkText("Talk to SARA", answer.asks ? "Tap Talk again and answer." : "", "Talk again");
+  readOut(answer.speech);
+}
 async function talk() {
+  if (app) { if (turn) app.done(); else { $("heard").hidden = true; ask(null); app.talk(); } return; }
+  if (turn?.reading) return hush();  // no need to hear the rest of the question
   if (turn) { if (turn.recorder?.state === "recording") turn.recorder.stop(); return; }
   const t = turn = {};
+  sound ||= { context: new AudioContext() }; sound.context.resume(); hush(); spoke = true;
   $("heard").hidden = true; ask(null);
   try {
     talkText("Starting the microphone", "Allow the microphone if Chrome asks.", "");
-    try { t.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
-    catch (e) { throw new Error(e.name === "NotFoundError" ? "This phone has no microphone available." : "The microphone is blocked. Allow it in Chrome's settings for this page."); }
-    if (turn !== t) return endTalk(t);
-    const parts = [];
-    t.recorder = new MediaRecorder(t.stream);
-    const finished = new Promise(done => { t.recorder.onstop = done; });
-    t.recorder.ondataavailable = e => parts.push(e.data);
-    t.recorder.start();
-    t.timer = setTimeout(() => t.recorder.state === "recording" && t.recorder.stop(), TALK_LIMIT);
-    talkText("Listening. Speak now.", "Tap Done when you finish.", "Done");
-    await finished;
-    t.stream.getTracks().forEach(track => track.stop());
+    const said = await listen(t, "Listening. Speak now.");
     if (turn !== t) return;
-    talkText("Working it out", "Sending what you said to SARA.", "");
-    const [wav, seconds, peak] = await toWav(new Blob(parts, { type: t.recorder.mimeType }));
-    if (seconds < .5 || peak < .01) throw new Error("I didn't hear anything. Try again.");
-    const answer = await api("/voice", wav, 60000);
+    if (!said) throw new Error("I didn't hear anything. Try again.");
+    const answer = await api("/voice" + speaker(), said, 60000);
     if (turn !== t) return;
     if (!answer.text) throw new Error("I didn't catch that. Try again.");
-    showAnswer(answer);
-    talkText("Talk to SARA", "", "Talk again");
-    refresh().catch(() => {});
+    await converse(t, answer);
   } catch (e) { if (turn === t) talkText("That didn't work", e.message, "Try again"); }
   finally { endTalk(t); }
 }
+// ---- Inside the Android app: it listens, sends and speaks, and tells this page what happens ----
+window.saraApp = e => {
+  if (e.settings) {
+    for (const box of document.querySelectorAll("[data-set]")) box.checked = e.settings[box.dataset.set];
+    $("appBattery").hidden = !e.settings.listen || e.settings.unrestricted;
+  }
+  if (e.wake) $("appState").textContent = { off: "\"Hey Sara\" is off.", starting: "Getting ready to listen.", listening: "Listening for \"Hey Sara\". Sound stays on this phone until it hears its name.", charging: "Waiting for the charger." }[e.wake] || e.wake;
+  if (!e.state || page === "locked") return;
+  const busy = ["starting", "listening", "thinking"].includes(e.state) || e.hearing;
+  turn = busy ? { app: true } : null;
+  if (e.state === "idle") { ask(null); talkText("Talk to SARA", "", "Start"); return; }
+  if (page !== "talk") show("talk");
+  if (busy && !e.hearing) { $("heard").hidden = true; ask(null); }
+  if (e.state === "starting") talkText("Starting the microphone", "", "");
+  else if (e.state === "listening") talkText("Listening. Speak now.", "SARA stops by itself when you finish.", "Done");
+  else if (e.state === "thinking") talkText("Working it out", "Sending what you said to SARA.", "");
+  else if (e.state === "problem") talkText("That didn't work", e.reply, "Try again");
+  else {
+    showAnswer(e); refresh().catch(() => {});
+    talkText(!e.hearing ? "Talk to SARA" : e.pending ? "Listening for yes or no" : "Listening for your answer", e.asks && !e.hearing ? "Tap Talk again and answer." : "", e.hearing ? "Done" : "Talk again");
+  }
+};
+if (app) {
+  $("appBox").hidden = $("lockedScan").hidden = false; $("lockedHow").hidden = true;
+  for (const box of document.querySelectorAll("[data-set]")) box.onchange = () => app.set(box.dataset.set, box.checked);
+  $("appBattery").onclick = () => app.battery();
+  $("appConnect").onclick = $("lockedScan").onclick = () => app.connect();
+}
 $("talkOpen").onclick = () => {
-  if (!window.isSecureContext) {  // phones only allow the microphone on the HTTPS address
+  if (!window.isSecureContext && !app) {  // phones only allow the microphone on the HTTPS address
     location.href = `https://${location.hostname}:8443/phone#k=${encodeURIComponent(localStorage.getItem("sara") || "")}&talk=1`;
     return;
   }
-  if (page !== "talk") { show("talk"); $("heard").hidden = true; talkText("Talk to SARA", "Try \"add 2 litres of milk\" or \"what expires soon?\"", "Start"); }
+  loadPeople();
+  if (page !== "talk") { show("talk"); $("heard").hidden = true; talkText("Talk to SARA", "In English or Hindi. Try \"add 2 litres of milk\", \"doodh khatam ho gaya\" or \"remove the bread from the stock\".", "Start"); }
 };
 $("talkButton").onclick = talk;
+for (const box of document.querySelectorAll("[data-filter]")) box.onchange = guard(refresh);
+$("name").oninput = $("category").onchange = suggestPictures;
 $("byHand").onclick = () => fill({});
 $("cancel").onclick = () => show("inventory");
 for (const b of document.querySelectorAll("[data-page]")) b.onclick = guard(async () => { show(b.dataset.page); await refresh(); });
-document.onvisibilitychange = guard(async () => { if (document.hidden) dropTalk(); if (page === "talk" && document.hidden) talkText("Talk to SARA", "", "Start"); if (!document.hidden && page !== "locked") await refresh(); });
+document.onvisibilitychange = guard(async () => { if (document.hidden && !app) { dropTalk(); hush(); } if (page === "talk" && document.hidden && !app) talkText("Talk to SARA", "", "Start"); if (!document.hidden && page !== "locked") await refresh(); });
 show("inventory"); guard(refresh)();
 if (opened.get("talk")) $("talkOpen").click();
+if (app) { app.person?.(String(person || "")); app.ready(); }
 setInterval(() => { if (!document.hidden && (page === "inventory" || page === "shopping")) refresh().catch(() => {}); }, 15000);
 </script>
 </body>

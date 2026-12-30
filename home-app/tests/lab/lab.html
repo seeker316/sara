@@ -1,0 +1,80 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>SARA test lab</title>
+<style>
+:root{--bg:#f4f6f8;--card:#fff;--ink:#17212b;--soft:#5b6b7a;--line:#d5dde5;--go:#0b6e6e;--bad:#a3341f}
+@media(prefers-color-scheme:dark){:root{--bg:#11181f;--card:#1b2530;--ink:#e8eef4;--soft:#9fb0c0;--line:#33424f;--go:#4fc3c0;--bad:#ff9a85}}
+[hidden]{display:none!important}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:1200px;margin:auto;padding:20px}h1{font-size:24px;margin:0 0 12px}h2{font-size:19px;margin:28px 0 8px}
+p{margin:6px 0;color:var(--soft)}button,input,textarea,select{font:inherit;color:inherit}
+button{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:8px 14px;cursor:pointer}
+button.go,button[aria-selected=true],button[aria-pressed=true]{background:var(--go);color:var(--bg);border-color:var(--go)}button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+textarea,input[type=text],input[type=number],select{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;width:100%}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px;margin-top:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}.card b{display:block}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}.bad{color:var(--bad)}
+label.s{display:grid;grid-template-columns:110px 1fr 44px;gap:8px;align-items:center;font-size:14px;margin:4px 0}
+audio{width:100%;margin-top:6px}.stars button{padding:3px 9px}
+.strip{display:flex;gap:8px;overflow-x:auto;padding:4px}.strip button{padding:0;flex:none;border-width:3px;overflow:hidden}.strip img{display:block;height:130px}
+table{border-collapse:collapse;width:100%;background:var(--card)}td,th{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left}.wide{overflow-x:auto}
+td input[type=number]{width:90px}td select{width:80px}details{margin-top:6px;font-size:14px}
+</style>
+<main><h1>SARA test lab</h1>
+<div class="row" role="tablist"><button role="tab" data-tab="voices" aria-selected="true">Voices</button><button role="tab" data-tab="photos" aria-selected="false">Photos</button><button role="tab" data-tab="list" aria-selected="false">My inventory list</button></div>
+<p id="keys"></p><p id="say" role="status"></p>
+<section id="voices"><div class="row" id="lines"></div><textarea id="text" rows="2" maxlength="500" aria-label="What to say"></textarea>
+<div class="row"><button class="go" id="all">Make every ready voice say this</button><label><input type="checkbox" id="hide"> Hide the names, so I judge only the sound</label></div>
+<div class="grid" id="cards"></div></section>
+<section id="photos" hidden><p>Choose photos, then a model. The score compares with the list made by looking at the photos by eye.</p>
+<div class="strip" id="strip"></div><div class="row"><button id="pickall">Choose all</button><button id="picknone">Choose none</button></div>
+<div class="row" id="models"></div><p>Each press sends the chosen photos to that model's company.</p><div class="wide"><table id="scores"></table></div><div class="grid" id="looks"></div></section>
+<section id="list" hidden><p>Correct the amounts and untick what you don't want; changes are kept. This fills only the preview on this computer, not the real inventory.</p>
+<div class="row"><button class="go" id="stock">Put the ticked items in the preview</button><a href="http://localhost:18090" target="_blank">Open the preview screen</a></div><div class="wide"><table id="items"></table></div></section></main>
+<script>
+const $ = q => document.querySelector(q), el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const post = async (path, body) => { const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}); const a = await r.json(); if (!r.ok) throw Error(a.error); return a; };
+const say = (text, bad) => { $("#say").textContent = text; $("#say").className = bad ? "bad" : ""; };
+let S, chosen = new Set(), speakers = [];
+document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { document.querySelectorAll("[data-tab]").forEach(o => { o.setAttribute("aria-selected", o == b); $("#" + o.dataset.tab).hidden = o != b; }); say(""); });
+function voices() {
+  $("#lines").replaceChildren(...S.lines.map((t, i) => el("button", {textContent: ["Hindi", "English", "Hindi + English", "Hindi in English letters"][i], onclick: () => $("#text").value = t})));
+  $("#text").value ||= S.lines[0];
+  const order = [...S.voices]; if ($("#hide").checked) order.sort(() => Math.random() - .5);
+  speakers = [];
+  $("#cards").replaceChildren(...order.map((v, i) => {
+    const title = el("b", {textContent: $("#hide").checked ? "Voice " + (i + 1) : v.about}), note = el("p"), audio = el("audio", {controls: true, hidden: true}), values = {};
+    const controls = v.controls.map(c => { const out = el("span", {textContent: c.value}), input = "min" in c ? el("input", {type: "range", min: c.min, max: c.max, step: .01, value: c.value}) : el("input", {type: "text", value: c.value, maxLength: 300});
+      input.oninput = () => { values[c.name] = input.value; if ("min" in c) out.textContent = input.value; }; return el("label", {className: "s"}, c.name.replaceAll("_", " "), input, "min" in c ? out : ""); });
+    let line = "";
+    const speak = async play => { button.disabled = true; note.textContent = "Speaking…"; note.className = ""; const text = $("#text").value;
+      try { const a = await post("/speak", {voice: v.id, text, options: values}); line = text; audio.src = a.sound; audio.hidden = stars.hidden = false; showStars();
+        note.textContent = $("#hide").checked ? "Ready" : `Took ${a.took} s for ${a.seconds} s of speech, ${a.cost}`; if (play) audio.play(); }
+      catch (e) { note.textContent = e.message; note.className = "bad"; } button.disabled = false; };
+    const button = el("button", {textContent: "Speak", disabled: !!v.problem, onclick: () => speak(true)});
+    const stars = el("div", {className: "row stars", hidden: true}, "Score", ...[1, 2, 3, 4, 5].map(n => el("button", {textContent: n, onclick: async () => { S.ratings = await post("/rate", {voice: v.id, line, stars: n}); showStars(); }})));
+    const showStars = () => [...stars.children].forEach(b => b.setAttribute("aria-pressed", S.ratings[v.id]?.[line] == b.textContent));
+    const all = Object.values(S.ratings[v.id] || {}); if (v.problem) { note.textContent = v.problem; note.className = "bad"; } else { speakers.push(speak); if (all.length && !$("#hide").checked) note.textContent = `Your average: ${(all.reduce((a, b) => a + b) / all.length).toFixed(1)} of 5`; }
+    return el("div", {className: "card"}, title, note, ...($("#hide").checked ? [] : controls), el("div", {className: "row"}, button), audio, stars); }));
+}
+$("#hide").onchange = voices;
+$("#all").onclick = async e => { if (!speakers.length) return say("No voice is ready yet. Add a key or download the offline voices.", true); e.target.disabled = true; for (const s of speakers) await s(false); e.target.disabled = false; };
+function strip() { $("#strip").replaceChildren(...S.photos.map(p => el("button", {ariaPressed: chosen.has(p), title: p, onclick: () => { chosen.has(p) ? chosen.delete(p) : chosen.add(p); strip(); }}, el("img", {src: "/photo/" + p, alt: "Photo " + p, loading: "lazy"})))); }
+$("#pickall").onclick = () => { chosen = new Set(S.photos); strip(); }; $("#picknone").onclick = () => { chosen.clear(); strip(); };
+function looks() {
+  const all = Object.values(S.looks), cell = t => el("td", {textContent: t});
+  $("#scores").replaceChildren(...(all.length ? [el("tr", {}, ...["Model", "Photos", "Found", "Extra", "Time", "Cost"].map(t => el("th", {textContent: t})))] : []), ...all.map(a => el("tr", {}, cell(a.model), cell(a.photos.length == S.photos.length ? "all" : a.photos.map(p => p.slice(0, 2)).join(", ")), cell(`${a.found} of ${a.of}`), cell(a.extra.length), cell(a.seconds + " s"), cell(a.cost == null ? "?" : "$" + a.cost.toFixed(4)))));
+  $("#looks").replaceChildren(...all.map(a => el("div", {className: "card"}, el("b", {textContent: `${a.model}: ${a.found} of ${a.of}`}), el("p", {textContent: a.missed.length ? "Missed: " + a.missed.join(", ") : "Missed nothing"}), a.unclear.length ? el("p", {textContent: "Named these unclear ones: " + a.unclear.join(", ")}) : "", a.extra.length ? el("p", {textContent: "Not on the list (wrong, or missed by eye): " + a.extra.join(", ")}) : "",
+    el("details", {}, el("summary", {textContent: "Everything it found"}), ...a.items.map(i => el("div", {textContent: [i.brand, i.name, i.count && "× " + i.count, i.package_size && i.package_size + " " + (i.package_unit || ""), Math.round(i.confidence * 100) + "% sure"].filter(Boolean).join(" ")}))))));
+}
+function models() { $("#models").replaceChildren(...S.models.map(m => el("button", {textContent: m.about + (m.problem ? " (" + m.problem + ")" : ""), disabled: !!m.problem, onclick: async e => { if (!chosen.size) return say("Choose a photo first.", true); e.target.disabled = true; say(m.about + " is looking…");
+  try { const a = await post("/look", {model: m.id, photos: [...chosen]}); S.looks[a.model + "|" + a.photos.join("+")] = a; looks(); say(`${m.about} found ${a.found} of ${a.of}.`); } catch (x) { say(x.message, true); } e.target.disabled = false; }}))); }
+const save = () => post("/save", {items: S.items}).catch(e => say("Not saved: " + e.message, true));
+function items() {
+  S.items.forEach(i => { i.use ??= i.sure; });
+  $("#items").replaceChildren(el("tr", {}, ...["Add", "Item", "Brand", "Type", "Amount", "Unit", "Photo", "To check"].map(t => el("th", {textContent: t}))), ...S.items.map(i => { const td = (...k) => el("td", {}, ...k);
+    const box = (k, type) => el("input", {type, value: i[k] ?? "", ariaLabel: k + " of " + i.name, min: 0, step: "any", oninput: e => i[k] = e.target.value, onchange: save});
+    const unit = el("select", {ariaLabel: "unit of " + i.name, onchange: e => { i.unit = e.target.value; save(); }}, ...["pcs", "g", "kg", "ml", "l"].map(u => el("option", {textContent: u, selected: u == i.unit})));
+    return el("tr", {}, td(el("input", {type: "checkbox", checked: i.use, ariaLabel: "Add " + i.name, onchange: e => { i.use = e.target.checked; save(); }})), td(box("name", "text")), td(box("brand", "text")), td(i.category), td(box("amount", "number")), td(unit), td(i.photos.join(", ")), td(i.ask || "")); }));
+}
+$("#stock").onclick = async e => { e.target.disabled = true; try { const a = await post("/stock", {items: S.items.filter(i => i.use)}); say(`Added ${a.added.length} to the preview.` + (a.there.length ? ` ${a.there.length} were already there.` : "")); } catch (x) { say(x.message, true); } e.target.disabled = false; };
+(async () => { S = await (await fetch("/state")).json(); $("#keys").textContent = "Keys for the online models go in " + S.keys + " (then reload this page)."; voices(); chosen = new Set(S.photos.slice(0, 1)); strip(); models(); looks(); items(); })();
+</script></html>

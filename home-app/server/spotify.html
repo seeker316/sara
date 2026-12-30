@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b1d29">
+<title>SARA and Spotify</title>
+<link rel="icon" href="/icon.png">
+<style>
+:root { --bg:#0b1d29; --panel:#142d3c; --raised:#224355; --text:#f3f7f5; --muted:#a3bdc8; --accent:#ffb627; --ink:#2a1a00; --warn:#ff896e; --music:#6fdc9c }
+* { box-sizing:border-box; margin:0 }
+[hidden] { display:none !important }
+body { background:var(--bg); color:var(--text); font:17px/1.45 system-ui,sans-serif; padding:0 16px 48px; max-width:560px; margin:auto }
+header { display:flex; gap:10px; align-items:center; padding:16px 0 8px }
+h1 { font-size:26px; line-height:1.2 }
+h2 { font-size:19px }
+p + p { margin-top:8px }
+.muted { color:var(--muted); font-size:15px }
+.step { background:var(--panel); border-radius:20px; padding:18px; margin-top:14px; display:grid; grid-template-columns:36px 1fr; gap:12px }
+.step > div { min-width:0 }
+.number { width:36px; height:36px; border-radius:50%; background:var(--raised); display:grid; place-items:center; font-weight:700 }
+.step h2 { min-height:36px; display:flex; align-items:center }
+.step > div > * + * { margin-top:10px }
+ol { padding-left:20px } li + li { margin-top:6px }
+button, .button { font:inherit; font-weight:600; color:var(--text); background:var(--raised); border:0; border-radius:14px; min-height:50px; padding:0 18px; display:flex; width:100%; align-items:center; justify-content:center; text-decoration:none; text-align:center; cursor:pointer }
+.main { background:var(--accent); color:var(--ink) }
+.link { background:none; color:var(--accent); min-height:44px; padding:0; justify-content:flex-start; text-align:left }
+button:disabled { opacity:.45 }
+:focus-visible { outline:3px solid var(--accent); outline-offset:2px }
+code { display:block; background:var(--bg); border-radius:10px; padding:12px; font-size:14px; overflow-wrap:anywhere; user-select:all; -webkit-user-select:all }
+label { display:block; font-size:15px; color:var(--muted) }
+input { width:100%; font:inherit; font-size:16px; color:var(--text); background:var(--bg); border:1px solid var(--muted); border-radius:10px; height:50px; padding:0 12px; margin-top:6px }
+#problem { background:var(--warn); color:#2a0a02; font-weight:600; border-radius:14px; padding:14px 16px; margin-top:14px }
+#end { text-align:center; padding:56px 0 }
+#end svg { width:132px; height:132px; margin-bottom:20px; animation:turn 8s linear infinite }
+#end p { margin-top:10px }
+@keyframes turn { to { transform:rotate(360deg) } }
+@media (prefers-reduced-motion:reduce) { #end svg { animation:none } }
+</style>
+</head>
+<body>
+<header><img src="/icon.png" alt="" width="56" height="56" style="margin-left:-10px"><h1>Connect Spotify to SARA</h1></header>
+<p id="problem" role="alert" hidden></p>
+<main id="steps" hidden>
+  <p class="muted">You need Spotify Premium. Steps 1 and 2 are only for the first time.</p>
+  <section class="step"><span class="number">1</span><div>
+    <h2>Make an app at Spotify</h2>
+    <a class="button" href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Open Spotify's page</a>
+    <ol class="muted">
+      <li>Log in with your Spotify account and choose <b>Create app</b>.</li>
+      <li>Name it SARA. The description can be anything.</li>
+      <li>Under <b>Redirect URIs</b>, paste the address below and choose Add.</li>
+      <li>Tick <b>Web API</b>, accept Spotify's terms if you agree with them, and choose Save.</li>
+    </ol>
+    <p id="also" hidden>Add this address to the app at Spotify, save it there, then choose Continue in step 2.</p>
+    <code id="address"></code>
+    <button id="copy">Copy the address</button>
+    <button class="link" id="other"></button>
+  </div></section>
+  <section class="step"><span class="number">2</span><div>
+    <h2>Paste the app's Client ID</h2>
+    <p class="muted">It is on the app's page, 32 letters and numbers. Leave the Client secret where it is: SARA doesn't need it.</p>
+    <label>Client ID<input id="name" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40"></label>
+    <button class="main" id="go">Continue</button>
+  </div></section>
+  <section class="step" id="signing" hidden><span class="number">3</span><div>
+    <h2>Sign in</h2>
+    <p class="muted">On Spotify's own page. SARA never sees your password.</p>
+    <a class="button main" id="signin" rel="noopener">Sign in with Spotify</a>
+    <p class="muted" id="wrong">Does Spotify say the redirect is wrong or not secure? <button class="link" id="switch">Use the other way</button></p>
+    <div id="paste" hidden>
+      <p class="muted">After you agree, the phone shows a page that can't open. That is right. Copy that page's whole address, come back here and paste it.</p>
+      <label style="margin-top:10px">The address<input id="ended" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://127.0.0.1:8898/callback?code=…"></label>
+      <button class="main" id="finish" style="margin-top:10px">Finish</button>
+    </div>
+  </div></section>
+</main>
+<main id="end" hidden>
+  <svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="49" fill="#060d12"/><g fill="none" stroke="#1d333f"><circle cx="50" cy="50" r="42"/><circle cx="50" cy="50" r="35"/><circle cx="50" cy="50" r="28"/></g><circle cx="50" cy="50" r="20" fill="#ffb627"/><circle cx="50" cy="50" r="3" fill="#060d12"/><path d="M50 4a46 46 0 0 1 32 13" stroke="#6fdc9c" stroke-width="2" fill="none"/></svg>
+  <h1>Spotify is connected</h1>
+  <p class="muted">Play something, and SARA's record shows it. You can close this page.</p>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const hash = location.hash.slice(1);
+let ticket = sessionStorage.getItem("ticket") || "", addresses = [], copy = sessionStorage.getItem("copy") === "1";
+
+function say(problem) { $("problem").textContent = problem; $("problem").hidden = !problem; if (problem) $("problem").scrollIntoView({ block: "center" }); }
+
+async function ask(path, body) {
+  let answer;
+  try { answer = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket, ...body }) }); }
+  catch { throw new Error("Can't reach SARA. Is the phone on the same Wi-Fi?"); }
+  const got = await answer.json();
+  if (!answer.ok) throw new Error(got.error);
+  return got;
+}
+
+function done() { sessionStorage.clear(); say(""); $("steps").hidden = true; $("end").hidden = false; }
+
+// Two ways back from Spotify: straight to SARA, or, if Spotify won't take a home address, by copying the address.
+function way() {
+  $("address").textContent = addresses[copy ? 1 : 0];
+  $("other").textContent = copy ? "Use SARA's own address instead" : "Spotify won't take this address? Use another one";
+  $("wrong").hidden = copy; $("paste").hidden = !copy; $("signing").hidden = true;
+  sessionStorage.setItem("copy", copy ? "1" : "");
+}
+
+function change() { copy = !copy; way(); say(""); $("also").hidden = false; $("address").scrollIntoView({ block: "center" }); }
+$("other").onclick = change;
+$("switch").onclick = change;
+
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("address").textContent); $("copy").textContent = "Copied"; }
+  catch { getSelection().selectAllChildren($("address")); $("copy").textContent = "Hold the address to copy it"; }
+  setTimeout(() => { $("copy").textContent = "Copy the address"; }, 2500);
+};
+
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  try {
+    const { url } = await ask("/spotify/begin", { id: $("name").value, copy });
+    say("");
+    $("signin").href = url;
+    $("signin").target = copy ? "_blank" : "_self";  // to copy an address, this page must stay open
+    $("signing").hidden = false;
+    $("signing").scrollIntoView({ block: "center", behavior: "smooth" });
+  } catch (e) { say(e.message); }
+  $("go").disabled = false;
+};
+
+$("finish").onclick = async () => {
+  $("finish").disabled = true;
+  try { await ask("/spotify/finish", { address: $("ended").value }); done(); } catch (e) { say(e.message); }
+  $("finish").disabled = false;
+};
+
+(async () => {
+  history.replaceState(null, "", "/spotify");  // the ticket does not stay in the address
+  if (hash === "done") return done();
+  const problem = hash.startsWith("problem=") ? decodeURIComponent(hash.slice(8)) : "";
+  if (hash && !problem) { ticket = hash; sessionStorage.setItem("ticket", ticket); }
+  if (!ticket) return say(problem || "Scan the code on SARA's Music page to begin.");
+  try {
+    const found = await ask("/spotify/look", {});
+    addresses = found.addresses; $("name").value = found.id;
+    way(); $("steps").hidden = false; say(problem);
+  } catch (e) { say(problem || e.message); }
+})();
+</script>
+</body>
+</html>

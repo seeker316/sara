@@ -12,6 +12,7 @@ services:
       SARA_BACKEND_URL: ${SARA_BACKEND_URL:-}
       SARA_BACKEND_TOKEN: ${SARA_BACKEND_TOKEN:-}
       SARA_TOKEN: ${SARA_TOKEN:?set SARA_TOKEN in .env}
+      SARA_CALENDAR_URL: ${SARA_CALENDAR_URL:-}  # for the sleep screen; see README.md
     volumes:
       - ./data:/data
       - /etc/localtime:/etc/localtime:ro
@@ -27,6 +28,7 @@ services:
       SARA_PHONE_URL: ${SARA_PHONE_URL:-}
       SARA_CAM_URL: ${SARA_CAM_URL:-}
       SARA_CAM_TOKEN: ${SARA_CAM_TOKEN:-}
+      SARA_DEV_PIN: ${SARA_DEV_PIN:-1234}  # opens the Developer page
     devices:
       - /dev/fb0
       - /dev/tty0

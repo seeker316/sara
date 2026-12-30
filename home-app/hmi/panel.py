@@ -47,6 +47,15 @@ class Framebuffer:
         for y in range(self.height):
             self.memory[y * self.stride:y * self.stride + row] = pixels[y * pitch:y * pitch + row]
 
+    def show_part(self, surface, places):
+        """Only these places of the picture changed. surface has the panel's own colours and size."""
+        self.last, wide, pitch = None, self.bits // 8, surface.get_pitch()
+        pixels = memoryview(surface.get_buffer())
+        for x, y, w, h in places:
+            for row in range(y, y + h):
+                a, b = row * self.stride + x * wide, row * pitch + x * wide
+                self.memory[a:a + w * wide] = pixels[b:b + w * wide]
+
     def close(self):
         self.console_mode(KD_TEXT)
 
@@ -74,13 +83,14 @@ def find_touch():
     return None, None
 
 
-class TapReader:
-    """Turns raw kernel events into one (x, y) per finger press."""
+class TouchReader:
+    """Turns raw kernel events into ("down", "move" or "up", (x, y)) for one finger."""
 
     def __init__(self, size, screen):
         self.size, self.screen = size, screen
         self.x = self.y = 0
-        self.pressed = False
+        self.touching = self.told = False
+        self.last = None
 
     def feed(self, kind, code, value):
         if kind == EV_ABS and code == ABS_X:
@@ -88,15 +98,19 @@ class TapReader:
         elif kind == EV_ABS and code == ABS_Y:
             self.y = value
         elif kind == EV_KEY and code == BTN_TOUCH:
-            self.pressed = value == 1
-        elif kind == EV_SYN and code == 0 and self.pressed:
-            self.pressed = False
-            return tuple(min(s - 1, v * s // (m + 1))
-                         for v, m, s in zip((self.x, self.y), self.size, self.screen))
+            self.touching = value == 1
+        elif kind == EV_SYN and code == 0 and (self.touching or self.told):
+            pos = tuple(min(s - 1, v * s // (m + 1))
+                        for v, m, s in zip((self.x, self.y), self.size, self.screen))
+            what = "up" if not self.touching else "move" if self.told else "down"
+            if what == "move" and pos == self.last:
+                return None
+            self.told, self.last = self.touching, pos
+            return what, pos
         return None
 
 
-def watch_touch(screen, on_tap):
+def watch_touch(screen, on_touch):
     def loop():
         while True:
             fd, size = find_touch()
@@ -104,14 +118,14 @@ def watch_touch(screen, on_tap):
                 time.sleep(3)
                 continue
             print("Touch sensor found, range", size, flush=True)
-            reader = TapReader(size, screen)
+            reader = TouchReader(size, screen)
             try:
                 while True:
                     data = os.read(fd, EVENT.size * 64)
                     for _, _, kind, code, value in EVENT.iter_unpack(data):
-                        tap = reader.feed(kind, code, value)
-                        if tap:
-                            on_tap(tap)
+                        touch = reader.feed(kind, code, value)
+                        if touch:
+                            on_touch(*touch)
             except OSError:
                 os.close(fd)
                 time.sleep(1)

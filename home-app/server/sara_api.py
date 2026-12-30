@@ -14,6 +14,7 @@ the original Jetson Nano. Settings (environment variables):
   SARA_PHONE_URL      the address phones use, put in the HTTPS certificate
   SARA_BACKEND_URL    the main backend on the Jetson: inventory, photos and bills, speech
   SARA_BACKEND_TOKEN  its key
+  See around.py for the weather, the calendar and Spotify.
 """
 import datetime
 import hmac
@@ -33,6 +34,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
+import around
+import emojis
 import jetson
 from common import ApiError, clean_barcode, clean_name, number
 
@@ -44,6 +47,9 @@ except ImportError:
 DB = os.environ.get("SARA_DB", "sara.db")
 TOKEN = os.environ.get("SARA_TOKEN", "")
 BACKEND, BACKEND_TOKEN = jetson.URL, jetson.TOKEN
+if BACKEND:
+    around.tell_jetson = jetson.set_home
+    jetson.after_reset.append(around.share_place_again)
 UNITS = ("pcs", "kg", "g", "L", "ml", "pack")
 FOOD_FACTS = os.environ.get("SARA_FOOD_FACTS", "https://world.openfoodfacts.org") + (
     "/api/v2/product/{}.json?fields=product_name,product_name_en,brands,quantity,categories_tags")
@@ -136,7 +142,7 @@ def list_items(db, _body):
                       WHERE s.product_id = p.id AND s.done = 0) AS on_list
         FROM products p LEFT JOIN stock_lots l ON l.product_id = p.id
         GROUP BY p.id ORDER BY p.name""").fetchall()
-    return [dict(r) for r in rows]
+    return emojis.added([dict(r) for r in rows])
 
 
 def food_facts(code):
@@ -206,6 +212,7 @@ def add_item(db, body):
     if unit not in UNITS:
         raise ApiError(400, "Unknown unit")
     category = str(body.get("category") or "Other")[:30]
+    picture = emojis.check(body)
     quantity = number(body.get("quantity"), "Quantity", 0.001)
     days = body.get("shelf_life_days")
     if days is not None:
@@ -228,6 +235,7 @@ def add_item(db, body):
         db.execute("INSERT OR REPLACE INTO barcodes(code, product_id) VALUES (?,?)",
                    (barcode, row["id"]))
     add_lot(db, row, quantity, source(body))
+    emojis.choose(row["id"], picture)
     return {"id": row["id"]}
 
 
@@ -259,7 +267,7 @@ def list_shopping(db, _body):
     rows = db.execute("""SELECT s.id, p.id AS product_id, p.name, p.category
                          FROM shopping_list s JOIN products p ON p.id = s.product_id
                          WHERE s.done = 0 ORDER BY p.name""").fetchall()
-    return [dict(r) for r in rows]
+    return emojis.added([dict(r) for r in rows], "product_id")
 
 
 def add_shopping(db, body):
@@ -277,19 +285,22 @@ def finish_shopping(db, _body, entry_id):
     return {"ok": True}
 
 
-def relay_voice(_db, body):
+def relay_voice(_db, body, person=None):
     """Passes one recorded command (a WAV file) to the backend and returns what it understood."""
     if body[:4] != b"RIFF" or body[8:12] != b"WAVE":
         raise ApiError(400, "Expected a WAV recording")
     if not BACKEND:
         raise ApiError(503, "The Jetson backend is not set up yet.")
-    request = urllib.request.Request(BACKEND + "/voice", body, {
+    jetson.low.clear()
+    request = urllib.request.Request(BACKEND + jetson.voice_path("/voice", person), body, {
         "Content-Type": "audio/wav", "X-Sara-Token": BACKEND_TOKEN, "Accept": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=45) as response:
             return jetson.heard(json.loads(response.read(100000).decode()))
     except urllib.error.HTTPError as e:
         sys.stderr.write("backend voice: HTTP {}\n".format(e.code))
+        if e.code == 404 and person and b"No person" in e.read(2000):
+            raise ApiError(404, "SARA doesn't know who uses this phone any more. Choose the name again.")
         raise ApiError(502, {401: "The Jetson backend refused SARA's key.",
                              403: "The Jetson backend refused SARA's key.",
                              404: "The Jetson backend can't understand speech yet.",
@@ -315,14 +326,25 @@ ROUTES = [
     ("POST", r"/items/(\d+)/adjust", adjust_item),
     ("GET", r"/barcode/([0-9]{1,20})", look_up_barcode),
     ("POST", r"/scan/([0-9]{1,4})x([0-9]{1,4})", scan_picture),
-    ("POST", r"/voice", relay_voice),
+    ("POST", r"/voice(?:\?person=(\d{1,9}))?", relay_voice),
     ("GET", r"/shopping", list_shopping),
     ("POST", r"/shopping", add_shopping),
     ("POST", r"/shopping/(\d+)/done", finish_shopping),
 ]
 
 
-RAW = (scan_picture, relay_voice)  # these take bytes, not JSON, and change nothing in the database
+
+
+def list_emojis(_db, _body):
+    return emojis.TABLE
+
+
+def choose_emoji(_db, body, product_id):
+    return emojis.choose_for_item(body, product_id)
+
+
+ROUTES += [("GET", r"/emojis", list_emojis), ("POST", r"/items/(\d+)/emoji", choose_emoji)] + around.ROUTES
+RAW = (scan_picture, relay_voice, list_emojis, choose_emoji) + tuple(route[2] for route in around.ROUTES)  # these don't use the inventory's database
 
 
 def on_jetson(func):
@@ -337,6 +359,7 @@ if BACKEND:
 # The phone page holds no data or keys, so it needs no token.
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGES = {"/phone": ("phone.html", "text/html; charset=utf-8"),
+         "/spotify": ("spotify.html", "text/html; charset=utf-8"),
          "/icon.png": ("icon.png", "image/png"),
          "/manifest.json": ("manifest.json", "application/manifest+json")}
 
@@ -349,6 +372,13 @@ class Handler(BaseHTTPRequestHandler):
             name, kind = PAGES[self.path]
             with open(os.path.join(HERE, name), "rb") as f:
                 self.reply(200, kind, f.read())
+        elif self.path.split("?")[0] == "/spotify/back":  # the phone returns from Spotify's sign-in page
+            try:
+                around.spotify_back(urllib.parse.urlsplit(self.path).query)
+                where = "done"
+            except ApiError as e:
+                where = "problem=" + urllib.parse.quote(str(e))
+            self.reply(303, "text/plain", b"", "/spotify#" + where)  # so the code does not stay in the address
         else:
             self.handle_request("GET")
 
@@ -363,10 +393,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # keep serving; the details go to the log
             sys.stderr.write("error: {!r}\n".format(e))
             status, result = 500, {"error": "Server error"}
-        self.reply(status, "application/json", json.dumps(result).encode())
+        if isinstance(result, bytes):  # SARA's voice
+            self.reply(status, "audio/wav", result)
+        else:
+            self.reply(status, "application/json", json.dumps(result).encode())
 
-    def reply(self, status, kind, data):
+    def reply(self, status, kind, data, where=None):
         self.send_response(status)
+        if where:
+            self.send_header("Location", where)
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Type", kind)
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -377,7 +413,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def dispatch(self, method):
-        if TOKEN and not hmac.compare_digest(
+        by_ticket = around.WITH_TICKET.get(self.path) if method == "POST" else None
+        if TOKEN and not by_ticket and not hmac.compare_digest(
                 self.headers.get("X-Sara-Token", "").encode(), TOKEN.encode()):
             raise ApiError(401, "Wrong or missing token")
         body = {}
@@ -386,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length", 0))
             except ValueError:
                 raise ApiError(400, "Bad length")
-            raw = self.path in ("/voice", "/drafts") or self.path.startswith("/scan/")
+            raw = self.path.split("?")[0] in ("/voice", "/drafts") or self.path.startswith("/scan/")
             limit = 20000000 if self.path == "/drafts" and BACKEND else 4000000 if raw else 10000
             if not 0 <= length <= limit:
                 raise ApiError(413, "Request too large")
@@ -397,10 +434,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "Invalid JSON")
             if not raw and not isinstance(body, dict):
                 raise ApiError(400, "Expected a JSON object")
+        if by_ticket:
+            return by_ticket(None, body)
         for verb, pattern, func in ROUTES:
             match = re.match("^" + pattern + "$", self.path)
             if verb == method and match:
-                values = [int(g) if g.isdigit() and not pattern.startswith("/barcode") else g for g in match.groups()]
+                values = [int(g) if g.isdigit() and not pattern.startswith(("/barcode", "/speech", "/reset")) else g
+                          for g in match.groups() if g is not None]
                 if BACKEND:
                     return func(None, body, *values)
                 db = connect()
@@ -411,7 +451,7 @@ class Handler(BaseHTTPRequestHandler):
                     return result
                 finally:
                     db.close()  # rolls back if we did not commit
-        if not BACKEND and re.match("^/(drafts|spending|voice/)", self.path):
+        if not BACKEND and re.match("^/(drafts|spending|voice/|voices|speech/|people|alerts|undo$|reset|plan$|apps|tastes/|questions|items/[0-9]+/share)", self.path):
             raise ApiError(503, "This needs the Jetson backend.")
         raise ApiError(404, "Not found")
 
