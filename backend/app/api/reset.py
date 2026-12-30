@@ -72,8 +72,7 @@ async def start_reset(body: ResetStart):
         raise HTTPException(429, str(exc)) from exc
     try:
         for email, code in sent.items():
-            subject, text = mail.code_email(code, get_settings().reset_code_minutes)
-            await run_in_threadpool(mail.send, email, subject, text)
+            await run_in_threadpool(mail.send, email, mail.code_email(code, get_settings().reset_code_minutes))
     except mail.MailError as exc:
         codes.clear_request()
         raise HTTPException(503, str(exc)) from exc
@@ -98,8 +97,8 @@ async def confirm_reset(request_id: str, body: ResetConfirm, session: Session = 
     when = utcnow().astimezone().strftime("%d %b %Y, %H:%M")
     for email in configured:
         try:
-            subject, text = mail.done_email(when)
-            await run_in_threadpool(mail.send, email, subject, text)
+            await run_in_threadpool(mail.send, email,
+                                    mail.done_email(when, cleared, get_settings().reset_backup_days))
         except mail.MailError:
             pass  # it's done; the log says so
     return cleared

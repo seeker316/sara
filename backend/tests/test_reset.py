@@ -19,13 +19,14 @@ def mails(client, monkeypatch):
     get_settings.cache_clear()
     codes.clear()
     sent = []
-    monkeypatch.setattr(mail, "sender", lambda to, subject, body: sent.append((to, subject, body)))
+    monkeypatch.setattr(mail, "sender", lambda msg: sent.append(
+        (msg["To"], msg["Subject"], msg.get_body(("plain",)).get_content(), msg)))
     yield sent
     codes.clear()
 
 
 def code_for(sent, email) -> str:
-    [body] = [b for to, s, b in sent if to == email and "code" in s]
+    [body] = [b for to, s, b, _ in sent if to == email and "code" in s]
     return re.search(r"Your code: (\d{6})", body).group(1)
 
 
@@ -85,7 +86,7 @@ def test_only_the_two_approvers_get_codes(client, mails):
     assert mails == []
     started = start(client, B.upper(), " " + A)  # any order, any case
     assert started.status_code == 202
-    assert {to for to, *_ in mails} == {A, B}
+    assert {m[0] for m in mails} == {A, B}
     assert code_for(mails, A) != code_for(mails, B)
     assert code_for(mails, A) not in started.text and code_for(mails, B) not in started.text
 
@@ -149,7 +150,7 @@ def test_restore_defaults_clears_the_home_and_keeps_the_collected_data(client, m
     assert not sample.exists()
     assert archive.read_bytes() == before  # the training archive is untouched
     # both approvers are told
-    assert {to for to, subject, _ in mails if subject == "SARA was restored to defaults"} == {A, B}
+    assert {m[0] for m in mails if m[1] == "SARA was restored to defaults"} == {A, B}
     # a copy is kept for a week
     [backup] = list((get_settings().database_dir / "reset-backups").iterdir())
     assert (backup / "sara.db").exists() and (backup / "voice-samples" / str(raj) / "a.wav").exists()
@@ -189,3 +190,13 @@ def test_old_backups_are_deleted_after_a_week(client, mails):
 def test_a_made_up_request_is_gone(client, mails):
     start(client, A, B)
     assert client.post("/reset/nécessaire/confirm", json={"codes": ["1", "2"]}).status_code == 410
+
+
+def test_the_emails_have_the_logo_and_the_code_inside(client, mails):
+    start(client, A, B)
+    msg = mails[0][3]
+    page = msg.get_body(("html",))
+    assert code_for(mails, mails[0][0]) in page.get_content() and "cid:" in page.get_content()
+    [logo] = [part for part in msg.walk() if part.get_content_type() == "image/png"]
+    assert logo["Content-ID"] and logo["Content-ID"][1:-1] in page.get_content()
+    assert msg["From"].startswith("SARA <")
