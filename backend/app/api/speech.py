@@ -74,7 +74,7 @@ async def _say(session: Session, registry: ModelRegistry, text: str, voice: Opti
         registry.voice_spec(voice_id)
     except UnknownVoiceError as exc:
         raise HTTPException(404, f"No voice '{voice_id}'; see GET /voices") from exc
-    target = target_of(registry, voice_id) if translate else None
+    target = target_of(registry, voice_id, language) if translate else None
     try:
         speech = await run_in_threadpool(get_speaker().speak, registry, voice_id, text, target,
                                          choices.chosen(session, choices.COMMAND_MODEL))
@@ -116,7 +116,7 @@ def speech_url(session: Session, registry: ModelRegistry, text: Optional[str],
         return None
     try:
         voice_id = voice_for(session, registry, language)
-        target = target_of(registry, voice_id)
+        target = target_of(registry, voice_id, language)
     except UnknownVoiceError:
         return None
     key = get_speaker().prepare(registry, voice_id, text, ahead=get_settings().speak_ahead, target=target,

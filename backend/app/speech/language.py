@@ -32,12 +32,16 @@ def base(language: Optional[str]) -> Optional[str]:
     return language.strip().lower().replace("_", "-").split("-")[0] or None
 
 
+def _speaks(spec, language: Optional[str]) -> bool:
+    return base(spec.language) == language or language in {base(code) for code in spec.languages}
+
+
 def voice_for(session: Session, registry: ModelRegistry, language: Optional[str]) -> str:
-    """The voice to answer in: the one chosen, unless something else was spoken and there is a
-    ready voice for that language (spoken Hindi gets the Hindi voice)."""
+    """The voice to answer in: the one chosen, unless something else was spoken that it can't
+    speak and there is a ready voice for that language (spoken Hindi gets the Hindi voice)."""
     chosen = choices.resolved(session, registry, choices.VOICE)
     wanted = base(language)
-    if wanted in (None, "en") or base(registry.voice_spec(chosen).language) == wanted:
+    if wanted in (None, "en") or _speaks(registry.voice_spec(chosen), wanted):
         return chosen
     for spec in registry.voice_specs():
         if base(spec.language) == wanted and registry.speech_engine(spec.id).problem() is None:
@@ -45,9 +49,14 @@ def voice_for(session: Session, registry: ModelRegistry, language: Optional[str]
     return chosen
 
 
-def target_of(registry: ModelRegistry, voice_id: str) -> Optional[str]:
-    """The language an English reply must be put in before this voice says it (None: English)."""
-    language = base(registry.voice_spec(voice_id).language)
+def target_of(registry: ModelRegistry, voice_id: str, spoken_in: Optional[str] = None) -> Optional[str]:
+    """The language an English reply must be put in before this voice says it (None: English):
+    the voice's own language, or what was spoken when the voice speaks that too (`languages`)."""
+    spec = registry.voice_spec(voice_id)
+    wanted = base(spoken_in)
+    if wanted not in (None, "en") and wanted in {base(code) for code in spec.languages}:
+        return wanted
+    language = base(spec.language)
     return None if language in (None, "en") else language
 
 

@@ -152,11 +152,20 @@ the Jetson as soon as the reply is ready, so it is usually waiting by the time t
 "2 litres", "₹45/kg" is "45 rupees per kilogram").
 
 - **Voices** are listed in `models.yaml` under `voices:` (`GET /voices`). Engines: `piper`
-  (local, on the Jetson, about 3× faster than real time there) and `openai_speech` (any
-  OpenAI-compatible `/audio/speech` API). Without a `voices:` section there is one voice,
+  (local, on the Jetson, about 3× faster than real time there), `gemini_speech` (below) and
+  `openai_speech` (any OpenAI-compatible `/audio/speech` API). Without a `voices:` section there is one voice,
   `sara` (Piper, en_US-lessac-medium). Piper voice files go in `data/voices` (on the Jetson,
   `/srv/sara/config/voices`): `python -m piper_tts.download_voices --download-dir <folder>
   en_US-lessac-medium hi_IN-priyamvada-medium`.
+- **Gemini voices** (`gemini_speech`: `sara-gemini-lite`, `sara-gemini`, `sara-gemini-2.5` in
+  `models.example.yaml`) sound natural and keep one voice (Kore) for English and Hindi
+  (`languages: [hi]`: spoken Hindi gets the reply in Hindi from the same voice). How they speak
+  is set by `options.style` / `style_hi`. Each reply takes about 3–5 s on Gemini 3.8 Flash Lite
+  or Flash (12–30 s on 2.5) and needs the internet and the Gemini key; the free quota lasts only
+  a few replies a day, so daily use needs billing (about ₹0.15–0.25 a reply). When a Gemini
+  voice can't speak (no internet, no quota, too slow: `options.timeout`, 10 s), its `fallback`
+  (Piper) speaks instead, in Hindi too when there's a Piper Hindi voice; that recording isn't
+  kept, and for a minute the fallback speaks straight away.
 - **Switching.** The voice and the models for commands, listening and photos can be changed
   while SARA runs: `GET /settings` shows each choice, where it comes from (`set`, `env` or
   `default`) and the options; `PUT /settings` with `{"voice": "sara-hindi"}` or

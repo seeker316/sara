@@ -13,10 +13,14 @@ default: gemini-flash-lite
 
 # Voices for speaking replies (GET /voices, ?voice=<id>, "switch to the Hindi voice").
 #   id            short name you use in SARA
-#   engine        piper (local) | openai_speech (OpenAI or a compatible server)
+#   engine        piper (local) | gemini_speech (Gemini, needs internet) | openai_speech (OpenAI
+#                 or a compatible server)
 #   voice         the engine's voice name; for piper, its files <voice>.onnx(.json) go in the
 #                 voices folder: python -m piper_tts.download_voices --download-dir data/voices <voice>
+#   languages     other languages it speaks itself (a Gemini voice speaks Hindi too: one voice)
+#   fallback      the voice that speaks when this one can't (no internet, no quota, too slow)
 #   options       engine settings, see app/speech/engines/<engine>.py
+# Switch by voice ("switch to the Gemini voice") or PUT /settings {"voice": "sara-gemini-lite"}.
 default_voice: sara
 
 voices:
@@ -31,6 +35,46 @@ voices:
     voice: hi_IN-priyamvada-medium
     language: hi
     description: Hindi, female, local (Piper); best for replies in Hindi
+
+  # Gemini voices: natural, the same voice in English and Hindi; Piper speaks when they can't.
+  # The free quota runs out after a few replies a day; daily use needs billing on the key.
+  - id: sara-gemini-lite
+    engine: gemini_speech
+    model: gemini-3.8-flash-lite-tts
+    voice: Kore
+    language: en
+    languages: [hi]
+    fallback: sara
+    api_key_env: GEMINI_API_KEY
+    description: English and Hindi, female, natural (Gemini 3.8 Flash Lite, about 3 s a reply)
+    options: &gemini_style
+      style: Say warmly and naturally, like a friendly home assistant, with a light Indian English accent
+      style_hi: Say warmly and naturally, like a friendly home assistant, in Hindi
+      timeout: 10
+
+  - id: sara-gemini
+    engine: gemini_speech
+    model: gemini-3.8-flash-tts
+    voice: Kore
+    language: en
+    languages: [hi]
+    fallback: sara
+    api_key_env: GEMINI_API_KEY
+    description: English and Hindi, female, natural (Gemini 3.8 Flash, about 4 s a reply)
+    options: *gemini_style
+
+  - id: sara-gemini-2.5
+    engine: gemini_speech
+    model: gemini-2.5-flash-preview-tts
+    voice: Kore
+    language: en
+    languages: [hi]
+    fallback: sara
+    api_key_env: GEMINI_API_KEY
+    description: English and Hindi, female, natural (Gemini 2.5 Flash preview; slow, 12-30 s)
+    options:
+      <<: *gemini_style
+      timeout: 30
 
   # - id: openai-voice
   #   engine: openai_speech

@@ -10,6 +10,10 @@
   voice are kept beside it, so it can be made again if it was dropped from the cache.
 - **In the language spoken.** A Hindi voice gets the reply put in Hindi first (`target`, by
   the command model; app.speech.language). If that fails, the reply is said in English.
+- **A fallback voice.** A cloud voice (Gemini) names a local one (`fallback`, Piper) that speaks
+  when it can't: no internet, no quota, too slow, no key. That recording isn't kept, so the
+  next time tries the cloud voice again; after a failure the fallback speaks straight away for
+  REST_SECONDS, so a lost connection doesn't make every reply wait.
 - One job queue for all of it, so the Jetson's CPU isn't overrun.
 - If data/speech can't be written (a container whose data folder isn't writable), recordings
   go to a temporary folder instead, with a warning: speech keeps working, the cache just
@@ -40,6 +44,7 @@ log = logging.getLogger("sara.speech")
 
 MAX_CHARS = 1000
 WAIT_SECONDS = 60
+REST_SECONDS = 60  # after a cloud voice fails, its fallback speaks this long without trying it
 
 
 @dataclass
@@ -57,6 +62,8 @@ class Speaker:
         self._lock = threading.Lock()
         self._jobs: dict[str, Future] = {}
         self._folders: dict[Path, Path] = {}  # the configured folder -> the one used
+        self._resting: dict[str, float] = {}  # voice id -> until when its fallback speaks instead
+        self._spare: dict[str, tuple[bytes, float]] = {}  # key -> a fallback's recording, until when
 
     def _folder(self) -> Path:
         """Where recordings go: SARA's speech folder, or a temporary one if that can't be written."""
@@ -85,12 +92,28 @@ class Speaker:
     def _file(self, key: str) -> Path:
         return self._folder() / f"{key}.wav"
 
+    def _backup(self, registry: ModelRegistry, voice_id: str, target: Optional[str]) -> Optional[str]:
+        """The voice that speaks when `voice_id` can't: one for the reply's language, else its fallback."""
+        spec = registry.voice_spec(voice_id)
+        if not spec.fallback:
+            return None
+        if target:
+            for other in registry.voice_specs():
+                if (other.id != voice_id and other.engine == registry.voice_spec(spec.fallback).engine
+                        and (other.language or "").split("-")[0] == target
+                        and registry.speech_engine(other.id).problem() is None):
+                    return other.id
+        return spec.fallback if registry.speech_engine(spec.fallback).problem() is None else None
+
     def _make(self, registry: ModelRegistry, voice_id: str, words: str, key: str,
               target: Optional[str] = None, model_id: Optional[str] = None) -> bytes:
         started = time.perf_counter()
+        english = words
         engine = registry.speech_engine(voice_id)
         problem = engine.problem()
-        if problem:
+        resting = self._resting.get(voice_id, 0) > time.monotonic()
+        backup = self._backup(registry, voice_id, target) if problem or resting else None
+        if problem and backup is None:
             raise SpeechError(problem)
         keep = True
         if target:
@@ -99,11 +122,25 @@ class Speaker:
             except (ProviderError, ExtractionFailedError, KeyError, ValueError) as exc:
                 # say it in English this once (not kept, so the next ask tries the language again)
                 log.warning("couldn't put the reply in %s (%s); saying it in English", target, exc)
-                keep = False
+                keep, target, words = False, None, english
                 fallback = english_voice(registry)
-                if fallback:
+                if fallback and not registry.voice_spec(voice_id).languages:
                     engine = registry.speech_engine(fallback)
-        wav = engine.synthesize(words)
+        if backup is not None:
+            wav = self._fall_back(registry, voice_id, backup, words, english, target, problem or "resting")
+            keep = False
+            self._spare[key] = (wav, time.monotonic() + REST_SECONDS)
+        else:
+            try:
+                wav = engine.synthesize(words)
+            except SpeechError as exc:
+                backup = self._backup(registry, voice_id, target)
+                if backup is None:
+                    raise
+                self._resting[voice_id] = time.monotonic() + REST_SECONDS
+                wav = self._fall_back(registry, voice_id, backup, words, english, target, str(exc))
+                keep = False
+                self._spare[key] = (wav, time.monotonic() + REST_SECONDS)
         log.info("speech voice=%s chars=%d seconds=%.1f latency_ms=%d", engine.spec.id, len(words),
                  wav_seconds(wav) or 0, (time.perf_counter() - started) * 1000)
         if not keep:
@@ -114,6 +151,15 @@ class Speaker:
         temporary.replace(path)
         self._trim(path.parent)
         return wav
+
+    def _fall_back(self, registry: ModelRegistry, voice_id: str, backup: str, words: str, english: str,
+                   target: Optional[str], why: str) -> bytes:
+        """`backup` says it instead (not kept): the words in the reply's language if it speaks that,
+        else the English."""
+        spec = registry.voice_spec(backup)
+        same = target and (spec.language or "").split("-")[0] == target
+        log.warning("voice %s can't speak (%s); %s speaks instead", voice_id, why[:160], backup)
+        return registry.speech_engine(backup).synthesize(words if same or not target else english)
 
     def _trim(self, folder: Path) -> None:
         limit = get_settings().speech_cache_mb * 1024 * 1024
@@ -134,7 +180,7 @@ class Speaker:
         that job was already under way."""
         key = self._key(registry, voice_id, words, target)
         with self._lock:
-            if self._file(key).is_file():
+            if self._file(key).is_file() or self._spared(key) is not None:
                 return key, None, False
             job = self._jobs.get(key)
             if job is not None:
@@ -143,6 +189,15 @@ class Speaker:
             self._jobs[key] = job
             job.add_done_callback(lambda _f: self._forget(key))
             return key, job, False
+
+    def _spared(self, key: str) -> Optional[bytes]:
+        """A fallback's recording made for this key just now (kept in memory only, so it is asked
+        for once more, e.g. by the touch screen after speaking ahead, without making it again)."""
+        spare = self._spare.get(key)
+        if spare is None or spare[1] < time.monotonic():
+            self._spare.pop(key, None)
+            return None
+        return spare[0]
 
     def _forget(self, key: str) -> None:
         with self._lock:
@@ -163,7 +218,10 @@ class Speaker:
         started = time.perf_counter()
         words = self._words(text)
         key, job, ahead = self._job(registry, voice_id, words, target, model_id)
-        if job is None:
+        spare = self._spared(key) if job is None else None
+        if spare is not None:
+            wav, cached = spare, True
+        elif job is None:
             path = self._file(key)
             wav = path.read_bytes()
             os.utime(path)  # recently used: kept longest
@@ -186,7 +244,7 @@ class Speaker:
             return None
         note = self._file(key).with_suffix(".json")
         note.write_text(json.dumps({"voice": voice_id, "words": words, "target": target, "model": model_id}))
-        if ahead and registry.speech_engine(voice_id).problem() is None:
+        if ahead and (registry.speech_engine(voice_id).problem() is None or registry.voice_spec(voice_id).fallback):
             _key, job, _ahead = self._job(registry, voice_id, words, target, model_id)
             if job is not None:
                 job.add_done_callback(lambda f: f.exception() and log.warning("speaking ahead failed: %s",
@@ -199,7 +257,11 @@ class Speaker:
         path = self._file(key)
         with self._lock:
             job = self._jobs.get(key)
-        if job is None and path.is_file():
+        spare = self._spared(key) if job is None else None
+        if spare is not None:
+            wav, cached = spare, True
+            voice_id = self._voice_of(key)
+        elif job is None and path.is_file():
             os.utime(path)
             wav, cached = path.read_bytes(), True
             voice_id = self._voice_of(key)

@@ -9,6 +9,8 @@ A voice is an entry in models.yaml, next to the AI models:
         language: en
         description: English, female, local
         options: {length_scale: 1.0}  # engine settings
+        languages: [hi]               # other languages it speaks itself (one voice for both)
+        fallback: sara                # the voice that speaks when this one can't (cloud voices)
 
 Adding a voice is a config change; adding an engine is one adapter in app/speech/engines.
 """
@@ -32,6 +34,9 @@ class VoiceSpec(BaseModel):
     voice: Optional[str] = Field(default=None, description="The engine's voice name")
     model: Optional[str] = Field(default=None, description="The engine's model name, for cloud engines")
     language: Optional[str] = None  # e.g. en, hi
+    languages: list[str] = Field(default_factory=list, description="Other languages it speaks itself, e.g. [hi]")
+    fallback: Optional[str] = Field(default=None, description="The voice used when this one can't speak "
+                                                              "(no internet, no quota, too slow)")
     description: Optional[str] = None
     api_key_env: Optional[str] = None
     base_url: Optional[str] = None
