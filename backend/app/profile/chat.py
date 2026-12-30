@@ -16,6 +16,7 @@ anywhere) for recognising voices later, and deleted with them.
 One model call per answer (about 2k tokens); the opening question, skip and stop need none.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -445,14 +446,20 @@ def keep_sample(session: Session, person_id: int, chat_id: Optional[int], audio:
         return None
     root = settings.voice_samples_dir
     folder = root / str(person_id)
-    folder.mkdir(parents=True, exist_ok=True)
-    for path in (root, folder):
-        os.chmod(path, 0o700)
     ext = _EXTENSIONS.get((content_type or "").split(";")[0].strip().lower(), ".bin")
     name = f"{utcnow():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}{ext}"
     target = folder / name
-    target.write_bytes(audio)
-    os.chmod(target, 0o600)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for path in (root, folder):
+            os.chmod(path, 0o700)
+        target.write_bytes(audio)
+        os.chmod(target, 0o600)
+    except OSError as exc:  # a recording SARA can't keep must never cost the reply
+        log.warning("couldn't keep a voice sample in %s: %s", root, exc)
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
+        return None
     sample = VoiceSample(person_id=person_id, path=f"voice-samples/{person_id}/{name}", seconds=seconds,
                          chat_id=chat_id)
     session.add(sample)

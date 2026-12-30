@@ -211,6 +211,20 @@ def test_voice_answers_are_kept_and_deleted_with_the_person(client, ai):
     assert not files[0].exists()
 
 
+def test_a_recording_that_cant_be_kept_still_gets_its_reply(client, ai):
+    from app.config import get_settings
+    raj = person(client, "Raj")
+    get_settings().voice_samples_dir.write_text("not a folder")  # as when SARA may not write there
+    command(client, ai, {"kind": "get_to_know", "person": "Raj"}, "get to know Raj")
+    ai.heard = {"text": "I play badminton on Sundays", "english": "I play badminton on Sundays", "language": "en"}
+    ai.chat = chat_answer("Nice!", "What's your favourite food?", facts=[fact("hobby", "plays badminton on Sundays")])
+    response = client.post("/voice", content=wav(2), headers={"Content-Type": "audio/wav"})
+    assert response.status_code == 200, response.text
+    assert response.json()["reply"] == "Nice! What's your favourite food?"
+    assert client.get(f"/people/{raj}/voice-samples").json() == []
+    assert [f["fact"] for f in client.get(f"/people/{raj}/about").json()] == ["plays badminton on Sundays"]
+
+
 def test_facts_by_voice_outside_a_chat(client, ai):
     raj = person(client, "Raj")
     said = command(client, ai, {"kind": "note_fact", "note": "plays cricket on Sundays", "category": "hobby",
