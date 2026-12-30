@@ -28,6 +28,7 @@ class ActionKind(str, Enum):
     use = "use"
     left = "left"
     finished = "finished"
+    remove_stock = "remove_stock"
     list_add = "list_add"
     list_remove = "list_remove"
     ask_stock = "ask_stock"
@@ -86,6 +87,7 @@ class Action(BaseModel):
 
 class Understood(BaseModel):
     actions: list[Action] = []
+    language: Optional[str] = None  # what was said is in: "en", "hi" (also Hinglish), ...
 
 
 def _nullable(json_type: str) -> dict:
@@ -116,8 +118,9 @@ ACTIONS_SCHEMA: dict = {
         "required": ["kind", "product_id", "name", "brand", "amount", "unit", "fraction", "pack_size", "pack_unit",
                      "category", "note", "person", "period_days", "personal", "use_for"],
         "additionalProperties": False,
-    }}},
-    "required": ["actions"],
+    }},
+    "language": _nullable("string")},
+    "required": ["actions", "language"],
     "additionalProperties": False,
 }
 
@@ -185,10 +188,10 @@ def build_command_prompt(text: str, english: Optional[str], household: dict[str,
 
 def understand(provider: Provider, session: Session, text: str, english: Optional[str] = None,
                waiting: Optional[str] = None, speaker: Optional[str] = None,
-               earlier: Optional[tuple[str, str]] = None, switchable: str = "(none)") -> tuple[list[Action], ModelCall]:
-    """The actions a command asks for (text only, no audio). `switchable`: the voices and models
-    that can be chosen, as text for the prompt."""
+               earlier: Optional[tuple[str, str]] = None, switchable: str = "(none)") -> tuple[Understood, ModelCall]:
+    """The actions a command asks for, and its language (text only, no audio). `switchable`: the
+    voices and models that can be chosen, as text for the prompt."""
     prompt = build_command_prompt(text, english, describe_household(session), waiting=waiting, speaker=speaker,
                                   earlier=earlier, switchable=switchable)
     result, call = run_structured(provider, [], prompt, ACTIONS_SCHEMA, Understood)
-    return result.actions, call
+    return result, call

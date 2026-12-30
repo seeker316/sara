@@ -146,12 +146,19 @@ async def _read_body(request: Request) -> bytes:
 
 
 def act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str],
-           source: str, person: Optional[Person] = None) -> tuple[Optional[Outcome], int]:
+           source: str, person: Optional[Person] = None,
+           language: Optional[str] = None) -> tuple[Optional[Outcome], int]:
     """Understand and carry out a command, or answer the question SARA is waiting on. A failing
     model doesn't lose what was heard: the reply says so instead. Returns the outcome and the
-    command model's latency (0 when no model was needed)."""
+    command model's latency (0 when no model was needed). `language`: what it was said in, when
+    the speech model knows; the outcome's `language` is what the reply should be said in."""
     settings = get_settings()
     waiting = pending_command(session, settings.voice_confirm_seconds)
+
+    def said_in(outcome: Outcome, spoken: Optional[str]) -> Outcome:
+        outcome.language = spoken or outcome.command.language
+        return outcome
+
     if waiting is not None:
         answer = yes_or_no(text)
         if answer is None and english:
@@ -159,33 +166,36 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
         if answer is not None:
             log.info("command %d %s by voice (no model)", waiting.id, "confirmed" if answer else "cancelled")
             if not answer and (stops(text) or stops(english)):
-                return cancel_command(session, waiting), 0
-            return confirm_command(session, waiting, registry=registry, answer=answer), 0
+                return said_in(cancel_command(session, waiting), language), 0
+            return said_in(confirm_command(session, waiting, registry=registry, answer=answer), language), 0
     earlier = None if waiting else recent_question(session, settings.voice_confirm_seconds)
     try:
-        actions, call = understand(registry.provider(choices.chosen(session, choices.COMMAND_MODEL)), session,
-                                   text, english, switchable=choices.describe(session, registry),
-                                   waiting=waiting.reply if waiting else None,
-                                   speaker=person.name if person else None, earlier=earlier)
+        understood, call = understand(registry.provider(choices.chosen(session, choices.COMMAND_MODEL)), session,
+                                      text, english, switchable=choices.describe(session, registry),
+                                      waiting=waiting.reply if waiting else None,
+                                      speaker=person.name if person else None, earlier=earlier)
     except (ProviderError, ExtractionFailedError) as exc:
         log.warning("command not understood: %s", exc)
         return None, 0
+    actions, language = understood.actions, language or understood.language
     kinds = {a.kind for a in actions}
     if waiting is not None:
         if ActionKind.confirm in kinds:
-            return confirm_command(session, waiting, registry=registry), call.latency_ms
+            return said_in(confirm_command(session, waiting, registry=registry), language), call.latency_ms
         if ActionKind.cancel in kinds and ActionKind.undo not in kinds and not (stops(text) or stops(english)):
             # "no" (which, for an either-or question, is an answer); else nothing changes
-            return confirm_command(session, waiting, registry=registry, answer=False), call.latency_ms
+            return said_in(confirm_command(session, waiting, registry=registry, answer=False),
+                           language), call.latency_ms
         if kinds & {ActionKind.cancel, ActionKind.undo}:
-            return cancel_command(session, waiting), call.latency_ms
+            return said_in(cancel_command(session, waiting), language), call.latency_ms
         cancel_command(session, waiting)  # a new request replaces the one waiting for yes/no
     outcome = carry_out(session, text, english, actions, confirm=settings.voice_confirm, source=source,
                         model_id=call.model_id, latency_ms=call.latency_ms, speaker_id=person.id if person else None,
-                        registry=registry)
-    log.info("command model=%s actions=%s latency_ms=%d status=%s changed=%s", call.model_id,
-             [a.kind.value for a in actions], call.latency_ms, outcome.command.status, outcome.command.changed)
-    return outcome, call.latency_ms
+                        registry=registry, language=language)
+    log.info("command model=%s actions=%s language=%s latency_ms=%d status=%s changed=%s", call.model_id,
+             [a.kind.value for a in actions], language, call.latency_ms, outcome.command.status,
+             outcome.command.changed)
+    return said_in(outcome, language), call.latency_ms
 
 
 def _actions(outcome: Optional[Outcome]) -> list[ActionInfo]:
@@ -223,7 +233,7 @@ async def voice(
                            settings.voice_max_seconds)
         if not heard.text or not act:
             return heard, None, 0
-        outcome, latency = act_on(session, registry, heard.text, heard.english, "voice", who)
+        outcome, latency = act_on(session, registry, heard.text, heard.english, "voice", who, heard.language)
         return heard, outcome, latency
 
     try:
@@ -239,7 +249,7 @@ async def voice(
         latency_ms=None if speech_ms is None else speech_ms + command_ms,
         actions=_actions(outcome), command_id=outcome.command.id if outcome else None,
         pending=bool(outcome and outcome.pending), status=outcome.command.status if outcome else None,
-        speech_url=speech_url(session, registry, reply),
+        speech_url=speech_url(session, registry, reply, outcome.language if outcome else heard.language),
         yes_means=outcome.yes_means if outcome else None, no_means=outcome.no_means if outcome else None,
     )
 
@@ -256,12 +266,12 @@ async def text_command(body: TextCommand, person: Optional[str] = _PERSON_QUERY,
     with http_errors():
         outcome, latency = await run_in_threadpool(act_on, session, registry, text, None, "text", who)
     reply = outcome.reply if outcome else NOT_UNDERSTOOD
-    return VoiceResponse(text=text, reply=reply, english=text, language=None,
+    return VoiceResponse(text=text, reply=reply, english=text, language=outcome.language if outcome else None,
                          seconds=None, model_id=None, latency_ms=latency, actions=_actions(outcome),
                          command_id=outcome.command.id if outcome else None,
                          pending=bool(outcome and outcome.pending),
                          status=outcome.command.status if outcome else None,
-                         speech_url=speech_url(session, registry, reply),
+                         speech_url=speech_url(session, registry, reply, outcome.language if outcome else None),
                          yes_means=outcome.yes_means if outcome else None,
                          no_means=outcome.no_means if outcome else None)
 
@@ -286,7 +296,8 @@ def confirm(command_id: int, session: Session = Depends(get_session),
     """Yes, for a command waiting for confirmation (the ✓ button). The same as saying "yes"."""
     outcome = confirm_command(session, _waiting(session, command_id), registry=registry)
     return DecisionResponse(command_id=command_id, status=outcome.command.status, reply=outcome.reply,
-                            actions=_actions(outcome), speech_url=speech_url(session, registry, outcome.reply))
+                            actions=_actions(outcome),
+                            speech_url=speech_url(session, registry, outcome.reply, outcome.command.language))
 
 
 @router.post("/{command_id}/cancel", response_model=DecisionResponse)
@@ -299,7 +310,8 @@ def cancel(command_id: int, drop: bool = Query(False, description="Drop it even 
     outcome = (cancel_command(session, command) if drop
                else confirm_command(session, command, registry=registry, answer=False))
     return DecisionResponse(command_id=command_id, status=outcome.command.status, reply=outcome.reply,
-                            actions=_actions(outcome), speech_url=speech_url(session, registry, outcome.reply))
+                            actions=_actions(outcome),
+                            speech_url=speech_url(session, registry, outcome.reply, outcome.command.language))
 
 
 @router.post("/undo", response_model=UndoResponse)

@@ -58,6 +58,7 @@ def learned_rate(lots: list[StockLot]) -> tuple[Optional[float], int]:
     """Base units a day used across these lots, and how many lots had use recorded.
     Counting all lots together keeps a second pack, bought while the first was in use, from
     looking slow."""
+    lots = [lot for lot in lots if lot.quantity > 0]  # all of it removed: never really bought
     used_lots = [lot for lot in lots if lot.quantity - lot.remaining > 0]
     if not used_lots:
         return None, 0

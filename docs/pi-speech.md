@@ -20,6 +20,11 @@ If it isn't ready, the GET simply waits for it.
 The ✓/✗ answers (`POST /voice/{id}/confirm` and `/cancel`) also have a `speech_url`, so
 "Added 2 L of Milk." can be spoken too.
 
+**Hindi.** When someone speaks Hindi or Hinglish, the reply is *spoken* in Hindi by the Hindi
+voice: "2 लीटर दूध जोड़ दें? हाँ या ना कहें।". The `reply` text on the screen stays in English.
+The answer's `language` field says what was spoken (`"en"`, `"hi"`, `"hi-en"`). Nothing changes
+on the Pi: play `speech_url` as usual. A Hindi reply takes about a second longer to be ready.
+
 ## The audio
 
 - Format: WAV, 16-bit mono. Piper voices are 22050 Hz.

@@ -8,13 +8,19 @@
   while it's still being made waits for that same job instead of starting another.
 - **By key.** Each answer names its recording (`speech_url`: /speech/<key>); the words and
   voice are kept beside it, so it can be made again if it was dropped from the cache.
+- **In the language spoken.** A Hindi voice gets the reply put in Hindi first (`target`, by
+  the command model; app.speech.language). If that fails, the reply is said in English.
 - One job queue for all of it, so the Jetson's CPU isn't overrun.
+- If data/speech can't be written (a container whose data folder isn't writable), recordings
+  go to a temporary folder instead, with a warning: speech keeps working, the cache just
+  doesn't survive a restart.
 """
 
 import hashlib
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -22,9 +28,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from app.ai.base import ProviderError
+from app.ai.extract import ExtractionFailedError
 from app.ai.registry import ModelRegistry
 from app.config import get_settings
 from app.speech.base import SpeechError, wav_seconds
+from app.speech.language import english_voice, say_in
 from app.speech.spoken import spoken
 
 log = logging.getLogger("sara.speech")
@@ -47,27 +56,59 @@ class Speaker:
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="speech")
         self._lock = threading.Lock()
         self._jobs: dict[str, Future] = {}
+        self._folders: dict[Path, Path] = {}  # the configured folder -> the one used
+
+    def _folder(self) -> Path:
+        """Where recordings go: SARA's speech folder, or a temporary one if that can't be written."""
+        wanted = get_settings().speech_cache_dir
+        folder = self._folders.get(wanted)
+        if folder is None:
+            folder = wanted
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                if not os.access(folder, os.W_OK):
+                    raise PermissionError(f"{folder} is not writable")
+            except OSError as exc:
+                folder = Path(tempfile.gettempdir()) / "sara-speech"
+                folder.mkdir(parents=True, exist_ok=True)
+                log.warning("can't keep recordings in %s (%s); using %s, which is cleared on restart",
+                            wanted, exc, folder)
+            self._folders[wanted] = folder
+        return folder
 
     @staticmethod
-    def _key(registry: ModelRegistry, voice_id: str, words: str) -> str:
+    def _key(registry: ModelRegistry, voice_id: str, words: str, target: Optional[str] = None) -> str:
         spec = registry.voice_spec(voice_id)
-        return hashlib.sha256(json.dumps([spec.model_dump(mode="json"), words]).encode()).hexdigest()[:32]
+        parts = [spec.model_dump(mode="json"), words] + ([target] if target else [])
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
 
-    @staticmethod
-    def _file(key: str) -> Path:
-        return get_settings().speech_cache_dir / f"{key}.wav"
+    def _file(self, key: str) -> Path:
+        return self._folder() / f"{key}.wav"
 
-    def _make(self, registry: ModelRegistry, voice_id: str, words: str, key: str) -> bytes:
+    def _make(self, registry: ModelRegistry, voice_id: str, words: str, key: str,
+              target: Optional[str] = None, model_id: Optional[str] = None) -> bytes:
         started = time.perf_counter()
         engine = registry.speech_engine(voice_id)
         problem = engine.problem()
         if problem:
             raise SpeechError(problem)
+        keep = True
+        if target:
+            try:
+                words = say_in(registry.provider(model_id), words, target)
+            except (ProviderError, ExtractionFailedError, KeyError, ValueError) as exc:
+                # say it in English this once (not kept, so the next ask tries the language again)
+                log.warning("couldn't put the reply in %s (%s); saying it in English", target, exc)
+                keep = False
+                fallback = english_voice(registry)
+                if fallback:
+                    engine = registry.speech_engine(fallback)
         wav = engine.synthesize(words)
-        log.info("speech voice=%s chars=%d seconds=%.1f latency_ms=%d", voice_id, len(words),
+        log.info("speech voice=%s chars=%d seconds=%.1f latency_ms=%d", engine.spec.id, len(words),
                  wav_seconds(wav) or 0, (time.perf_counter() - started) * 1000)
+        if not keep:
+            return wav
         path = self._file(key)
-        path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".part")
         temporary.write_bytes(wav)
         temporary.replace(path)
@@ -87,17 +128,18 @@ class Speaker:
             if not note.with_suffix(".wav").exists() and note.stat().st_mtime < week_ago:
                 note.unlink(missing_ok=True)
 
-    def _job(self, registry: ModelRegistry, voice_id: str, words: str) -> tuple[str, Optional[Future], bool]:
+    def _job(self, registry: ModelRegistry, voice_id: str, words: str, target: Optional[str] = None,
+             model_id: Optional[str] = None) -> tuple[str, Optional[Future], bool]:
         """The cache key, the job making it (None when it's already in the cache), and whether
         that job was already under way."""
-        key = self._key(registry, voice_id, words)
+        key = self._key(registry, voice_id, words, target)
         with self._lock:
             if self._file(key).is_file():
                 return key, None, False
             job = self._jobs.get(key)
             if job is not None:
                 return key, job, True
-            job = self._pool.submit(self._make, registry, voice_id, words, key)
+            job = self._pool.submit(self._make, registry, voice_id, words, key, target, model_id)
             self._jobs[key] = job
             job.add_done_callback(lambda _f: self._forget(key))
             return key, job, False
@@ -115,10 +157,12 @@ class Speaker:
             raise SpeechError(f"That's too long to say (over {MAX_CHARS} characters)")
         return words
 
-    def speak(self, registry: ModelRegistry, voice_id: str, text: str) -> Speech:
+    def speak(self, registry: ModelRegistry, voice_id: str, text: str, target: Optional[str] = None,
+              model_id: Optional[str] = None) -> Speech:
+        """`target`: put the (English) words in this language first, with `model_id`."""
         started = time.perf_counter()
         words = self._words(text)
-        key, job, ahead = self._job(registry, voice_id, words)
+        key, job, ahead = self._job(registry, voice_id, words, target, model_id)
         if job is None:
             path = self._file(key)
             wav = path.read_bytes()
@@ -130,20 +174,20 @@ class Speaker:
         return Speech(wav=wav, voice_id=voice_id, seconds=wav_seconds(wav), cached=cached,
                       latency_ms=int((time.perf_counter() - started) * 1000))
 
-    def prepare(self, registry: ModelRegistry, voice_id: str, text: str, ahead: bool = True) -> Optional[str]:
+    def prepare(self, registry: ModelRegistry, voice_id: str, text: str, ahead: bool = True,
+                target: Optional[str] = None, model_id: Optional[str] = None) -> Optional[str]:
         """A key for these words in this voice (for /speech/<key>), started now when `ahead`.
         None when it can't be said; problems are logged, and reported when it's asked for."""
         try:
             words = self._words(text)
-            key = self._key(registry, voice_id, words)
+            key = self._key(registry, voice_id, words, target)
         except (SpeechError, KeyError) as exc:
             log.info("nothing to speak: %s", exc)
             return None
         note = self._file(key).with_suffix(".json")
-        note.parent.mkdir(parents=True, exist_ok=True)
-        note.write_text(json.dumps({"voice": voice_id, "words": words}))
+        note.write_text(json.dumps({"voice": voice_id, "words": words, "target": target, "model": model_id}))
         if ahead and registry.speech_engine(voice_id).problem() is None:
-            _key, job, _ahead = self._job(registry, voice_id, words)
+            _key, job, _ahead = self._job(registry, voice_id, words, target, model_id)
             if job is not None:
                 job.add_done_callback(lambda f: f.exception() and log.warning("speaking ahead failed: %s",
                                                                               f.exception()))
@@ -167,7 +211,7 @@ class Speaker:
             if not note.is_file():
                 raise KeyError(key)
             meta = json.loads(note.read_text())
-            return self.speak(registry, meta["voice"], meta["words"])
+            return self.speak(registry, meta["voice"], meta["words"], meta.get("target"), meta.get("model"))
         return Speech(wav=wav, voice_id=voice_id, seconds=wav_seconds(wav), cached=cached,
                       latency_ms=int((time.perf_counter() - started) * 1000))
 

@@ -19,6 +19,7 @@ from app.ai.registry import ModelRegistry, UnknownVoiceError, get_registry
 from app.db.models import VoiceCommand
 from app.db.session import get_session
 from app.speech.base import SpeechError
+from app.speech.language import target_of, voice_for
 from app.config import get_settings
 from app.speech.speaker import Speech, get_speaker
 
@@ -64,14 +65,19 @@ def _audio(speech: Speech) -> Response:
     return Response(speech.wav, media_type="audio/wav", headers=headers)
 
 
-async def _say(session: Session, registry: ModelRegistry, text: str, voice: Optional[str]) -> Response:
-    voice_id = voice or choices.resolved(session, registry, choices.VOICE)
+async def _say(session: Session, registry: ModelRegistry, text: str, voice: Optional[str],
+               language: Optional[str] = None, translate: bool = False) -> Response:
+    """`translate`: an English reply, to be put in the voice's language first (SARA's replies);
+    text sent to /speak is said as it is."""
+    voice_id = voice or voice_for(session, registry, language)
     try:
         registry.voice_spec(voice_id)
     except UnknownVoiceError as exc:
         raise HTTPException(404, f"No voice '{voice_id}'; see GET /voices") from exc
+    target = target_of(registry, voice_id) if translate else None
     try:
-        speech = await run_in_threadpool(get_speaker().speak, registry, voice_id, text)
+        speech = await run_in_threadpool(get_speaker().speak, registry, voice_id, text, target,
+                                         choices.chosen(session, choices.COMMAND_MODEL))
     except SpeechError as exc:
         raise HTTPException(503, str(exc)) from exc
     return _audio(speech)
@@ -102,16 +108,19 @@ async def speech_by_key(key: str, registry: ModelRegistry = Depends(get_registry
     return _audio(speech)
 
 
-def speech_url(session: Session, registry: ModelRegistry, text: Optional[str]) -> Optional[str]:
-    """Where an answer's reply can be heard (started now, when SARA_SPEAK_AHEAD is on)."""
+def speech_url(session: Session, registry: ModelRegistry, text: Optional[str],
+               language: Optional[str] = None) -> Optional[str]:
+    """Where an answer's reply can be heard (started now, when SARA_SPEAK_AHEAD is on), in the
+    language it was asked in when there's a voice for it (spoken Hindi: the Hindi voice)."""
     if not text:
         return None
-    voice_id = choices.resolved(session, registry, choices.VOICE)
     try:
-        registry.voice_spec(voice_id)
+        voice_id = voice_for(session, registry, language)
+        target = target_of(registry, voice_id)
     except UnknownVoiceError:
         return None
-    key = get_speaker().prepare(registry, voice_id, text, ahead=get_settings().speak_ahead)
+    key = get_speaker().prepare(registry, voice_id, text, ahead=get_settings().speak_ahead, target=target,
+                                model_id=choices.chosen(session, choices.COMMAND_MODEL))
     return f"/speech/{key}" if key else None
 
 
@@ -124,7 +133,7 @@ async def command_speech(command_id: int, voice: Optional[str] = Query(None, des
         raise HTTPException(404, "No such command")
     if not command.reply:
         raise HTTPException(404, "That command has no reply to say")
-    return await _say(session, registry, command.reply, voice)
+    return await _say(session, registry, command.reply, voice, command.language, translate=True)
 
 
 @router.get("/voices", response_model=list[VoiceInfo])
