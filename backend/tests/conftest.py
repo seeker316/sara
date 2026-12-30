@@ -3,21 +3,48 @@ from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.db.session import reset_engine
+from helpers import copy_db
 
 
-@pytest.fixture
-def client(tmp_path, monkeypatch):
-    """A fresh SARA with its own empty data folder for each test."""
-    monkeypatch.setenv("SARA_DATA_DIR", str(tmp_path / "data"))
+def _test_env(monkeypatch, data_dir) -> None:
+    monkeypatch.setenv("SARA_DATA_DIR", str(data_dir))
     monkeypatch.setenv("SARA_API_TOKEN", "")  # open API in tests unless a test sets one
     monkeypatch.setenv("SARA_CAMERA_URL", "")  # no real camera in tests
     monkeypatch.setenv("SARA_CAMERA_TOKEN", "")
     monkeypatch.setenv("SARA_PROFILE_CHAT", "false")  # on in test_profile_chat.py: "add Raj" just adds them elsewhere
+
+
+@pytest.fixture(scope="session")
+def template_db(tmp_path_factory):
+    """An empty, fully migrated database, built once per run.
+
+    Running every migration takes over ten seconds, so each test starts from a
+    copy of this instead; startup then finds it up to date and moves on.
+    """
+    from app.main import app
+
+    data_dir = tmp_path_factory.mktemp("template") / "data"
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _test_env(monkeypatch, data_dir)
+        get_settings.cache_clear()
+        reset_engine()
+        with TestClient(app):  # startup: migrations + default stores
+            pass
+        reset_engine()
+        get_settings.cache_clear()
+    return data_dir / "database" / "sara.db"
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch, template_db):
+    """A fresh SARA with its own empty data folder for each test."""
+    _test_env(monkeypatch, tmp_path / "data")
+    copy_db(template_db, tmp_path / "data")
     get_settings.cache_clear()
     reset_engine()
     from app.main import app
 
-    with TestClient(app) as test_client:  # runs startup: migrations + default stores
+    with TestClient(app) as test_client:  # startup finds the copied database up to date
         yield test_client
     reset_engine()
     get_settings.cache_clear()

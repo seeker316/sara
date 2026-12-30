@@ -2,6 +2,7 @@
 
 import io
 import json
+import sqlite3
 import wave
 from io import BytesIO
 from typing import Optional
@@ -278,3 +279,13 @@ def use_shops(app, apps, stores=None, planner=None, shops_dir=None):
     registry = ShopRegistry(config, Path(shops_dir or "."), apps={a.id: a for a, _, _ in apps})
     app.dependency_overrides[get_shop_registry] = lambda: registry
     return registry
+
+
+def copy_db(template, data_dir) -> None:
+    """Give a test its own copy of the template database."""
+    target = data_dir / "database" / "sara.db"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(template) as source, sqlite3.connect(target) as copy:
+        source.backup(copy)
+    source.close()
+    copy.close()
