@@ -4,7 +4,7 @@ alerts, and setting it all by voice."""
 from datetime import timedelta
 
 import pytest
-from helpers import FakeSource, ScriptedProvider, act, use_fakes
+from helpers import FakeSource, ScriptedProvider, act, use_fakes, full
 from sqlmodel import Session
 
 from app.db.models import BaseUnit, StockLot, utcnow
@@ -44,7 +44,7 @@ def product(client, name, base_unit, **fields) -> int:
 
 
 def person(client, name) -> int:
-    return client.post("/people", json={"name": name}).json()["id"]
+    return client.post("/people", json={"name": full(name)}).json()["id"]
 
 
 def lot(product_id, quantity, remaining, bought_days_ago, counted_days_ago, owner_id=None, finished=False):
@@ -144,7 +144,7 @@ def test_personal_products_per_owner(client):
 
     [line] = [i for i in client.get("/inventory").json() if i["name"] == "Soap"]
     assert line["personal"] and line["remaining"] == 3
-    assert [(o["owner"], o["remaining"]) for o in line["owners"]] == [("Prateek", 1), ("Raj", 2)]
+    assert [(o["owner"], o["remaining"]) for o in line["owners"]] == [("Prateek Kumar", 1), ("Raj Sharma", 2)]
 
     client.put("/routines", json={"product_id": soap, "person_id": raj, "amount": 1, "unit": "pack",
                                   "every_days": 21})
@@ -165,7 +165,7 @@ def test_personal_products_per_owner(client):
     used = client.post(f"/inventory/products/{soap}/use", json={"amount": 1, "unit": "pcs", "owner_id": raj})
     assert used.status_code == 200 and used.json()["used"] == 1
     owners = [i for i in client.get("/inventory").json() if i["name"] == "Soap"][0]["owners"]
-    assert [(o["owner"], o["remaining"]) for o in owners] == [("Prateek", 1), ("Raj", 1)]
+    assert [(o["owner"], o["remaining"]) for o in owners] == [("Prateek Kumar", 1), ("Raj Sharma", 1)]
 
     updated = client.patch(f"/products/{soap}", json={"personal": None, "lead_days": 5}).json()
     assert updated["personal"] and updated["lead_days"] == 5
@@ -174,9 +174,11 @@ def test_personal_products_per_owner(client):
 # ---------- by voice ----------
 
 def test_people_and_personal_products_by_voice(client, fake_ai):
-    assert say(client, fake_ai, act("add_person", person="Prateek")) == "Added Prateek to the household."
-    assert say(client, fake_ai, act("add_person", person="raj")) == "Added Raj to the household."
-    assert say(client, fake_ai, act("add_person", person="Raj")) == "Raj is already in the household."
+    assert say(client, fake_ai, act("add_person", person="Prateek")) == "What's Prateek's last name?"
+    assert client.get("/people").json() == []  # not added without it
+    assert say(client, fake_ai, act("add_person", person="Prateek Kumar")) == "Added Prateek Kumar to the household."
+    assert say(client, fake_ai, act("add_person", person="raj sharma")) == "Added Raj Sharma to the household."
+    assert say(client, fake_ai, act("add_person", person="Raj Sharma")) == "Raj Sharma is already in the household."
     say(client, fake_ai, act("add_stock", "soap", brand="Dove", amount=1, unit="pcs"))  # shared for now
 
     body = ask(client, fake_ai, act("set_personal", "soap", personal=True, person="me"), person="Raj")
@@ -194,8 +196,8 @@ def test_people_and_personal_products_by_voice(client, fake_ai):
     assert reply == "Added 2 pcs of Dove Soap for Prateek."
     assert 'Just before, someone said "bought 2 soaps" and SARA asked back: "Whose Dove Soap is it?' in \
         fake_ai.prompts[0]
-    assert "People in the household: Prateek, Raj" in fake_ai.prompts[0]
-    assert "(personal: Raj 1 pcs)" in fake_ai.prompts[0]
+    assert "People in the household: Prateek Kumar, Raj Sharma" in fake_ai.prompts[0]
+    assert "(personal: Raj Sharma 1 pcs)" in fake_ai.prompts[0]
 
     # using it: the speaker's own, when they have some
     assert say(client, fake_ai, act("use", "soap", amount=1, unit="pcs"), person="Prateek") == \
@@ -205,7 +207,7 @@ def test_people_and_personal_products_by_voice(client, fake_ai):
     assert say(client, fake_ai, act("finished", "soap", person="raj")) == \
         "Marked Raj's Dove Soap as finished. Added it to the shopping list."
     [entry] = client.get("/shopping").json()
-    assert (entry["for_name"], entry["label"]) == ("Raj", "Dove Soap (for Raj)")
+    assert (entry["for_name"], entry["label"]) == ("Raj Sharma", "Dove Soap (for Raj)")
     assert ask(client, fake_ai, act("use", "soap", amount=1, unit="pcs", person="Amit"))["reply"] == \
         'I don\'t know Amit yet. Say "add Amit" first.'
     assert ask(client, fake_ai, act("use", "soap", amount=1, unit="pcs", person="me"))["reply"] == \
@@ -255,8 +257,8 @@ def test_routines_warnings_and_low_by_voice(client, fake_ai):
 
 
 def test_undo_person_and_unknown_speaker(client, fake_ai):
-    say(client, fake_ai, act("add_person", person="Raj"))
-    assert ask(client, fake_ai, act("undo"))["reply"] == "Undone: Added Raj to the household."
+    say(client, fake_ai, act("add_person", person="Raj Sharma"))
+    assert ask(client, fake_ai, act("undo"))["reply"] == "Undone: Added Raj Sharma to the household."
     assert client.get("/people").json() == []
     response = client.post("/voice/text", json={"text": "hi"}, headers={"X-Sara-Person": "Nobody"})
     assert response.status_code == 404

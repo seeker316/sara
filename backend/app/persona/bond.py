@@ -37,7 +37,7 @@ def _aware(when: Optional[datetime]) -> Optional[datetime]:
 def bond_of(session: Session, person_id: Optional[int]) -> Bond:
     """Their bond, made (all zero) the first time. Not committed."""
     query = select(Bond).where(Bond.person_id == person_id) if person_id is not None else \
-        select(Bond).where(Bond.person_id.is_(None))
+        select(Bond).where(Bond.person_id.is_(None), Bond.former_id.is_(None))  # not someone deleted
     bond = session.exec(query).first()
     if bond is None:
         bond = Bond(person_id=person_id)

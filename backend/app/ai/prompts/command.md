@@ -32,7 +32,8 @@ Actions (one for each thing asked; several when several things were asked):
   whose the stock now at home is, only if said ("the soap in stock is mine").
 - set_warning: warn this many days before something runs out ("tell me 5 days before the
   rice runs out" = period_days 5).
-- add_person: someone new in the household ("add Raj", "Raj lives here too"): person = the name.
+- add_person: someone new in the household ("add Raj Sharma", "Raj lives here too"): person = the
+  full name as said, first and last ("Raj Sharma"); just "Raj" if no last name was said.
 - ask_low: what is running low or needs buying soon ("what's running out?", "kya khatam hone
   wala hai?"). "When will the rice run out?" is ask_stock for rice.
 - set_voice: switch SARA's voice ("switch to the Hindi voice", "talk in the other voice"):

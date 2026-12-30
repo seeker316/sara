@@ -14,12 +14,19 @@ class _Read(BaseModel):
 
 # people
 class PersonCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=60)
+    """A first and a last name (so two Rajs aren't mixed up). `name` ("Raj Sharma") also works:
+    the first word is the first name, the rest the last name."""
+
+    first_name: Optional[str] = Field(None, max_length=40)
+    last_name: Optional[str] = Field(None, max_length=40)
+    name: Optional[str] = Field(None, max_length=80)
 
 
 class PersonRead(_Read):
     id: int
-    name: str
+    name: str  # the full name
+    first_name: str
+    last_name: Optional[str] = None  # empty for people added before last names (SARA asks them)
 
 
 class PersonDeleted(BaseModel):
@@ -31,6 +38,7 @@ class PersonDeleted(BaseModel):
     routines_removed: int
     preferences_removed: int = 0  # their likes, dislikes, diet rules, qualities and spending styles
     list_entries_for_everyone: int  # shopping-list entries that were for them
+    remembered: bool = False  # SARA still remembers them (her bond, what she learnt, their voice) if they come back
     facts_removed: int = 0  # what SARA knew about them (PersonFact)
     voice_samples_removed: int = 0  # their kept recordings, files too
 

@@ -138,8 +138,20 @@ SARA works out when each thing runs out, without writing anything in the backgro
 - **The shopping list** is one list; each entry can be for someone (`for_id`, "Juice (for
   Prateek)", shown in `label`). A personal product can be on it once per person, and buying
   someone's ticks off only their entry.
+- **People** have a first and a last name (`POST /people` with `first_name` and `last_name`, or
+  `name: "Raj Sharma"`; one name alone is refused), so two Rajs aren't mixed up. "add Raj" by
+  voice asks "What's Raj's last name?" first. SARA calls people by their first name, or the full
+  name when two share it; "Raj's soap" with two Rajs asks "Which Raj: Raj Kumar or Raj Sharma?".
+  People added before last names were asked get asked for theirs (about once a day, after a
+  command of theirs) until they answer.
 - **People** can be renamed (`PATCH /people/{id}`) and deleted (`DELETE /people/{id}`,
   `?give_to=` hands their stock to someone else). These should need a login later.
+- **SARA remembers deleted people.** Their tastes, rules, routines and chats go, but her bond
+  with them, what she learnt about them and their voice recordings are kept (`remembered` in the
+  answer). When a new profile has the same full name, she asks "Are you the Raj Sharma who was
+  here before?" (in their getting-to-know chat, or after their next command): yes brings it all
+  back and she says she remembers them; no starts fresh. With voice recognition (later) their
+  voice will have to match too. Undoing "add Raj" after that keeps remembering them.
 
 The HMI side of all this is in [docs/hmi-people-and-stock.md](../docs/hmi-people-and-stock.md).
 
@@ -282,7 +294,8 @@ stocked. It reacts to each answer and picks the next question from what was said
   /voice/{id}/confirm` or `/cancel`, then the chat goes on.
 - Spoken answers are kept on the Jetson in `data/voice-samples/<person>/` (readable by SARA only,
   never sent anywhere, at most `SARA_VOICE_SAMPLES_MAX`, 20, each), for recognising voices
-  later. `GET/DELETE /people/{id}/voice-samples`; deleting the person deletes them too. Turn it
+  later. `GET/DELETE /people/{id}/voice-samples`; deleting the person keeps them (SARA remembers
+  them, see People). Turn it
   off with `SARA_KEEP_VOICE_SAMPLES=false`, or the chat with `SARA_PROFILE_CHAT=false`.
 - One model call per answer, about 1.1k input tokens (`SARA_PROFILE_CHAT_MODEL`, else the
   command model).
@@ -307,10 +320,12 @@ be with each person.
 - Her bond with each person (warmth, trust, play, flirt, annoyed, from -100 to 100) moves at most
   10 per exchange; annoyance halves every `SARA_BOND_ANNOYANCE_HALF_LIFE_HOURS` (6). She rewrites
   her note on how to be with someone at the first talk, after 3, 6 and 12 talks, then every 10,
-  and after a big moment. Small talk ("thanks", "how's it going") is answered as herself. Her mood (one for the home) fades back to content within about 3 hours. New things
-  people tell her are kept as facts about them.
-- Hidden from the screen. To look behind the scenes: `GET /people/{id}/bond`; `DELETE
-  /people/{id}/bond` starts fresh. Deleting the person (or undoing "add Raj") removes it.
+  and after a big moment. Small talk ("thanks", "how's it going") is answered as herself. Her
+  mood (one for the home) fades back to content within about 3 hours. New things people tell
+  her are kept as facts about them.
+- Part of SARA, not a setting: nothing on the screen or in `PUT /settings` changes her moods or
+  how she is with someone; only how she's treated (and time) does. To look behind the scenes,
+  read only: `GET /people/{id}/bond`. Deleting the person (or undoing "add Raj") removes it.
 - `SARA_PERSONALITY=false` gives the plain replies.
 
 ## Try grocery photos from the terminal

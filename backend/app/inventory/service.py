@@ -18,6 +18,7 @@ from app.db.models import (
     utcnow,
 )
 from app.inventory.units import UnitError, convert_to
+from app.people import called
 
 
 class StockError(ValueError):
@@ -89,7 +90,7 @@ def open_entries_for(session: Session, product: Product, owner_id: Optional[int]
 
 def shopping_label(entry: ShoppingItem, whose: Optional[Person]) -> str:
     """How an entry is shown and said: "Juice (2 L, for Prateek)"."""
-    details = [d for d in (entry.quantity_note, f"for {whose.name}" if whose else None) if d]
+    details = [d for d in (entry.quantity_note, f"for {called(whose)}" if whose else None) if d]
     return entry.name + (f" ({', '.join(details)})" if details else "")
 
 

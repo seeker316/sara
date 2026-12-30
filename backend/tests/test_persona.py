@@ -6,7 +6,7 @@ import time
 from datetime import timedelta
 
 import pytest
-from helpers import FakeSource, ScriptedProvider, act, persona_answer, use_fakes, wav
+from helpers import FakeSource, ScriptedProvider, act, persona_answer, use_fakes, wav, full
 
 from app.ai.base import ProviderError
 
@@ -32,7 +32,7 @@ def say(client, ai, said, *actions, person=None):
 
 
 def person(client, name) -> int:
-    return client.post("/people", json={"name": name}).json()["id"]
+    return client.post("/people", json={"name": full(name)}).json()["id"]
 
 
 def bond(client, pid) -> dict:
@@ -252,14 +252,13 @@ def test_screen_buttons_are_answered_her_way_too(client, ai):
     assert ai.persona_prompts[-1].count("(tapped yes on the screen)") == 1
 
 
-def test_her_bond_goes_with_the_person_and_can_start_fresh(client, ai):
+def test_her_bond_goes_with_the_person_and_cant_be_reset(client, ai):
     raj = person(client, "Raj")
     ai.persona = persona_answer(warmth=5)
     say(client, ai, "list?", person="Raj")
     assert bond(client, raj)["warmth"] == 5
-    assert client.delete(f"/people/{raj}/bond").json() == {"removed": 1}
-    assert bond(client, raj)["talks"] == 0
-    say(client, ai, "list?", person="Raj")
+    assert client.delete(f"/people/{raj}/bond").status_code == 405  # only how she's treated changes it
+    assert bond(client, raj)["talks"] == 1
     assert client.delete(f"/people/{raj}").status_code == 200
     from app.db.models import Bond
     from app.db.session import get_engine

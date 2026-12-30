@@ -45,8 +45,24 @@ class StockEventKind(str, Enum):
 
 class Person(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
-    name: str = Field(index=True, unique=True)
+    name: str = Field(index=True, unique=True)  # the full name, "Raj Sharma" (kept in step with the parts)
+    first_name: str = ""  # what SARA calls them
+    last_name: Optional[str] = None  # empty for people added before last names were asked (she asks)
+    name_asked_at: Optional[datetime] = None  # when SARA last asked their last name or if they were here before
+    former_answered_at: Optional[datetime] = None  # when they said whether they're someone she remembers
     created_at: datetime = Field(default_factory=utcnow)
+
+
+class FormerPerson(SQLModel, table=True):
+    """Someone whose profile was deleted. SARA still remembers them: her bond, what she learnt and
+    their voice recordings point here, until a new profile with the same full name turns out to be
+    them (app.people)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = Field(index=True)  # the full name
+    first_name: str = ""
+    last_name: Optional[str] = None
+    deleted_at: datetime = Field(default_factory=utcnow)
 
 
 class Store(SQLModel, table=True):
@@ -512,6 +528,7 @@ class ProfileChat(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     person_id: int = Field(foreign_key="person.id", index=True)
     status: str = Field(default="open", index=True)  # open, done, stopped (gave up, or said something else)
+    purpose: str = "get_to_know"  # get_to_know, reconnect ("were you here before?") or last_name
     source: str = "voice"  # voice or screen
     question: Optional[str] = None  # the question waiting for an answer
     queued: Optional[str] = None  # asked after a yes/no that SARA needed first (pending_command_id)
@@ -528,7 +545,8 @@ class PersonFact(SQLModel, table=True):
     "plays badminton", "2 cups of tea a day". For planning their day and meals later."""
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    person_id: int = Field(foreign_key="person.id", index=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    former_id: Optional[int] = Field(default=None, foreign_key="formerperson.id", index=True)  # deleted: remembered
     topic: str = "other"  # work, routine, food, drink, cooking, hobby, other
     fact: str  # a short phrase without their name
     source: str = "voice"  # voice, chat or manual
@@ -541,7 +559,8 @@ class VoiceSample(SQLModel, table=True):
     sent anywhere) for recognising their voice later. The file is under data/voices/."""
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    person_id: int = Field(foreign_key="person.id", index=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    former_id: Optional[int] = Field(default=None, foreign_key="formerperson.id", index=True)  # deleted: remembered
     path: str  # relative to the data folder
     seconds: Optional[float] = None
     chat_id: Optional[int] = Field(default=None, foreign_key="profilechat.id")
@@ -554,6 +573,7 @@ class Bond(SQLModel, table=True):
 
     id: Optional[int] = Field(default=None, primary_key=True)
     person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    former_id: Optional[int] = Field(default=None, foreign_key="formerperson.id", index=True)  # deleted: remembered
     warmth: float = 0  # how fond she is of them
     trust: float = 0
     play: float = 0  # how much teasing and joking she does with them
@@ -565,4 +585,5 @@ class Bond(SQLModel, table=True):
     talks: int = 0  # exchanges so far
     stance_talks: int = 0  # `talks` when the stance was last written
     last_talk_at: Optional[datetime] = None
+    returned_at: Optional[datetime] = None  # they came back after deleting their profile (told to her once)
     created_at: datetime = Field(default_factory=utcnow)

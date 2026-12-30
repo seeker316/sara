@@ -38,6 +38,7 @@ from app.commands.act import (CANCELLED, DONE, EXPIRED, PENDING, Outcome, cancel
                               confirm_command, pending_command, recent_question, stops, undo_last, yes_or_no)
 from app.commands.understand import ActionKind
 from app.commands.understand import display_name, understand
+from app import people
 from app.persona import voice as persona
 from app.profile import chat as profile_chat
 from app.prefs.service import open_question
@@ -128,12 +129,18 @@ def vocabulary(session: Session, limit: int = VOCABULARY_SIZE) -> list[str]:
 
 
 def speaker(session: Session, header: Optional[str], query: Optional[str]) -> Optional[Person]:
-    """Who is speaking, from ?person= or the X-Sara-Person header: a person id or name."""
+    """Who is speaking, from ?person= or the X-Sara-Person header: a person id, full name, or a
+    first name only one person has."""
     said = (query or header or "").strip()
     if not said:
         return None
-    person = session.get(Person, int(said)) if said.isdigit() else session.exec(
-        select(Person).where(func.lower(Person.name) == said.lower())).first()
+    if said.isdigit():
+        person = session.get(Person, int(said))
+    else:  # the full name, or a first name only one person has
+        found = people.matching(session, said)
+        if len(found) > 1:
+            raise HTTPException(409, f"{people.which(found)} Send their id or full name.")
+        person = found[0] if found else None
     if person is None:
         raise HTTPException(404, f"No person '{said}'; add them with POST /people")
     return person
@@ -168,6 +175,8 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
     (app.persona); `tone`: how their voice sounded."""
     outcome, latency = _act_on(session, registry, text, english, source, person, language, shops)
     outcome = profile_chat.follow_up(session, outcome)
+    if outcome is not None and getattr(outcome, "chat_person_id", None):  # a chat answer is theirs
+        person = session.get(Person, outcome.chat_person_id) or person
     return her_way(session, registry, outcome, text, person, tone), latency
 
 

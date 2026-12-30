@@ -102,13 +102,30 @@ now decide the pick, not just nudge it, so a small "low sugar" tag on the plan s
 
 | Feature | Calls | Details | Status |
 |---|---|---|---|
-| List and add people | `GET/POST /people` | `hmi-people-and-stock.md` | ✗ by voice only ("add Raj") |
+| List and add people: **first and last name, both required** | `GET/POST /people` with `first_name`, `last_name` | `hmi-people-and-stock.md` | ✗ by voice only ("add Raj Sharma") |
 | Getting to know someone: a chat card after adding them, or a "Get to know" button | `POST /people/{id}/chat`, `.../chat/answer`, `.../chat/stop` | `README.md`, Getting to know someone | ✗ by voice it works already |
 | "About": what SARA knows about them, with ✗ to delete and + to add | `GET/POST /people/{id}/about`, `DELETE /people/{id}/about/{fact_id}` | `README.md`, Getting to know someone | ✗ |
 | Rename or delete someone | `PATCH`, `DELETE /people/{id}` | | **Don't add yet** |
 
-Rename and delete wait until there is a sign-in on the screen. Deleting someone also deletes
-their tastes, rules, what SARA knows about them and their kept voice recordings.
+Rename and delete wait until there is a sign-in on the screen. Deleting someone deletes their
+tastes, rules and routines, but SARA still remembers them (how she feels about them, what she
+learnt, their voice). When the delete button comes, its confirm text should say so: "Delete Raj
+Sharma? SARA will still remember you if you come back."
+
+**Names.** The add form needs two fields, first name and last name, both required (one name is
+refused with 422). Show `name` (the full name) on cards and in the picker; `first_name` is how
+SARA talks to them.
+
+**Her name questions come by themselves.** Nothing new to build:
+- Someone added before last names were asked gets "By the way, Raj, sorry, I never asked your
+  last name..." at the end of a reply. Their next answer is taken as the last name.
+- A new profile with the name of someone deleted before gets "Wait, Raj Sharma? Are you the Raj
+  Sharma who was here before?", as the first question of their chat card, or at the end of a
+  reply. Yes or no (said, typed or tapped as text) answers it.
+- These come with a `chat_id` like any chat question. Yes/No buttons that send "yes"/"no" are
+  optional.
+- If two people share a first name, sending just "Raj" as `X-Sara-Person` gets 409 "Which Raj:
+  ...": send the id or the full name.
 
 **The chat card.** By voice nothing new is needed: after "add Raj" and yes, the reply already
 asks the first question, and answers go through `/voice` as usual. On the screen, after adding
@@ -132,12 +149,42 @@ someone (or from a "Get to know" button on their card), call `POST /people/{id}/
 | SARA's voice and AI models | `GET /models` (switching is by voice for now) | `README.md` | ✗ can wait |
 | AI use this week: calls and tokens | `GET /ai/usage?days=7` | `README.md` | ✗ can wait |
 
+## 8. SARA's personality (built in, nothing to tune)
+
+| Feature | Calls | Details | Status |
+|---|---|---|---|
+| Show her reply as it comes: her own words, usually one or two sentences | `reply` | `README.md`, SARA's personality | ✅ nothing new |
+| Play her spoken words: `speech_url` says exactly her words (in Hindi when asked in Hindi) | `speech_url` | `pi-speech.md` | ✗ same as Voice, "Play the spoken reply" |
+| Tell her who is talking: it decides how she treats them | `X-Sara-Person` or `?person=` | `pi-profiles.md` §1 | ✗ same as Voice, "Who is speaking" |
+| Send the recording, not just the text: she reads the tone of voice from the audio | `POST /voice` | `pi-voice-setup.md` | ✅ |
+
+Rules for the screen:
+
+- Her personality, moods and how she is with each person are part of SARA. **They can't be
+  changed from the screen.** No sliders, no mood picker, no "be nicer" setting, no "reset her
+  feelings" button. The backend has no call for any of that, on purpose.
+- Don't show `GET /people/{id}/bond`. It's read only, for debugging from the Jetson.
+- Show her reply exactly as it comes, even when she roasts someone who was rude. Don't soften it
+  or filter it.
+- If her model is slow or down she gives the plain reply. Nothing changes on the screen.
+
+## Coming next: SARA knows who is talking from their voice
+
+Being built in the backend now. The calls aren't final; this is what the screen will need.
+
+- **Who SARA thinks is talking.** The `/voice` answer will say who she thinks spoke and how sure
+  she was. Show it small, for example "Talking to Prateek".
+- **When she isn't sure, she asks herself, in her own words.** For example: "Sorry, I couldn't
+  quite tell who that was. Prateek or Raj?" Show it like any of her questions, with the names as
+  the buttons (as with the either-or labels). Picking a name in the person picker answers it too.
+- **Voice or picker.** When the picker shows one person but she's sure from the voice it's
+  someone else, the voice wins. When she isn't sure, the picker wins.
+- **"Learn my voice" on each person's card.** It shows a few sentences to read aloud and records
+  each one. It's optional: she also learns from the get-to-know chats.
+- **No "forget my voice" button yet.** That waits for authentication, like rename and delete.
+
 ## Coming later (nothing to build yet)
 
-- **SARA's personality and moods.** Replies will sound more like a character. The fields stay
-  the same, so the screen only needs to show `reply` as it does now. A mood icon may be added.
 - **Routine and meal planning.** SARA will know the day's plan and suggest meals. That will need
   new screens: a day view and meal options.
-- **Voice recognition.** The Jetson will tell who is speaking from their voice. The person
-  picker stays: SARA will use it when it isn't sure.
 - **Ordering from the apps.** This stays off until the system is secured.

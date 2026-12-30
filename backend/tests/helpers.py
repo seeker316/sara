@@ -306,3 +306,11 @@ def copy_db(template, data_dir) -> None:
         source.backup(copy)
     source.close()
     copy.close()
+
+
+SURNAMES = {"Prateek": "Kumar", "Raj": "Sharma"}
+
+
+def full(name: str) -> str:
+    """A full name for a test person ("Raj" -> "Raj Sharma"); names with a last name stay."""
+    return name if " " in name.strip() else f"{name} {SURNAMES.get(name, 'Singh')}"

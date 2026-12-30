@@ -24,6 +24,7 @@ from app.ai.usage import note_call
 from app.commands.act import CANT_DO
 from app.config import get_settings
 from app.db.models import Person, PersonFact, VoiceCommand
+from app import people
 from app.persona import bond as bonds
 
 log = logging.getLogger("sara.persona")
@@ -102,6 +103,10 @@ def _facts(session: Session, person_id: Optional[int]) -> str:
     return "; ".join(r.fact for r in rows) or "nothing yet"
 
 
+# Told once, when someone who deleted their profile turns out to be back (app.people.reconnect).
+BACK = ("\nThey deleted their profile before and have just come back: you remember them. Say so, "
+        "and bring up something you know about them (or how they treated you).")
+
 # Small talk (or something the home system can't do): she answers as herself, nothing to keep.
 JUST_TALK = ("(nothing for the home system to do: they are just talking to you, or asked for something "
              "you can't do yet. Answer them as yourself. If they asked you to do something, say lightly "
@@ -129,12 +134,12 @@ def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tupl
         "flirt": "play along, in your own way" if plays_along else "dodge it playfully (a joke, a tease, a change of subject)",
         "mood": bonds.mood_words(*mood),
         "heat": bonds.heat(bond),
-        "person": person.name if person else "someone, you don't know who",
+        "person": people.first_name(person) if person else "someone, you don't know who",
         "bond": bonds.describe(bond),
         "stance": bond.stance or "not decided yet",
         "style": bond.style or "not known yet",
         "facts": _facts(session, person.id if person else None),
-        "away": f"\nThey haven't talked to you for {away} days." if away else "",
+        "away": (BACK if bond.returned_at else f"\nThey haven't talked to you for {away} days." if away else ""),
         "history": _history(session, person.id if person else None, command_id, get_settings().personality_history),
         "said": said,
         "tone": f" (their voice sounded {tone})" if tone and tone != "unclear" else "",
@@ -187,8 +192,16 @@ def keeps_facts(plain: str, reply: str, names: list[str], asks: bool) -> Optiona
 
 def _names(session: Session, outcome) -> list[str]:
     names = [d.product for d in outcome.done if getattr(d, "product", None)]
-    names += [p.name for p in session.exec(select(Person)).all()]
+    names += [people.first_name(p) for p in session.exec(select(Person)).all()]  # "Raj" keeps "Raj Sharma"
     return names
+
+
+def _first_names(session: Session, text: str) -> str:
+    """The plain reply with full names as first names, for checking hers ("Raj" is enough)."""
+    for person in session.exec(select(Person)).all():
+        if person.last_name:
+            text = re.sub(re.escape(person.name), people.first_name(person), text, flags=re.I)
+    return text
 
 
 def _keep(session: Session, person: Optional[Person], bond, said: Said) -> None:
@@ -236,12 +249,13 @@ def say_it_her_way(session: Session, registry, outcome, said: str, person: Optio
         return outcome
     note_call(session, "persona", call)
     _keep(session, person, bond, answer)
-    problem = keeps_facts(plain, answer.reply, _names(session, outcome), asks)
+    problem = keeps_facts(_first_names(session, plain), answer.reply, _names(session, outcome), asks)
     if problem:
         log.info("persona: her reply %s; the plain reply", problem)
     else:
         outcome.reply = answer.reply.strip()
         outcome.command.reply = outcome.reply
+        bond.returned_at = None  # "you're back" is said once, in a reply of hers that was used
         if spoken_in and answer.spoken and answer.spoken.strip():
             outcome.spoken = answer.spoken.strip()
     session.commit()

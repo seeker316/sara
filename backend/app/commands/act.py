@@ -29,12 +29,13 @@ from sqlalchemy import func
 from sqlmodel import Session, SQLModel, col, select
 
 from app import choices
+from app import people as people_names
 from app.ai.schema import CATEGORIES
 from app.commands.understand import Action, ActionKind, display_name
 from app.config import get_settings
-from app.db.models import (BaseUnit, CategoryStyle, DietRule, Person, PersonFact, Preference, Product, ProfileChat,
-                           QualityWant, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot, TasteQuestion, VoiceCommand, as_utc,
-                           utcnow)
+from app.db.models import (BaseUnit, Bond, CategoryStyle, DietRule, Person, PersonFact, Preference, Product,
+                           ProfileChat, QualityWant, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot,
+                           TasteQuestion, VoiceCommand, VoiceSample, as_utc, utcnow)
 from app.ingest.catalog import find_product
 from app.inventory.service import (ANY_OWNER, StockError, add_lot, expiring_lots, finish_one, inventory_summary,
                                    open_entries_for, remove_stock, set_remaining, shopping_label, use_product)
@@ -236,18 +237,22 @@ def _person(session: Session, said: str, changes: Changes) -> Person:
         if speaker is None:
             raise NeedMore("Who is speaking? Say the name, for example \"Raj's soap\".")
         return speaker
-    people = list(session.exec(select(Person)).all())
-    exact = [p for p in people if p.name.lower() == key]
-    if exact:
-        return exact[0]
-    close = [p for p in people if key in _words(p.name) or _close(key, p.name.lower())]
+    found = people_names.matching(session, said)
+    if len(found) > 1:
+        raise NeedMore(people_names.which(found))  # "Which Raj: Raj Kumar or Raj Sharma?"
+    if found:
+        return found[0]
+    everyone = list(session.exec(select(Person)).all())
+    close = [p for p in everyone if key in _words(p.name) or _close(key, p.name.lower())]
     if len(close) == 1:
         return close[0]
+    if len(close) > 1 and len({people_names.first_name(p).lower() for p in close}) == 1:
+        raise NeedMore(people_names.which(close))
     raise NeedMore(f"I don't know {_cap(said)} yet. Say \"add {_cap(said)}\" first.")
 
 
 def _whose(person: Optional[Person], product: Product) -> str:
-    return f"{person.name}'s {display_name(product)}" if person else display_name(product)
+    return f"{people_names.called(person)}'s {display_name(product)}" if person else display_name(product)
 
 
 def _owner_for_new(session: Session, action: Action, product: Product, changes: Changes) -> Optional[Person]:
@@ -266,7 +271,7 @@ def _owner_for_new(session: Session, action: Action, product: Product, changes: 
 
 
 def _ask_whose(product: Product, people: list[Person]) -> Person:
-    names = [p.name for p in people]
+    names = [people_names.called(p) for p in people]
     choice = f" {', '.join(names[:-1])} or {names[-1]}?" if 1 < len(names) <= 4 else ""
     raise NeedMore(f"Whose {display_name(product)} is it?{choice}")
 
@@ -386,7 +391,7 @@ def _measure(session: Session, product: Product, size: float, base: BaseUnit, ch
 # ---------- the actions (each checks first, then writes without committing) ----------
 
 def _yours(person: Person, changes: Changes) -> str:
-    return "yours" if person.id == changes.speaker_id else f"{person.name}'s"
+    return "yours" if person.id == changes.speaker_id else f"{people_names.called(person)}'s"
 
 
 def _ask_if_personal(session: Session, action: Action, product: Optional[Product],
@@ -450,7 +455,7 @@ def _add_stock(session: Session, action: Action, changes: Changes) -> Done:
     name = display_name(product)
     what = f"{format_quantity(quantity, product.base_unit)} of {name}"
     new = " (new product)" if created else ""
-    whose = f" for {owner.name}" if owner else ""
+    whose = f" for {people_names.called(owner)}" if owner else ""
     shared = " to the shared stock" if action.personal is False else ""
     message = f"Added {what}{whose}{shared}{new}."
     if made_personal:
@@ -552,7 +557,7 @@ def _judge_finish(session: Session, product: Product, lot: StockLot,
     if usual < CHECK_MIN_DAYS or took >= usual * CHECK_SHARE:
         return True, None
     since = f"the last one ran out {_ago(took)}" if start is last_end else f"this one was bought {_ago(took)}"
-    who = f" {person.name}" if person else ""
+    who = f" {people_names.called(person)}" if person else ""
     piece = "pack of " if product.base_unit != BaseUnit.pcs and product.package_size else ""
     return False, (f"Just checking: one {piece}{display_name(product)} usually lasts{who} {days_text(usual)}, "
                    f"but {since}.")
@@ -621,7 +626,7 @@ def _finished(session: Session, action: Action, changes: Changes) -> Done:
     name = _whose(person, product)
     if left > 0:
         amount = format_quantity(left, product.base_unit)
-        one = f"{person.name}'s current {display_name(product)}" if person else f"one {name}"
+        one = f"{people_names.called(person)}'s current {display_name(product)}" if person else f"one {name}"
         return Done(action.kind.value, f"Marked {one} as finished; {amount} still in stock.", True,
                     product.id, name, plan=f"mark {one} as finished ({amount} stays in stock)", check=check,
                     expected=expected)
@@ -894,7 +899,7 @@ def _set_routine(session: Session, action: Action, changes: Changes) -> Done:
                            commit=False)
     if existing is None:
         changes.routines_created.append(routine.id)
-    who = person.name if person else "the household"
+    who = people_names.called(person) if person else "the household"
     what = f"{who} uses {format_quantity(quantity, product.base_unit)} of {name} {_every(period)}"
     detail = f" ({action.note})" if action.note else ""
     return Done(action.kind.value, f"Noted: {what}{detail}.", True, product.id, name,
@@ -931,8 +936,8 @@ def _set_personal(session: Session, action: Action, changes: Changes) -> Done:
         messages.append(f"{name} is personal now.")
     if unowned:
         amount = format_quantity(sum(lot.remaining for lot in unowned), product.base_unit)
-        plans.append(f"give the {amount} of {name} in stock to {person.name}")
-        messages.append(f"The {amount} in stock is {person.name}'s.")
+        plans.append(f"give the {amount} of {name} in stock to {people_names.called(person)}")
+        messages.append(f"The {amount} in stock is {people_names.called(person)}'s.")
     elif any(lot.owner_id is None for lot in _active_lots(session, product)):
         messages.append(f"Say whose the {name} at home is, for example \"the {product.name.lower()} in stock "
                         "is mine\".")
@@ -960,10 +965,14 @@ def _add_person(session: Session, action: Action, changes: Changes) -> Done:
     said = action.person or action.name
     if not said or said.lower() in _ME:
         raise NeedMore("What's their name?")
-    name = " ".join(w[:1].upper() + w[1:] for w in said.split())
-    if session.exec(select(Person).where(func.lower(Person.name) == name.lower())).first():
+    first, last = people_names.split_name(said)
+    if not last:  # so two Rajs are never mixed up
+        raise NeedMore(f"What's {first}'s last name?")
+    name = people_names.full_name(first, last)
+    if people_names.named(session, name):
         return Done(action.kind.value, f"{name} is already in the household.")
-    person = Person(name=name)
+    person = Person()
+    people_names.set_name(person, first, last)
     session.add(person)
     session.flush()
     changes.people_created.append(person.id)
@@ -1067,7 +1076,7 @@ def _who_words(person: Optional[Person], changes: Changes) -> tuple[str, bool]:
     """("you", True) for the speaker, else the name or "everyone"."""
     if person is not None and person.id == changes.speaker_id:
         return "you", True
-    return (person.name if person else "everyone"), False
+    return (people_names.called(person) if person else "everyone"), False
 
 
 def _old_one(session: Session, product: Product) -> Optional[Product]:
@@ -1316,14 +1325,14 @@ def _note_fact(session: Session, action: Action, changes: Changes) -> Done:
     same = session.exec(select(PersonFact).where(PersonFact.person_id == person.id,
                                                  func.lower(PersonFact.fact) == fact.lower())).first()
     if same is not None:
-        return Done(action.kind.value, f"I already know that about {person.name}.")
+        return Done(action.kind.value, f"I already know that about {people_names.called(person)}.")
     row = PersonFact(person_id=person.id, topic=topic, fact=fact[:200], chat_id=changes.chat_id,
                      source="chat" if changes.chat_id else "voice")
     session.add(row)
     session.flush()
     _taste_row(changes, row, [])
     who, you = _who_words(person, changes)
-    about = "you" if you else person.name
+    about = "you" if you else people_names.called(person)
     return Done(action.kind.value, f"Noted about {about}: {fact}.", True,
                 plan=f"remember about {about}: {fact}", expected=True)
 
@@ -1609,6 +1618,15 @@ def _in_use(session: Session, row_id: int, ignore: frozenset[str] | set[str] = f
     return False
 
 
+def _returned(session: Session, person: Person) -> bool:
+    """Whether someone was reconnected with who SARA remembers (their bond, facts or recordings
+    are older than their profile)."""
+    created = person.created_at
+    return any(session.exec(select(table).where(table.person_id == person.id,
+                                                table.created_at < created)).first() is not None
+               for table in (Bond, PersonFact, VoiceSample))
+
+
 _TASTE_TABLES = {"DietRule": DietRule, "QualityWant": QualityWant, "CategoryStyle": CategoryStyle,
                  "PersonFact": PersonFact}
 
@@ -1718,6 +1736,8 @@ def undo_last(session: Session) -> str:
     session.flush()
     for person_id in changes.get("people_created", []):
         person = session.get(Person, person_id)
+        if person is not None and _returned(session, person):
+            people_names.remember(session, person)  # they had come back: SARA keeps remembering them
         if person is not None and not _in_use(session, person_id, ignore={"voicecommand", "profilechat", "voicesample",
                                                                            "bond"}, table_name="person"):
             from app.persona.bond import forget as forget_bond

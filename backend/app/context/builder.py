@@ -22,6 +22,7 @@ from app.config import get_settings
 from app.db.models import CategoryStyle, DietRule, Person, PersonFact, Preference, Product, QualityWant
 from app.prefs.learn import learned_tastes
 from app.prefs.score import LIKINGS, rule_text
+from app.people import called
 
 _YOU_VERBS = {"hates": "hate", "doesn't like": "don't like", "likes": "like", "loves": "love"}
 
@@ -37,7 +38,7 @@ def preference_lines(session: Session, person_id: Optional[int] = None, *, max_c
                      sign: Optional[int] = None, speaker_id: Optional[int] = None) -> list[str]:
     """`person_id`: that person and the home; None: everyone. `sign`: 1 only likes, -1 only
     dislikes and rules. `speaker_id`: said as "you"."""
-    people = {p.id: p.name for p in session.exec(select(Person).order_by(Person.id)).all()}
+    people = {p.id: called(p) for p in session.exec(select(Person).order_by(Person.id)).all()}
     subjects: list[Optional[int]] = ([person_id] if person_id is not None else list(people)) + [None]
 
     def who(pid: Optional[int]) -> str:

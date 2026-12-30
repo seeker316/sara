@@ -167,8 +167,8 @@ still works. Its ✗ just means "shared" for this one question.
 | Use someone's stock | `POST /inventory/products/5/use` with `{"amount": 1, "unit": "pcs", "owner_id": 2}` (leave `owner_id` out to use anyone's) |
 | Make a product personal or shared | `PATCH /products/5` with `{"personal": true}` |
 | Add to the shopping list | `POST /shopping` with `{"product_id": 5, "for_id": 2, "person_id": 1}` or `{"name": "Bread", "quantity_note": "2"}`: `for_id` = whose it is (leave it out for everyone), `person_id` = who added it. Answers 201 when added, 200 with the existing entry when it's already there |
-| Add a person | `POST /people` with `{"name": "Raj"}` (409 if the name exists) |
-| Rename a person | `PATCH /people/2` with `{"name": "Raj Kumar"}` (409 if someone else has that name) |
+| Add a person | `POST /people` with `{"first_name": "Raj", "last_name": "Sharma"}` (both needed: 422 without the last name; 409 if the full name exists). `{"name": "Raj Sharma"}` works too |
+| Rename a person | `PATCH /people/2` with `{"first_name": "Raj", "last_name": "Kumar"}` (409 if someone else has that name) |
 | Delete a person | `DELETE /people/2`, or `DELETE /people/2?give_to=1` to hand their stock to someone else |
 
 **Deleting someone** can't be undone, so ask "Delete Raj?" on the screen first. It:
