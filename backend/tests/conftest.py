@@ -12,6 +12,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("SARA_API_TOKEN", "")  # open API in tests unless a test sets one
     monkeypatch.setenv("SARA_CAMERA_URL", "")  # no real camera in tests
     monkeypatch.setenv("SARA_CAMERA_TOKEN", "")
+    monkeypatch.setenv("SARA_PROFILE_CHAT", "false")  # on in test_profile_chat.py: "add Raj" just adds them elsewhere
     get_settings.cache_clear()
     reset_engine()
     from app.main import app

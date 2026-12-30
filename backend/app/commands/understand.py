@@ -50,6 +50,8 @@ class ActionKind(str, Enum):
     forget_pref = "forget_pref"
     ask_prefs = "ask_prefs"
     ask_why = "ask_why"
+    note_fact = "note_fact"
+    get_to_know = "get_to_know"
     set_app = "set_app"
     undo = "undo"
     confirm = "confirm"

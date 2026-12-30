@@ -31,6 +31,53 @@ class PersonDeleted(BaseModel):
     routines_removed: int
     preferences_removed: int = 0  # their likes, dislikes, diet rules, qualities and spending styles
     list_entries_for_everyone: int  # shopping-list entries that were for them
+    facts_removed: int = 0  # what SARA knew about them (PersonFact)
+    voice_samples_removed: int = 0  # their kept recordings, files too
+
+
+class ChatAnswer(BaseModel):
+    text: str = Field(min_length=1, max_length=500, description="What they answered, typed or picked")
+
+
+class ChatTurnRead(BaseModel):
+    """Where a getting-to-know chat is. Show `reply` (and play `speech_url`); when `pending`,
+    show ✓ / ✗ for `command_id` (POST /voice/{id}/confirm or /cancel: their reply goes on with
+    the chat); when `status` is open and `question` is set, take the answer."""
+
+    chat_id: int
+    person_id: int
+    person: str
+    status: str  # open, done or stopped
+    reply: str  # what SARA says now: a reaction and the next question, or what it noted at the end
+    question: Optional[str] = None  # the question waiting for an answer
+    pending: bool = False  # waiting for a yes or no first ("Note that you are vegetarian?")
+    command_id: Optional[int] = None  # the command this saved or asks about (undo, ✓ / ✗)
+    asked: int  # questions asked so far
+    max_questions: int
+    noted: list[str] = []  # what this chat saved so far ("plays badminton", "loves rajma chawal")
+    speech_url: Optional[str] = None
+
+
+class FactCreate(BaseModel):
+    fact: str = Field(min_length=1, max_length=200, description="e.g. 'college 9 to 5 on weekdays'")
+    topic: str = "other"  # work, routine, food, drink, cooking, hobby, health, other
+
+
+class FactRead(_Read):
+    id: int
+    person_id: int
+    topic: str
+    fact: str
+    source: str  # chat, voice or manual
+    created_at: datetime
+
+
+class VoiceSampleRead(_Read):
+    id: int
+    person_id: int
+    seconds: Optional[float]
+    chat_id: Optional[int]
+    created_at: datetime
 
 
 # stores

@@ -115,6 +115,8 @@ class ScriptedProvider(Provider):
         self.said_in_prompts = []
         self.traits = {}  # trait -> yes/no/unknown, the answer to every trait check
         self.trait_prompts = []
+        self.chat = chat_answer()  # the getting-to-know answer, or a list of them (one per turn)
+        self.chat_prompts = []
         self.prompts = []
         self.images = []
         self.media = []
@@ -129,6 +131,10 @@ class ScriptedProvider(Provider):
             asked = [line[2:].strip() for line in prompt.splitlines() if line.startswith("- ")]
             answer = {"traits": [{"trait": t, "value": self.traits.get(t, "unknown")} for t in asked]}
             return RawResponse(json.dumps(answer), Usage(300, 40), "STOP")
+        if "getting-to-know chat of SARA" in prompt:  # an answer in the chat with someone new: kept apart
+            self.chat_prompts.append(prompt)
+            answer = self.chat.pop(0) if isinstance(self.chat, list) else self.chat
+            return RawResponse(answer if isinstance(answer, str) else json.dumps(answer), Usage(1500, 120), "STOP")
         self.prompts.append(prompt)
         self.images.append(len(images))
         self.media.append([i.mime_type for i in images])
@@ -139,6 +145,14 @@ class ScriptedProvider(Provider):
             answer = self.command
         text = answer if isinstance(answer, str) else json.dumps(answer)
         return RawResponse(text, Usage(1000, 100), "STOP")
+
+
+def chat_answer(reaction="Nice!", next_question="What's your favourite food?", **fields):
+    """One answer of the getting-to-know chat model."""
+    answer = {"is_answer": True, "stop": False, "facts": [], "diet": [], "likes": [], "reaction": reaction,
+              "next_question": next_question, "language": "en"}
+    answer.update(fields)
+    return answer
 
 
 def act(kind, name=None, **fields):

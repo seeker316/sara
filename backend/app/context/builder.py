@@ -4,6 +4,7 @@
 the strongest and newest first:
 
     Raj: vegetarian; allergic to peanuts.
+    About Raj: studies engineering; plays badminton on Sundays.
     Raj loves Amul Butter; doesn't like Harvest Gold (too dry).
     Prateek prefers Colgate Strong over Pepsodent (Dec 2026).
     Home: the cheapest household & cleaning, the best beverages.
@@ -18,7 +19,7 @@ from typing import Optional
 from sqlmodel import Session, select
 
 from app.config import get_settings
-from app.db.models import CategoryStyle, DietRule, Person, Preference, Product, QualityWant
+from app.db.models import CategoryStyle, DietRule, Person, PersonFact, Preference, Product, QualityWant
 from app.prefs.learn import learned_tastes
 from app.prefs.score import LIKINGS, rule_text
 
@@ -49,6 +50,7 @@ def preference_lines(session: Session, person_id: Optional[int] = None, *, max_c
     rules = list(session.exec(select(DietRule)).all())
     qualities = list(session.exec(select(QualityWant)).all())
     styles = list(session.exec(select(CategoryStyle)).all())
+    facts = list(session.exec(select(PersonFact).order_by(PersonFact.id)).all())
     settings = get_settings()
     learned = sorted(learned_tastes(session, half_life_days=settings.learned_half_life_days,
                                     said_half_life_days=settings.preference_half_life_days),
@@ -60,6 +62,9 @@ def preference_lines(session: Session, person_id: Optional[int] = None, *, max_c
         if mine and sign != 1:
             lines.append(f"{name}: " + "; ".join(rule_text(r) + (" (strict)" if r.strict and not r.rule.startswith("avoid:")
                                                                   else "") for r in mine) + ".")
+        about = [f.fact for f in facts if f.person_id == pid]
+        if about and pid is not None and sign is None:
+            lines.append(f"About {'you' if you else name}: " + "; ".join(about) + ".")
         parts, nobody = [], []
         for pref in (p for p in prefs if p.person_id == pid):
             if sign is not None and (pref.liking > 0) != (sign > 0):

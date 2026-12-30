@@ -502,3 +502,47 @@ class AiUsage(SQLModel, table=True):
     cost_usd: Optional[float] = None
     latency_ms: Optional[int] = None
     created_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class ProfileChat(SQLModel, table=True):
+    """A short getting-to-know-you chat with one person, started when they are added (or with
+    "get to know me"). SARA asks one casual question at a time; what it hears is saved as facts,
+    likes and diet rules through ordinary commands, so undo works as usual."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: int = Field(foreign_key="person.id", index=True)
+    status: str = Field(default="open", index=True)  # open, done, stopped (gave up, or said something else)
+    source: str = "voice"  # voice or screen
+    question: Optional[str] = None  # the question waiting for an answer
+    queued: Optional[str] = None  # asked after a yes/no that SARA needed first (pending_command_id)
+    pending_command_id: Optional[int] = Field(default=None, foreign_key="voicecommand.id")
+    asked: int = 0  # questions asked so far
+    turns: str = "[]"  # JSON: [{"q": ..., "a": ...}], what was asked and answered
+    command_ids: str = "[]"  # JSON: the commands that saved what was heard (for the summary)
+    started_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class PersonFact(SQLModel, table=True):
+    """Something about a person that isn't a like or a rule: "college until 5 pm on weekdays",
+    "plays badminton", "2 cups of tea a day". For planning their day and meals later."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: int = Field(foreign_key="person.id", index=True)
+    topic: str = "other"  # work, routine, food, drink, cooking, hobby, other
+    fact: str  # a short phrase without their name
+    source: str = "voice"  # voice, chat or manual
+    chat_id: Optional[int] = Field(default=None, foreign_key="profilechat.id")
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class VoiceSample(SQLModel, table=True):
+    """A person's spoken answer from their getting-to-know-you chat, kept on the Jetson (never
+    sent anywhere) for recognising their voice later. The file is under data/voices/."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: int = Field(foreign_key="person.id", index=True)
+    path: str  # relative to the data folder
+    seconds: Optional[float] = None
+    chat_id: Optional[int] = Field(default=None, foreign_key="profilechat.id")
+    created_at: datetime = Field(default_factory=utcnow)

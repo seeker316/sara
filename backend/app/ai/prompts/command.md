@@ -66,6 +66,12 @@ Actions (one for each thing asked; several when several things were asked):
   nahi?"): liking 1 for likes only, -1 for dislikes only, null for all.
 - ask_why: why SARA picked something in its shopping plan, or didn't ("why Britannia?", "why
   not Amul?"): name and brand.
+- note_fact: something about a person worth remembering that isn't a like or a diet rule: what
+  they do, their day, habits, hobbies ("Raj has college till 5 on weekdays", "I play badminton
+  on Sundays"): note = a short phrase without their name ("college till 5 on weekdays"),
+  category = work, routine, food, drink, cooking, hobby, health or other; person as for like.
+- get_to_know: SARA should get to know someone with a few casual questions ("get to know me",
+  "ask Raj about their likes"): person = the name, or "me".
 - set_app: use a shopping app for comparing prices, or stop using it ("use Instamart too",
   "stop checking Zepto"): name = the app id from the list below, enabled true or false.
 - undo: undo the last change ("undo", "that was wrong").

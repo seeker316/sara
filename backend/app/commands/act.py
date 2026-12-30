@@ -32,8 +32,8 @@ from app import choices
 from app.ai.schema import CATEGORIES
 from app.commands.understand import Action, ActionKind, display_name
 from app.config import get_settings
-from app.db.models import (BaseUnit, CategoryStyle, DietRule, Person, Preference, Product, QualityWant, Routine,
-                           ShoppingItem, StockEvent, StockEventKind, StockLot, TasteQuestion, VoiceCommand, as_utc,
+from app.db.models import (BaseUnit, CategoryStyle, DietRule, Person, PersonFact, Preference, Product, ProfileChat,
+                           QualityWant, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot, TasteQuestion, VoiceCommand, as_utc,
                            utcnow)
 from app.ingest.catalog import find_product
 from app.inventory.service import (ANY_OWNER, StockError, add_lot, expiring_lots, finish_one, inventory_summary,
@@ -70,6 +70,7 @@ class Done:
     if_yes: Optional[Action] = None
     if_no: Optional[Action] = None
     whose: Optional[str] = None  # for `ask`: "yours" or "Raj's"
+    person_id: Optional[int] = None  # get_to_know: whom to get to know
 
 
 @dataclass
@@ -96,6 +97,7 @@ class Changes:
     taste_before: list[list] = field(default_factory=list)
     questions_answered: list[int] = field(default_factory=list)  # "how did you like it?" answered
     speaker_id: Optional[int] = None  # who is speaking, if known (not saved with the changes)
+    chat_id: Optional[int] = None  # the getting-to-know chat this answers, if any (not saved)
     registry: Any = None  # the models and voices, for switching them (not saved)
     shops: Any = None  # the shopping apps (app.shops.registry.ShopRegistry; not saved)
 
@@ -124,7 +126,7 @@ class Changes:
         return len(entries)
 
     def to_json(self) -> str:
-        return json.dumps({k: v for k, v in self.__dict__.items() if k not in ("speaker_id", "registry", "shops")})
+        return json.dumps({k: v for k, v in self.__dict__.items() if k not in ("speaker_id", "chat_id", "registry", "shops")})
 
 
 class NeedMore(Exception):
@@ -1188,7 +1190,8 @@ def _set_diet(session: Session, action: Action, changes: Changes) -> Done:
     words = _rule_words(rule, strict, who, you)
     then = (" I'll only pick things I can confirm are safe." if strict
             else " I won't pick anything that breaks it.")
-    return Done(action.kind.value, f"Noted: {words}.{then}", True, plan=f"note that {words}")
+    plan = f"note: {words}" if words.startswith("no ") else f"note that {words}"  # not "note that no eggs for you"
+    return Done(action.kind.value, f"Noted: {words}.{then}", True, plan=plan)
 
 
 def _want_quality(session: Session, action: Action, changes: Changes) -> Done:
@@ -1264,6 +1267,10 @@ def _forget_pref(session: Session, action: Action, changes: Changes) -> Done:
     for row in session.exec(select(QualityWant)).all():
         if scope(row.person_id) and taste_words(row.quality) <= said:
             forgotten.append(("QualityWant", row, row.quality))
+    for row in session.exec(select(PersonFact)).all():
+        known = taste_words(row.fact)
+        if scope(row.person_id) and known and (known <= said or said <= known):
+            forgotten.append(("PersonFact", row, row.fact))
     if not forgotten:
         return Done(action.kind.value, f"I have nothing saved about {_said(action)}.")
     for kind, row, _ in forgotten:
@@ -1296,6 +1303,40 @@ def _ask_why(session: Session, action: Action, changes: Changes) -> Done:
                                        speaker.name if speaker else None))
 
 
+FACT_TOPICS = ("work", "routine", "food", "drink", "cooking", "hobby", "health", "other")
+
+
+def _note_fact(session: Session, action: Action, changes: Changes) -> Done:
+    """Something about someone that isn't a taste: "college till 5 on weekdays", "plays badminton"."""
+    fact = " ".join((action.note or action.name or "").split()).rstrip(".")
+    if not fact:
+        raise NeedMore("What should I remember?")
+    person = _person(session, action.person or "me", changes)
+    topic = action.category if action.category in FACT_TOPICS else "other"
+    same = session.exec(select(PersonFact).where(PersonFact.person_id == person.id,
+                                                 func.lower(PersonFact.fact) == fact.lower())).first()
+    if same is not None:
+        return Done(action.kind.value, f"I already know that about {person.name}.")
+    row = PersonFact(person_id=person.id, topic=topic, fact=fact[:200], chat_id=changes.chat_id,
+                     source="chat" if changes.chat_id else "voice")
+    session.add(row)
+    session.flush()
+    _taste_row(changes, row, [])
+    who, you = _who_words(person, changes)
+    about = "you" if you else person.name
+    return Done(action.kind.value, f"Noted about {about}: {fact}.", True,
+                plan=f"remember about {about}: {fact}", expected=True)
+
+
+def _get_to_know(session: Session, action: Action, changes: Changes) -> Done:
+    """Start the getting-to-know chat (app.profile.chat starts it once this is done)."""
+    said = action.person or "me"
+    if said.strip().lower() in _ME and changes.speaker_id is None:
+        raise NeedMore("Who should I get to know? Say \"get to know Raj\", with the name.")
+    person = _person(session, said, changes)
+    return Done(action.kind.value, "", person_id=person.id)
+
+
 def _nothing_waiting(session: Session, action: Action, changes: Changes) -> Done:
     return Done(action.kind.value, "There's nothing waiting for a yes or no.")
 
@@ -1310,6 +1351,7 @@ _HANDLERS = {
     ActionKind.plan_shopping: _plan_shopping, ActionKind.set_app: _set_app, ActionKind.like: _like,
     ActionKind.set_diet: _set_diet, ActionKind.want_quality: _want_quality, ActionKind.set_budget: _set_budget,
     ActionKind.forget_pref: _forget_pref, ActionKind.ask_prefs: _ask_prefs, ActionKind.ask_why: _ask_why,
+    ActionKind.note_fact: _note_fact, ActionKind.get_to_know: _get_to_know,
     ActionKind.confirm: _nothing_waiting, ActionKind.cancel: _nothing_waiting,
 }
 
@@ -1389,6 +1431,8 @@ class Outcome:
     yes_means: Optional[str] = None  # "keep Juice as yours"
     no_means: Optional[str] = None  # "add Juice to the shared stock"
     language: Optional[str] = None  # what to say the reply in (the language spoken), when known
+    chat_id: Optional[int] = None  # set when this answered a getting-to-know chat (app.profile.chat)
+    chat_person_id: Optional[int] = None  # ...whose chat it is (the voice is kept as theirs)
 
     @property
     def pending(self) -> bool:
@@ -1398,13 +1442,13 @@ class Outcome:
 def carry_out(session: Session, text: str, english: Optional[str], actions: list[Action], *,
               confirm: bool = True, source: str = "voice", model_id: Optional[str] = None,
               latency_ms: Optional[int] = None, speaker_id: Optional[int] = None, registry: Any = None,
-              language: Optional[str] = None, shops: Any = None) -> Outcome:
+              language: Optional[str] = None, shops: Any = None, chat_id: Optional[int] = None) -> Outcome:
     """Do what was asked, or (confirm=True) check it and ask before changing anything. Logged.
     Not every change is asked about: something running out on time is saved straight away, and
     something that looks wrong ("finished" much sooner than usual) is always asked about.
     `speaker_id`: who is speaking, when the device or request says; "my soap" is theirs."""
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=speaker_id, registry=registry, shops=shops)
+                      speaker_id=speaker_id, registry=registry, shops=shops, chat_id=chat_id)
     actions = _merge(actions)
     results = _run(session, actions, changes, questions_first=confirm)
     done = [d for _, d in results]
@@ -1506,6 +1550,7 @@ def recent_question(session: Session, max_age_seconds: float) -> Optional[tuple[
     what was said and the question, so the answer can finish it."""
     last = session.exec(select(VoiceCommand).order_by(col(VoiceCommand.id).desc())).first()
     if (last is None or last.status != DONE or last.changed or not last.reply.rstrip().endswith("?")
+            or last.source == "chat"  # a getting-to-know question: app.profile.chat takes the answer
             or as_utc(last.created_at) < utcnow() - timedelta(seconds=max_age_seconds)):
         return None
     return last.text, last.reply
@@ -1519,8 +1564,10 @@ def confirm_command(session: Session, command: VoiceCommand, registry: Any = Non
         return cancel_command(session, command)
     chosen = command.pending_actions if answer else command.if_no
     actions = [Action.model_validate(a) for a in json.loads(chosen or "[]")]
+    chat = session.exec(select(ProfileChat).where(ProfileChat.pending_command_id == command.id)).first()
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=command.person_id, registry=registry, shops=shops)
+                      speaker_id=command.person_id, registry=registry, shops=shops,
+                      chat_id=chat.id if chat else None)
     done = [d for _, d in _run(session, actions, changes)]
     _finish_changes(session, changes)
     command.status = DONE
@@ -1558,7 +1605,8 @@ def _in_use(session: Session, row_id: int, ignore: frozenset[str] | set[str] = f
     return False
 
 
-_TASTE_TABLES = {"DietRule": DietRule, "QualityWant": QualityWant, "CategoryStyle": CategoryStyle}
+_TASTE_TABLES = {"DietRule": DietRule, "QualityWant": QualityWant, "CategoryStyle": CategoryStyle,
+                 "PersonFact": PersonFact}
 
 
 def undo_last(session: Session) -> str:
@@ -1666,7 +1714,14 @@ def undo_last(session: Session) -> str:
     session.flush()
     for person_id in changes.get("people_created", []):
         person = session.get(Person, person_id)
-        if person is not None and not _in_use(session, person_id, ignore={"voicecommand"}, table_name="person"):
+        if person is not None and not _in_use(session, person_id, ignore={"voicecommand", "profilechat", "voicesample"},
+                                              table_name="person"):
+            from app.profile.chat import forget_chats
+            forget_chats(session, person_id)  # the chat that started when they were added, and its recordings
+            for said in session.exec(select(VoiceCommand).where(VoiceCommand.person_id == person_id)).all():
+                said.person_id = None  # what they said in it stays in the history, without the name
+                session.add(said)
+            session.flush()
             session.delete(person)
     command.undone_at = utcnow()
     session.add(command)
