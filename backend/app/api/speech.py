@@ -179,4 +179,6 @@ def put_choices(body: SettingsUpdate, session: Session = Depends(get_session),
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
     session.commit()
+    if changes.get(choices.VOICE):  # choosing a voice tries it at once, even if it was resting
+        get_speaker().wake(changes[choices.VOICE])
     return settings_read(session, registry)

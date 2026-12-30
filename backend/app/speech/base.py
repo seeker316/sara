@@ -25,7 +25,12 @@ from pydantic import BaseModel, Field
 
 
 class SpeechError(RuntimeError):
-    """The voice can't speak right now (missing file or key, engine failed)."""
+    """The voice can't speak right now (missing file or key, engine failed). `retry_after`: seconds
+    until it's worth trying again, when the service said (e.g. a daily quota used up)."""
+
+    def __init__(self, message: str, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class VoiceSpec(BaseModel):

@@ -159,13 +159,15 @@ the Jetson as soon as the reply is ready, so it is usually waiting by the time t
   en_US-lessac-medium hi_IN-priyamvada-medium`.
 - **Gemini voices** (`gemini_speech`: `sara-gemini-lite`, `sara-gemini`, `sara-gemini-2.5` in
   `models.example.yaml`) sound natural and keep one voice (Kore) for English and Hindi
-  (`languages: [hi]`: spoken Hindi gets the reply in Hindi from the same voice). How they speak
-  is set by `options.style` / `style_hi`. Each reply takes about 3–5 s on Gemini 3.8 Flash Lite
-  or Flash (12–30 s on 2.5) and needs the internet and the Gemini key; the free quota lasts only
-  a few replies a day, so daily use needs billing (about ₹0.15–0.25 a reply). When a Gemini
-  voice can't speak (no internet, no quota, too slow: `options.timeout`, 10 s), its `fallback`
-  (Piper) speaks instead, in Hindi too when there's a Piper Hindi voice; that recording isn't
-  kept, and for a minute the fallback speaks straight away.
+  (`languages: [hi]`: spoken Hindi gets the reply in Hindi from the same voice). Leave out
+  `options.style`: the 3.8 models read a style instruction aloud. Each reply takes about 3–5 s
+  on Gemini 3.8 Flash Lite or Flash (12–30 s on 2.5) and needs the internet and the Gemini key.
+  The free tier allows 10 replies a day per model (and 3 a minute), so daily use needs billing
+  (about ₹0.15–0.25 a reply). When a Gemini voice can't speak (no internet, no quota, too slow:
+  `options.timeout`, 10 s), its `fallback` (Piper) speaks instead, in Hindi too when there's a
+  Piper Hindi voice; that recording isn't kept, and the fallback speaks straight away for a
+  minute, or until the quota resets when Gemini says so (at most a day). Choosing the voice
+  again with `PUT /settings` tries it at once.
 - **Switching.** The voice and the models for commands, listening and photos can be changed
   while SARA runs: `GET /settings` shows each choice, where it comes from (`set`, `env` or
   `default`) and the options; `PUT /settings` with `{"voice": "sara-hindi"}` or

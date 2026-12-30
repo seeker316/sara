@@ -45,6 +45,12 @@ log = logging.getLogger("sara.speech")
 MAX_CHARS = 1000
 WAIT_SECONDS = 60
 REST_SECONDS = 60  # after a cloud voice fails, its fallback speaks this long without trying it
+MAX_REST_SECONDS = 24 * 3600  # or as long as the service says (a daily quota used up), at most this
+
+
+def _duration(seconds: float) -> str:
+    hours, minutes = int(seconds // 3600), int(seconds % 3600 // 60)
+    return f"{hours}h{minutes:02d}m" if hours else f"{max(minutes, 1)} min"
 
 
 @dataclass
@@ -137,11 +143,14 @@ class Speaker:
                 backup = self._backup(registry, voice_id, target)
                 if backup is None:
                     raise
-                self._resting[voice_id] = time.monotonic() + REST_SECONDS
-                wav = self._fall_back(registry, voice_id, backup, words, english, target, str(exc))
+                rest = min(max(REST_SECONDS, exc.retry_after or 0), MAX_REST_SECONDS)
+                self._resting[voice_id] = time.monotonic() + rest
+                why = str(exc) + (f"; trying it again in {_duration(rest)}" if rest > REST_SECONDS else "")
+                wav = self._fall_back(registry, voice_id, backup, words, english, target, why)
                 keep = False
                 self._spare[key] = (wav, time.monotonic() + REST_SECONDS)
-        log.info("speech voice=%s chars=%d seconds=%.1f latency_ms=%d", engine.spec.id, len(words),
+        spoke = f"{backup} for={voice_id}" if backup is not None else engine.spec.id  # who really spoke
+        log.info("speech voice=%s chars=%d seconds=%.1f latency_ms=%d", spoke, len(words),
                  wav_seconds(wav) or 0, (time.perf_counter() - started) * 1000)
         if not keep:
             return wav
@@ -158,7 +167,7 @@ class Speaker:
         else the English."""
         spec = registry.voice_spec(backup)
         same = target and (spec.language or "").split("-")[0] == target
-        log.warning("voice %s can't speak (%s); %s speaks instead", voice_id, why[:160], backup)
+        log.warning("voice %s can't speak (%s); %s speaks instead", voice_id, why[:300], backup)
         return registry.speech_engine(backup).synthesize(words if same or not target else english)
 
     def _trim(self, folder: Path) -> None:
@@ -189,6 +198,11 @@ class Speaker:
             self._jobs[key] = job
             job.add_done_callback(lambda _f: self._forget(key))
             return key, job, False
+
+    def wake(self, voice_id: str) -> None:
+        """Try `voice_id` again on the next reply, even if it is resting (e.g. it was chosen again
+        after billing was turned on)."""
+        self._resting.pop(voice_id, None)
 
     def _spared(self, key: str) -> Optional[bytes]:
         """A fallback's recording made for this key just now (kept in memory only, so it is asked

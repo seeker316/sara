@@ -56,8 +56,23 @@ def test_gemini_engine():
 
     with pytest.raises(SpeechError, match="no audio"):
         engine(FakeGemini(SimpleNamespace(candidates=[SimpleNamespace(content=None)]))).synthesize("x")
-    with pytest.raises(SpeechError, match="couldn't speak"):
-        engine(FakeGemini(error=RuntimeError("429 RESOURCE_EXHAUSTED"))).synthesize("x")
+    with pytest.raises(SpeechError, match="couldn't speak") as failed:
+        engine(FakeGemini(error=RuntimeError("Connection refused"))).synthesize("x")
+    assert failed.value.retry_after is None
+    # a used-up quota says which limit, and when to try again
+    daily = RuntimeError("429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current "
+                         "quota.\\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_"
+                         "free_tier_requests, limit: 10, model: gemini-3.8-flash-tts, description: Generate content "
+                         "requests per day limit exceeded on Free Tier. See https://ai.google.dev.\\nPlease retry "
+                         "in 14h29m51.5s.', 'status': 'RESOURCE_EXHAUSTED'}}")
+    with pytest.raises(SpeechError) as failed:
+        engine(FakeGemini(error=daily)).synthesize("x")
+    assert str(failed.value) == ("Gemini's quota is used up for 'g' (Generate content requests per day limit "
+                                 "exceeded on Free Tier, limit 10 for gemini-3.8-flash-tts)")
+    assert failed.value.retry_after == 14 * 3600 + 29 * 60 + 51.5
+    with pytest.raises(SpeechError, match="quota is used up") as failed:
+        engine(FakeGemini(error=RuntimeError("429 RESOURCE_EXHAUSTED {'retryDelay': '41s'}"))).synthesize("x")
+    assert failed.value.retry_after == 41
     assert "GEMINI_API_KEY" in engine(key=None).problem()
     assert engine().problem() is None
 
@@ -67,12 +82,13 @@ class Cloud(SpeechEngine):
 
     name = "cloud"
     failing = False
+    retry_after = None
     said: list = []
 
     def synthesize(self, text):
         Cloud.said.append(text)
         if Cloud.failing:
-            raise SpeechError("no internet")
+            raise SpeechError("no internet", retry_after=Cloud.retry_after)
         buffer = io.BytesIO()
         with wave.open(buffer, "wb") as w:
             w.setnchannels(1), w.setsampwidth(2), w.setframerate(24000), w.writeframes(b"\x00\x00" * 2400)
@@ -88,7 +104,7 @@ def cloud(client):
     registry.config.voices = FAKE_VOICES + [VoiceSpec(id="cloud", engine="cloud", language="en", languages=["hi"],
                                                       fallback="sara")]
     registry._engines["cloud"] = Cloud
-    Cloud.failing, Cloud.said = False, []
+    Cloud.failing, Cloud.retry_after, Cloud.said = False, None, []
     get_speaker()._resting.clear()
     get_speaker()._spare.clear()
     assert client.put("/settings", json={"voice": "cloud"}).status_code == 200
@@ -150,3 +166,20 @@ def test_cloud_voice_without_a_key_falls_back(client, cloud):
     assert audio.status_code == 200 and FakeSpeech.said == [("sara", "The shopping list is empty.")]
     voices = {v["id"]: v for v in client.get("/voices").json()}
     assert not voices["cloud"]["ready"] and "GEMINI_API_KEY" in voices["cloud"]["problem"]
+
+
+def test_a_used_up_quota_rests_the_voice_until_it_resets(client, cloud, caplog):
+    from app.speech.speaker import get_speaker
+    Cloud.failing, Cloud.retry_after = True, 5 * 3600
+    with caplog.at_level("INFO", logger="sara.speech"):
+        reply(client, cloud)
+    rest = get_speaker()._resting["cloud"] - time.monotonic()
+    assert 5 * 3600 - 60 < rest <= 5 * 3600
+    assert "trying it again in 5h00m" in caplog.text
+    assert "speech voice=sara for=cloud" in caplog.text  # the log names who really spoke
+    # choosing the voice again (e.g. after turning on billing) tries it at once
+    Cloud.failing = False
+    assert client.put("/settings", json={"voice": "cloud"}).status_code == 200
+    assert "cloud" not in get_speaker()._resting
+    reply(client, cloud, "what expires?", kind="ask_expiring")
+    assert len(Cloud.said) == 2

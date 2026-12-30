@@ -6,8 +6,10 @@ spoken Hindi too; the reply is put in Hindi first. Set `fallback` to a local voi
 when there's no internet, the quota has run out, or it's too slow.
 
 options (all optional):
-- style: how to say it, put before the words ("Say warmly and naturally, like a friendly home
-  assistant, with a light Indian English accent")
+- style: how to say it, put before the words ("Say warmly: ..."). Best left out: on 2026-12-30
+  gemini-3.8-flash-tts and -lite-tts read it aloud in nearly every reply (a 2 s line took 9 s),
+  a "director's notes" layout made Lite invent sentences, and these models refuse a system
+  instruction. Without it, Kore sounds warm and says only the words.
 - style_hi: the same for Hindi words (Devanagari); else `style`
 - timeout: seconds to wait for the audio (default 10), then the fallback speaks
 
@@ -38,6 +40,30 @@ def _config(voice: str) -> Any:
     from google.genai import types
     return types.GenerateContentConfig(response_modalities=["AUDIO"], speech_config=types.SpeechConfig(
         voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice))))
+
+
+_RETRY = re.compile(r"retry in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", re.I)
+_RETRY_DELAY = re.compile(r"retryDelay['\"]?\s*:\s*['\"](\d+(?:\.\d+)?)s", re.I)
+_QUOTA = re.compile(r"limit: (\d+), model: ([\w.-]+), description: ([^.]+)")
+
+
+def _retry_after(message: str) -> Optional[float]:
+    """Seconds until Gemini says to try again ("Please retry in 14h29m51.5s", or retryDelay)."""
+    found = _RETRY.search(message)
+    if found and any(found.groups()):
+        hours, minutes, seconds = (float(g) if g else 0.0 for g in found.groups())
+        return hours * 3600 + minutes * 60 + seconds
+    found = _RETRY_DELAY.search(message)
+    return float(found.group(1)) if found else None
+
+
+def _why(voice_id: str, message: str) -> str:
+    """A short reason; for a used-up quota, which limit it was, so it can be told from a bug."""
+    quota = _QUOTA.search(message)
+    if "RESOURCE_EXHAUSTED" in message or quota:
+        what = f"{quota.group(3).strip()}, limit {quota.group(1)} for {quota.group(2)}" if quota else "quota used up"
+        return f"Gemini's quota is used up for '{voice_id}' ({what})"
+    return f"Gemini couldn't speak for '{voice_id}': {message[:200]}"
 
 
 def _as_wav(data: bytes, mime: Optional[str]) -> bytes:
@@ -79,7 +105,8 @@ class GeminiSpeechEngine(SpeechEngine):
             answer = client.models.generate_content(model=self.spec.model, contents=self._words(text),
                                                     config=_config(self.spec.voice))
         except Exception as exc:  # the SDK's API errors, timeouts, no network: all mean "can't speak now"
-            raise SpeechError(f"Gemini couldn't speak for '{self.spec.id}': {str(exc)[:200]}") from exc
+            message = str(exc)
+            raise SpeechError(_why(self.spec.id, message), retry_after=_retry_after(message)) from exc
         for candidate in getattr(answer, "candidates", None) or []:
             for part in getattr(getattr(candidate, "content", None), "parts", None) or []:
                 inline = getattr(part, "inline_data", None)

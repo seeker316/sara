@@ -47,10 +47,8 @@ voices:
     fallback: sara
     api_key_env: GEMINI_API_KEY
     description: English and Hindi, female, natural (Gemini 3.8 Flash Lite, about 3 s a reply)
-    options: &gemini_style
-      style: Say warmly and naturally, like a friendly home assistant, with a light Indian English accent
-      style_hi: Say warmly and naturally, like a friendly home assistant, in Hindi
-      timeout: 10
+    options:
+      timeout: 10   # no `style`: the 3.8 models read it aloud (tested 2026-12-30); Kore is warm as it is
 
   - id: sara-gemini
     engine: gemini_speech
@@ -61,7 +59,8 @@ voices:
     fallback: sara
     api_key_env: GEMINI_API_KEY
     description: English and Hindi, female, natural (Gemini 3.8 Flash, about 4 s a reply)
-    options: *gemini_style
+    options:
+      timeout: 10
 
   - id: sara-gemini-2.5
     engine: gemini_speech
@@ -73,7 +72,6 @@ voices:
     api_key_env: GEMINI_API_KEY
     description: English and Hindi, female, natural (Gemini 2.5 Flash preview; slow, 12-30 s)
     options:
-      <<: *gemini_style
       timeout: 30
 
   # - id: openai-voice
