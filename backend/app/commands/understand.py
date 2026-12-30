@@ -6,7 +6,7 @@ fridge. Carrying the actions out is app.commands.act; nothing here changes the d
 """
 
 import json
-from datetime import date
+from datetime import date, datetime
 from enum import Enum
 from typing import Optional
 
@@ -59,6 +59,11 @@ class ActionKind(str, Enum):
     weather = "weather"
     look_up = "look_up"
     cant_do = "cant_do"
+    remind = "remind"
+    ask_reminders = "ask_reminders"
+    forget_reminder = "forget_reminder"
+    my_day = "my_day"
+    set_morning = "set_morning"
     undo = "undo"
     confirm = "confirm"
     cancel = "cancel"
@@ -87,6 +92,8 @@ class Action(BaseModel):
     strict: Optional[bool] = None  # set_diet: an allergy (never risk it)
     style: Optional[str] = None  # set_budget: cheapest, balanced or best
     better_than: Optional[str] = None  # like: what it is better than ("the old one", "Pepsodent")
+    when: Optional[str] = None  # remind: local "2027-01-01T18:00" (or "18:00"); set_morning: "07:30"
+    repeat: Optional[str] = None  # remind: none, daily, weekdays or weekly
 
     @field_validator("liking")
     @classmethod
@@ -112,7 +119,13 @@ class Action(BaseModel):
         value = (value or "").strip().lower()
         return value if value in ("cheapest", "balanced", "best") else None
 
-    @field_validator("name", "brand", "unit", "pack_unit", "note", "person", "better_than")
+    @field_validator("repeat")
+    @classmethod
+    def _known_repeat(cls, value: Optional[str]) -> Optional[str]:
+        value = (value or "").strip().lower()
+        return value if value in ("none", "daily", "weekdays", "weekly") else None
+
+    @field_validator("name", "brand", "unit", "pack_unit", "note", "person", "better_than", "when")
     @classmethod
     def _clean(cls, value: Optional[str]) -> Optional[str]:
         value = " ".join((value or "").split())
@@ -153,16 +166,30 @@ ACTIONS_SCHEMA: dict = {
             "strict": _nullable("boolean"),
             "style": _nullable("string"),
             "better_than": _nullable("string"),
+            "when": _nullable("string"),
+            "repeat": _nullable("string"),
         },
         "required": ["kind", "product_id", "name", "brand", "amount", "unit", "fraction", "pack_size", "pack_unit",
                      "category", "note", "person", "period_days", "personal", "use_for", "liking", "enabled",
-                     "strict", "style", "better_than"],
+                     "strict", "style", "better_than", "when", "repeat"],
         "additionalProperties": False,
     }},
     "language": _nullable("string")},
     "required": ["actions", "language"],
     "additionalProperties": False,
 }
+
+
+def _without_required(schema):
+    """The schema as shown in the prompt. The model gets the full one too, so what the text says
+    already is left out: the required fields (every field, rule 10) and the action kinds (listed)."""
+    if isinstance(schema, dict):
+        return {k: _without_required(v) for k, v in schema.items()
+                if k not in ("required", "additionalProperties", "enum")}
+    return schema
+
+
+PROMPT_SCHEMA = json.dumps(_without_required(ACTIONS_SCHEMA), separators=(",", ":"))
 
 
 def display_name(product: Product) -> str:
@@ -214,8 +241,17 @@ def describe_household(session: Session) -> dict[str, str]:
             "shopping": "\n".join(shopping) or "(empty)", "people": ", ".join(names.values()) or "(nobody yet)"}
 
 
+def _today(today: Optional[date | datetime]) -> str:
+    """'Thursday 31 December 2026, 6:05 pm': the day and time, so "at 6" and "kal" can be worked out."""
+    if today is not None and not isinstance(today, datetime):
+        return today.strftime("%A %d %B %Y")
+    from app.planner.reminders import now, time_words
+    at = today or now()
+    return f"{at:%A %d %B %Y}, {time_words(at)}"
+
+
 def build_command_prompt(text: str, english: Optional[str], household: dict[str, str],
-                         today: Optional[date] = None, waiting: Optional[str] = None,
+                         today: Optional[date | datetime] = None, waiting: Optional[str] = None,
                          speaker: Optional[str] = None, earlier: Optional[tuple[str, str]] = None,
                          switchable: str = "(none)", asked: Optional[str] = None,
                          recent: Optional[str] = None) -> str:
@@ -235,10 +271,10 @@ def build_command_prompt(text: str, english: Optional[str], household: dict[str,
                         f"use like for {asked} (liking from how they found it, note: what they said about it, "
                         "short). If it is a new request instead, ignore the question.\n")
     return prompt_template("command.md").format(
-        today=(today or date.today()).strftime("%A %d %B %Y"), text=text, english=english_line,
+        today=_today(today), text=text, english=english_line,
         waiting=waiting_line, recent=f"\nJust before (oldest first):\n{recent}\n" if recent else "",
         categories=", ".join(CATEGORIES), speaker=speaker or "not known", switchable=switchable,
-        schema=json.dumps(ACTIONS_SCHEMA, separators=(",", ":")), **household)
+        schema=PROMPT_SCHEMA, **household)
 
 
 def understand(provider: Provider, session: Session, text: str, english: Optional[str] = None,

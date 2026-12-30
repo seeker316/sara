@@ -63,6 +63,7 @@ def test_weather_today_tomorrow_and_later(web):
         "Bengaluru now 24°C, light rain; today 19 to 27°C, light rain, 60% chance of rain."
     assert weather.report("bengaluru", 1) == "Bengaluru tomorrow: 17 to 28°C, partly cloudy, 10% chance of rain."
     assert weather.report("Pune", 4) == "Pune on Monday: 18 to 26°C, thunderstorms, 80% chance of rain."
+    assert weather.report("Pune", 2).endswith("clear sky, no rain expected.")  # no "0%" for her to keep
     assert weather.day_offset(9) == 6 and weather.day_offset(None) == 0
 
 

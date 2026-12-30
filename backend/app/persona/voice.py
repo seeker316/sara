@@ -35,6 +35,8 @@ LONG_PLAIN_WORDS = 35  # a longer plain reply (a list) is kept word for word; sh
 MAX_WORDS = 30  # spoken aloud: short; the guard allows 10 more
 TALK_WORDS = 60  # chat and answers to questions; a fuller answer goes on the screen (`more`)
 TALK_HISTORY = 5  # exchanges she sees when it is a conversation
+SUMMARY_MORE_SECONDS = 4  # the day is a longer answer: waited for a little longer
+SPEAK_UP_SECONDS = 15  # said on her own (GET /announcements): nobody is waiting on it
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="persona")
 
 
@@ -128,7 +130,15 @@ TALK = {
                "still ask what's missing.",
     "look_up": "(they asked about something real; what you found: \"{facts}\") Answer from this only, in your "
                "own words. Don't add facts that aren't in it.",
+    "summary": "(their day, from the home system: \"{facts}\") Tell them their day from this only, like a "
+               "friend would: what matters today first, skip what doesn't, no list. Don't add facts that "
+               "aren't in it.",
+    "reminder": "(a reminder you were asked to give, due now: \"{plain}\") Remind them your way, by name, "
+                "short; keep what it is about.",
 }
+# Said on her own, nobody having spoken (app.planner: GET /announcements)
+SPEAKING_UP = {"summary": "(nobody spoke: it's their morning, and you're telling them their day on your own)",
+               "reminder": "(nobody spoke: you're speaking up on your own to remind them)"}
 LOOKED_UP_NOTHING = ("(they asked about something real, but looking it up found nothing: \"{plain}\") Say so; "
                      "add what you know only if you are sure of it.")
 
@@ -279,6 +289,8 @@ def say_it_her_way(session: Session, registry, outcome, said: str, person: Optio
                           asks=asks, plays_along=bonds.plays_along(bond, mood[0], rng), spoken_in=spoken_in,
                           command_id=outcome.command.id, talk=talk, facts=facts)
     timeout = settings.personality_talk_timeout if talk else settings.personality_timeout
+    if talk == "summary":
+        timeout += SUMMARY_MORE_SECONDS
     model = settings.personality_model or choices.chosen(session, choices.COMMAND_MODEL)
     try:
         provider = registry.provider(model)
@@ -309,3 +321,40 @@ def say_it_her_way(session: Session, registry, outcome, said: str, person: Optio
     log.info("persona model=%s read=%s mood=%s latency_ms=%d used=%s", call.model_id, answer.read,
              answer.mood, call.latency_ms, problem is None)
     return outcome
+
+
+def _kept_the_point(plain: str, reply: str) -> bool:
+    """A reminder in her words still says what it is about: one of its words is in it."""
+    words = {w for w in re.findall(r"[a-z]+", plain.lower()) if len(w) > 3 and w != "reminder"}
+    return not words or any(w in reply.lower() for w in words)
+
+
+def speak_up(session: Session, registry, plain: str, person: Optional[Person], mode: str,
+             facts: Optional[str] = None) -> str:
+    """Her words for something she says on her own (a reminder, the morning summary), or the plain
+    ones when anything fails. Nobody spoke, so her bond with them doesn't change."""
+    settings = get_settings()
+    if not settings.personality or not plain.strip():
+        return plain
+    bond = bonds.bond_of(session, person.id if person else None)
+    mood = bonds.mood_of(session)
+    prompt = build_prompt(session, person=person, bond=bond, mood=mood, said=SPEAKING_UP[mode], tone=None,
+                          plain=plain, asks=False, plays_along=False, spoken_in=None, talk=mode, facts=facts)
+    model = settings.personality_model or choices.chosen(session, choices.COMMAND_MODEL)
+    try:
+        provider = registry.provider(model)
+        answer, call = _pool.submit(run_structured, provider, [], prompt, SCHEMA, Said).result(
+            timeout=SPEAK_UP_SECONDS)
+    except FutureTimeout:
+        log.warning("persona: no %s within %.0f s; the plain words", mode, SPEAK_UP_SECONDS)
+        return plain
+    except (ProviderError, ExtractionFailedError, KeyError, ValueError) as exc:
+        log.warning("persona: %s; the plain words", exc)
+        return plain
+    note_call(session, "persona", call)
+    session.commit()
+    problem = keeps_facts(plain, answer.reply, [], False, mode)
+    if problem is None and mode == "reminder" and not _kept_the_point(plain, answer.reply):
+        problem = "dropped what it is about"
+    log.info("persona %s model=%s latency_ms=%d used=%s", mode, call.model_id, call.latency_ms, problem is None)
+    return plain if problem else answer.reply.strip()

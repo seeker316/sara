@@ -28,6 +28,7 @@ Status: ✅ done, ◐ partly, ✗ not yet.
 6. **Getting to know someone:** the chat card after adding a person, and "About" on their card.
 7. **Running-low alerts.**
 8. **Each person's own stock and list items.**
+9. **Reminders and the morning summary:** poll `/announcements` and say what's due (section 10).
 
 ## 1. Voice
 
@@ -202,6 +203,18 @@ fields come with every answer from `POST /voice` and `POST /voice/text`:
 | `details` | When it's there (a recipe's steps, a longer answer), show it under the reply. Only `reply` is spoken. | ✗ new |
 | `listening` | When true, SARA asked something (or was only called by name): keep the mic open for about 8 s without needing "Hey SARA" again, so the conversation can go back and forth; stop at silence. | ✗ new |
 
+## 10. Reminders and the good-morning summary
+
+New in the backend. Nothing changes on existing screens.
+
+| What | How | Status |
+|---|---|---|
+| Say what's due | Poll `GET /announcements` every 30 s (like `/alerts`). For each item: show a card (`person`, `text`, and `details` below it when there), play `speech_url`, then `POST /announcements/{id}/said`, so it isn't given again. `kind` is `reminder` or `summary`. | ✗ new |
+| Reminders on each person's card | `GET /reminders?person={id}` (theirs and everyone's, soonest first, with `when` ready to show, e.g. "at 6 pm today"). Buttons: done (`PATCH /reminders/{id} {"status": "done"}`) and delete (`DELETE /reminders/{id}`). A small form to add one: `POST /reminders {"text", "person_id" (empty = everyone), "due_at", "repeat": none/daily/weekdays/weekly}`. | ✗ new |
+| Morning summary time | On each person's card, "Morning summary at" with a time picker, or off: `PATCH /people/{id} {"morning_at": "07:30"}` (null = off; before 12). It's on at 08:00 for everyone by default; `GET /people` shows `morning_at`. | ✗ new |
+
+By voice, all of this already works ("remind me to call mom at 6", "what's my day?").
+
 ## Coming next: SARA knows who is talking from their voice
 
 Being built in the backend now. The calls aren't final; this is what the screen will need.
@@ -219,6 +232,6 @@ Being built in the backend now. The calls aren't final; this is what the screen 
 
 ## Coming later (nothing to build yet)
 
-- **Routine and meal planning.** SARA will know the day's plan and suggest meals. That will need
-  new screens: a day view and meal options.
+- **Routine and meal planning.** Reminders and the morning summary are done (section 10); meal
+  suggestions come later and will need new screens: a day view and meal options.
 - **Ordering from the apps.** This stays off until the system is secured.

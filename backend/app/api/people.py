@@ -16,12 +16,12 @@ from app import people
 from app.ai.registry import ModelRegistry, get_registry
 from app.api.ai import http_errors
 from app.api.schemas import (BondRead, ChatAnswer, ChatTurnRead, FactCreate, FactRead, PersonCreate, PersonDeleted, PersonRead,
-                             VoiceSampleRead)
+                             PersonUpdate, VoiceSampleRead)
 from app.api.speech import speech_url
 from app.commands.act import FACT_TOPICS, PENDING
 from app.config import get_settings
-from app.db.models import (CategoryStyle, DietRule, Person, PersonFact, Preference, ProfileChat, QualityWant, Routine,
-                           ShoppingItem, StockLot, TasteQuestion, TasteSignal, VoiceCommand, VoiceSample)
+from app.db.models import (CategoryStyle, DietRule, Person, PersonFact, Preference, ProfileChat, QualityWant, Reminder,
+                           Routine, ShoppingItem, StockLot, TasteQuestion, TasteSignal, VoiceCommand, VoiceSample)
 from app.db.session import get_session
 from app.persona import bond as bonds
 from app.profile import chat as profile_chat
@@ -69,13 +69,25 @@ def create_person(body: PersonCreate, session: Session = Depends(get_session)):
 
 
 @router.patch("/{person_id}", response_model=PersonRead)
-def rename_person(person_id: int, body: PersonCreate, session: Session = Depends(get_session)):
-    """Rename someone. Everything of theirs follows (it is stored by id, not by name)."""
+def rename_person(person_id: int, body: PersonUpdate, session: Session = Depends(get_session)):
+    """Rename someone (everything of theirs follows: it is stored by id, not by name), and/or set
+    when their morning summary is said: `morning_at` "07:30", or null to stop it."""
+    from app.planner.summary import UNTIL_HOUR
     person = _get(session, person_id)
-    first, last = _names(body)
-    if people.named(session, people.full_name(first, last), but=person.id):
-        raise HTTPException(409, f"'{people.full_name(first, last)}' already exists")
-    people.set_name(person, first, last)
+    if body.name or body.first_name or body.last_name:
+        first, last = _names(body)
+        if people.named(session, people.full_name(first, last), but=person.id):
+            raise HTTPException(409, f"'{people.full_name(first, last)}' already exists")
+        people.set_name(person, first, last)
+    elif "morning_at" not in body.model_fields_set:
+        raise HTTPException(422, "Give a new name or morning_at")
+    if "morning_at" in body.model_fields_set:
+        if body.morning_at is not None:
+            hour, minute = map(int, body.morning_at.split(":"))
+            if hour >= UNTIL_HOUR or minute > 59:
+                raise HTTPException(422, "The morning summary is for mornings: a time before 12:00")
+            body.morning_at = f"{hour:02d}:{minute:02d}"
+        person.morning_at = body.morning_at
     session.add(person)
     session.commit()
     session.refresh(person)
@@ -114,7 +126,8 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
             question.preference_id = None  # answered with a preference that goes now
             session.add(question)
     session.flush()
-    for row in [*routines, *tastes, *preferences]:
+    reminders = session.exec(select(Reminder).where(Reminder.person_id == person.id)).all()
+    for row in [*routines, *tastes, *preferences, *reminders]:
         session.delete(row)
     facts = session.exec(select(func.count()).select_from(PersonFact).where(PersonFact.person_id == person.id)).one()
     samples = session.exec(select(func.count()).select_from(VoiceSample).where(

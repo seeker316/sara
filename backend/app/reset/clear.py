@@ -1,7 +1,7 @@
 """What restore defaults clears, and the week-long backup of it.
 
 Cleared: people (and SARA's memory of deleted ones), what she knows about them, their bonds,
-chats and voice recordings; preferences, diet rules, tastes and routines; stock, its history and
+chats, voice recordings and reminders; preferences, diet rules, tastes and routines; stock, its history and
 the shopping list; all settings (voice and models back to the defaults, her mood). Products go
 back to shared, with no warning lead.
 
@@ -27,7 +27,7 @@ log = logging.getLogger("sara.reset")
 
 CLEARED = ("person", "formerperson", "personfact", "voicesample", "bond", "profilechat", "preference", "dietrule",
            "qualitywant", "categorystyle", "tastesignal", "tastequestion", "shopchoice", "routine", "stocklot",
-           "stockevent", "shoppingitem", "setting")
+           "stockevent", "shoppingitem", "reminder", "setting")
 BARRIER = "reset_after_command"  # Setting: undo never reaches commands from before the last reset
 
 
@@ -114,7 +114,7 @@ def restore_defaults(session: Session) -> dict:
             "bonds": counts["bond"], "preferences": sum(counts[n] for n in (
                 "preference", "dietrule", "qualitywant", "categorystyle", "tastesignal", "tastequestion",
                 "shopchoice")), "routines": counts["routine"], "stock_lots": counts["stocklot"],
-            "list_entries": counts["shoppingitem"], "settings": counts["setting"], "products_reset": products,
+            "list_entries": counts["shoppingitem"], "reminders": counts["reminder"], "settings": counts["setting"], "products_reset": products,
             "backup": folder.name}
 
 

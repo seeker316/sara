@@ -50,6 +50,9 @@ class Person(SQLModel, table=True):
     last_name: Optional[str] = None  # empty for people added before last names were asked (she asks)
     name_asked_at: Optional[datetime] = None  # when SARA last asked their last name or if they were here before
     former_answered_at: Optional[datetime] = None  # when they said whether they're someone she remembers
+    morning_at: Optional[str] = "08:00"  # local "HH:MM" of their morning summary (app.planner); empty = off
+    morning_said_on: Optional[date] = None  # the last day it was said
+    morning_words: Optional[str] = None  # JSON {"on", "text", "details"}: today's summary, made once
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -586,4 +589,21 @@ class Bond(SQLModel, table=True):
     stance_talks: int = 0  # `talks` when the stance was last written
     last_talk_at: Optional[datetime] = None
     returned_at: Optional[datetime] = None  # they came back after deleting their profile (told to her once)
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class Reminder(SQLModel, table=True):
+    """Something SARA says at a time (app.planner): "call mom at 6". For one person, or everyone
+    (person empty). Said by the HMI from GET /announcements; repeating ones move on once said."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    text: str  # what to do, as said: "call mom"
+    due_at: datetime = Field(index=True)  # the next time it is due (UTC)
+    repeat: str = "none"  # none, daily, weekdays or weekly
+    status: str = Field(default="open", index=True)  # open, said, done, missed or cancelled
+    created_by: Optional[int] = Field(default=None, foreign_key="person.id")
+    words: Optional[str] = None  # her words for it, made once when it is due
+    said_at: Optional[datetime] = None
+    told_at: Optional[datetime] = None  # a missed one, told the next time they talked to her
     created_at: datetime = Field(default_factory=utcnow)

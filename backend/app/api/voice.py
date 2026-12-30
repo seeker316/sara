@@ -185,7 +185,22 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
     outcome = profile_chat.follow_up(session, outcome)
     if outcome is not None and getattr(outcome, "chat_person_id", None):  # a chat answer is theirs
         person = session.get(Person, outcome.chat_person_id) or person
-    return her_way(session, registry, outcome, text, person, tone), latency
+    return tell_missed(session, her_way(session, registry, outcome, text, person, tone), person), latency
+
+
+def tell_missed(session: Session, outcome: Optional[Outcome], person: Optional[Person]) -> Optional[Outcome]:
+    """Reminders of theirs that went unsaid (the HMI didn't say them in time): told first, once."""
+    from app.planner.reminders import missed_note
+    if outcome is None:
+        return outcome
+    note = missed_note(session, person.id if person else None)
+    if note:
+        outcome.reply = f"{note} {outcome.reply}"
+        outcome.command.reply = outcome.reply
+        outcome.spoken = None  # said again in full, in their language
+        session.add(outcome.command)
+        session.commit()
+    return outcome
 
 
 def her_way(session: Session, registry: ModelRegistry, outcome: Optional[Outcome], said: str,
@@ -203,7 +218,8 @@ def _person_of(session: Session, command: VoiceCommand) -> Optional[Person]:
     return session.get(Person, command.person_id) if command.person_id else None
 
 
-_JUST_TALK = {ActionKind.talk, ActionKind.weather, ActionKind.look_up, ActionKind.cant_do}
+_JUST_TALK = {ActionKind.talk, ActionKind.weather, ActionKind.look_up, ActionKind.cant_do, ActionKind.my_day,
+              ActionKind.ask_reminders}
 
 
 def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str], source: str,

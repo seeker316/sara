@@ -70,7 +70,7 @@ def send(to: str, mail: Mail) -> None:
 
 CLEARS = ("everyone's profiles and what SARA knows about them", "her memory of each person (and of people "
           "deleted before) and their voice recordings", "likes, dislikes, diet rules and other preferences",
-          "the stock and the shopping list", "chosen voice and models, and her mood")
+          "the stock and the shopping list", "reminders", "chosen voice and models, and her mood")
 KEEPS = ("the training archive (photos, bills and confirmed labels)", "what was said to SARA (without names)",
          "the AI's guesses and the AI-call log", "the product catalog and prices", "bills and spending")
 
@@ -157,7 +157,7 @@ def code_email(code: str, minutes: float) -> Mail:
 
 DONE_COUNTS = (("people", "profiles"), ("remembered_people", "remembered people"), ("facts", "things she knew"),
                ("voice_recordings", "voice recordings"), ("preferences", "preferences"),
-               ("stock_lots", "stock entries"), ("list_entries", "shopping list items"))
+               ("stock_lots", "stock entries"), ("list_entries", "shopping list items"), ("reminders", "reminders"))
 
 
 def done_email(when: str, cleared: Optional[dict] = None, backup_days: float = 7) -> Mail:

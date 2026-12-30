@@ -108,7 +108,8 @@ def report(name: str, day: int = 0) -> str:
         return values[day] if day < len(values) else None
 
     rain = at("precipitation_probability_max")
-    rain_words = f", {round(rain)}% chance of rain" if rain is not None else ""
+    # "0% chance" has a number her reply would have to keep (app.persona): said in words instead
+    rain_words = "" if rain is None else ", no rain expected" if round(rain) == 0 else f", {round(rain)}% chance of rain"
     sky = CODES.get(at("weather_code"), "mixed weather")
     span = f"{round(at('temperature_2m_min'))} to {_deg(at('temperature_2m_max'))}"
     if day == 0:

@@ -33,6 +33,7 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
 | AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models), `GET /ai/usage?days=7` (calls, tokens, cost) |
 | Home | `GET/PUT /home` (the city used for the weather) |
+| Planner | `GET/POST /reminders`, `PATCH/DELETE /reminders/{id}`, `GET /announcements`, `POST /announcements/{id}/said`; `PATCH /people/{id}` `morning_at` |
 | Reset | `GET /reset`, `POST /reset/start`, `POST /reset/{id}/confirm` (restore defaults, approved by two emailed codes) |
 
 With `SARA_API_TOKEN` set, every endpoint except `/health` needs the header `X-Sara-Token`.
@@ -353,6 +354,30 @@ Not everything is a chore: greetings, chat and questions are answered by SARA as
 - `listening` in the voice answer is true when she asked something (or was only called by
   name): the screen keeps the mic open for the answer.
 - Cost: talk is 2 model calls (3 when spoken), like a command; her name alone is none.
+
+## Reminders and the morning summary
+
+Each person's day (`app/planner/`). Times are local (the box's time zone), kept in UTC.
+- Reminders by voice: "remind me to call mom at 6", "kal subah 7 baje gym yaad dilana", "every
+  weekday at 9 remind Raj to take vitamins", "remind us to lock the door at 10" (everyone).
+  The command model works out the time from the current time in its prompt; a time already
+  gone means the next time it comes round. With no time, or "me" from an unknown speaker, she
+  asks. Confirmed like other changes, and undoable. Also "what are my reminders?", "I've called
+  mom" (done), "cancel the gym reminder".
+- Repeats: daily, weekdays or weekly; once said or done, the same reminder moves on to the next day.
+- The morning summary: weather for the home city, today's reminders (theirs and everyone's),
+  their work and routine facts, their own things running low, the home's top 3, and what
+  expires today or tomorrow, collected without a model; she says it in about 60 words (one
+  model call), with the full lines as `details`. On request too: "what's my day?". Each person
+  gets it at `morning_at` (default 08:00, `PATCH /people/{id}`, or "give me my morning summary
+  at 7"; null or "stop the morning summary" turns it off).
+- Delivery: the HMI polls `GET /announcements`. Due reminders and summaries come with her words
+  (made once, then kept: polling costs nothing) and a `speech_url`; `POST /announcements/{id}/said`
+  marks one said. A reminder not said within 2 hours is missed, and her next reply to that
+  person starts with it ("You missed a reminder: call mom (6 pm)."). A summary not said by noon
+  is skipped.
+- Deleting a person deletes their reminders; restore defaults clears all of them.
+- Cost: one model call per reminder said, one per summary a day; the weather is free.
 
 ## Restore defaults
 
