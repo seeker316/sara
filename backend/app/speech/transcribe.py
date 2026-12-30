@@ -95,17 +95,21 @@ def inspect_audio(data: bytes, max_seconds: float = 30) -> AudioInfo:
     return AudioInfo(mime_type=mime_type, seconds=round(seconds, 2), sample_rate=rate, silent=silent)
 
 
+TONES = ("calm", "happy", "excited", "tired", "stressed", "sad", "angry", "playful", "flirty", "unclear")
+
+
 class Heard(BaseModel):
     text: str = ""
     english: str = ""
     language: Optional[str] = None
+    tone: Optional[str] = None  # how their voice sounded (one of TONES)
 
 
 HEARD_SCHEMA = {
     "type": "object",
     "properties": {"text": {"type": "string"}, "english": {"type": "string"},
-                   "language": {"type": ["string", "null"]}},
-    "required": ["text", "english", "language"],
+                   "language": {"type": ["string", "null"]}, "tone": {"type": "string", "enum": list(TONES)}},
+    "required": ["text", "english", "language", "tone"],
     "additionalProperties": False,
 }
 
@@ -117,6 +121,7 @@ class Transcript:
     language: Optional[str]
     audio: AudioInfo
     call: Optional[ModelCall]  # None when no model was asked (silence)
+    tone: Optional[str] = None  # how their voice sounded; None when not known
 
 
 def build_speech_prompt(vocabulary: list[str]) -> str:
@@ -153,6 +158,7 @@ def transcribe(provider: Provider, audio: bytes, vocabulary: Optional[list[str]]
     english = " ".join(heard.english.split()) or text
     log.info("speech model=%s seconds=%s chars=%d latency_ms=%d", call.model_id, info.seconds, len(text),
              call.latency_ms)
+    tone = heard.tone if text and heard.tone in TONES and heard.tone != "unclear" else None
     return Transcript(text=text, english=english if text else "", language=heard.language if text else None,
-                      audio=info, call=call)
+                      audio=info, call=call, tone=tone)
 

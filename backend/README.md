@@ -287,6 +287,32 @@ stocked. It reacts to each answer and picks the next question from what was said
 - One model call per answer, about 1.1k input tokens (`SARA_PROFILE_CHAT_MODEL`, else the
   command model).
 
+## SARA's personality
+
+Every reply is said SARA's way (`app/persona/`): caring and warm at heart, with her own moods,
+and a bond with each person that grows from how they treat her. Nerdy talk gets nerdy back, care
+gets care, rudeness and insults get roasted (no holding back, and she holds a grudge until
+an apology), and flirting is sometimes dodged, sometimes played along
+with (more often the closer she is to them). With time she decides for herself how she wants to
+be with each person.
+
+- One model call per reply (`SARA_PERSONALITY_MODEL`, else the command model; about 800 input
+  tokens). It sees who is talking (the person picked or named), her note on how she is with
+  them, what she knows about them, the last `SARA_PERSONALITY_HISTORY` (3) exchanges, their tone
+  of voice (from the speech call) and the plain reply. A reply in Hindi comes from the same
+  call, so it takes no extra translation call.
+- The plain reply is the truth: hers is used only when it keeps every number and name, still
+  asks when the plain one asks, and isn't too long. A failing, resting or slow model (more than
+  `SARA_PERSONALITY_TIMEOUT`, 5 s) gives the plain reply, so commands never fail because of it.
+- Her bond with each person (warmth, trust, play, flirt, annoyed, from -100 to 100) moves at most
+  10 per exchange; annoyance halves every `SARA_BOND_ANNOYANCE_HALF_LIFE_HOURS` (6). She rewrites
+  her note on how to be with someone at the first talk, after 3, 6 and 12 talks, then every 10,
+  and after a big moment. Small talk ("thanks", "how's it going") is answered as herself. Her mood (one for the home) fades back to content within about 3 hours. New things
+  people tell her are kept as facts about them.
+- Hidden from the screen. To look behind the scenes: `GET /people/{id}/bond`; `DELETE
+  /people/{id}/bond` starts fresh. Deleting the person (or undoing "add Raj") removes it.
+- `SARA_PERSONALITY=false` gives the plain replies.
+
 ## Try grocery photos from the terminal
 
 ```bash

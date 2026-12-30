@@ -14,7 +14,7 @@ from sqlmodel import Session, SQLModel, col, select
 
 from app.ai.registry import ModelRegistry, get_registry
 from app.api.ai import http_errors
-from app.api.schemas import (ChatAnswer, ChatTurnRead, FactCreate, FactRead, PersonCreate, PersonDeleted, PersonRead,
+from app.api.schemas import (BondRead, ChatAnswer, ChatTurnRead, FactCreate, FactRead, PersonCreate, PersonDeleted, PersonRead,
                              VoiceSampleRead)
 from app.api.speech import speech_url
 from app.commands.act import FACT_TOPICS, PENDING
@@ -22,6 +22,7 @@ from app.config import get_settings
 from app.db.models import (CategoryStyle, DietRule, Person, PersonFact, Preference, ProfileChat, QualityWant, Routine,
                            ShoppingItem, StockLot, TasteQuestion, TasteSignal, VoiceCommand, VoiceSample)
 from app.db.session import get_session
+from app.persona import bond as bonds
 from app.profile import chat as profile_chat
 from app.shops.registry import ShopRegistry, get_shop_registry
 
@@ -79,7 +80,7 @@ def rename_person(person_id: int, body: PersonCreate, session: Session = Depends
 
 # their own rows, deleted with them
 _THEIRS = ("routine", "preference", "dietrule", "qualitywant", "categorystyle", "tastesignal", "tastequestion",
-           "personfact", "profilechat", "voicesample")
+           "personfact", "profilechat", "voicesample", "bond")
 
 
 @router.delete("/{person_id}", response_model=PersonDeleted)
@@ -88,7 +89,7 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
                   session: Session = Depends(get_session)):
     """Remove someone from the household. Their personal stock stays, belonging to nobody (say or
     set whose it is) or to `give_to`; their routines, likes, diet rules, what SARA learned about them
-    and their kept voice recordings go, their shopping-list entries become
+    and their kept voice recordings go, so does how SARA feels about them; their shopping-list entries become
     everyone's, and their name is taken off the history (who bought, used or said what). Can't be
     undone."""
     person = _get(session, person_id)
@@ -114,6 +115,7 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
     samples = session.exec(select(func.count()).select_from(VoiceSample).where(
         VoiceSample.person_id == person.id)).one()
     profile_chat.forget_chats(session, person.id)
+    bonds.forget(session, person.id)
     if give_to is not None:
         session.execute(update(StockLot).where(StockLot.owner_id == person.id).values(owner_id=give_to))
     session.flush()
@@ -247,5 +249,28 @@ def delete_voice_samples(person_id: int, session: Session = Depends(get_session)
     """Delete their kept recordings, files too."""
     _get(session, person_id)
     removed = profile_chat.delete_samples(session, person_id)
+    session.commit()
+    return {"removed": removed}
+
+
+@router.get("/{person_id}/bond", response_model=BondRead)
+def get_bond(person_id: int, session: Session = Depends(get_session)):
+    """How SARA feels about them (never shown on the screen; for a look behind the scenes):
+    -100..100 each, her note on how she wants to be with them, and how they talk to her."""
+    _get(session, person_id)
+    bond = bonds.bond_of(session, person_id)
+    bonds.fade(bond)
+    mood, strength = bonds.mood_of(session)
+    return BondRead(person_id=person_id, warmth=round(bond.warmth, 1), trust=round(bond.trust, 1),
+                    play=round(bond.play, 1), flirt=round(bond.flirt, 1), annoyed=round(bond.annoyed, 1),
+                    stance=bond.stance or None, style=bond.style or None, talks=bond.talks,
+                    last_talk_at=bond.last_talk_at, sara_mood=mood, sara_mood_strength=strength)
+
+
+@router.delete("/{person_id}/bond")
+def reset_bond(person_id: int, session: Session = Depends(get_session)) -> dict:
+    """Start fresh: SARA forgets how she felt about them (what she knows about them stays)."""
+    _get(session, person_id)
+    removed = bonds.forget(session, person_id)
     session.commit()
     return {"removed": removed}

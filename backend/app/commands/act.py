@@ -1433,10 +1433,14 @@ class Outcome:
     language: Optional[str] = None  # what to say the reply in (the language spoken), when known
     chat_id: Optional[int] = None  # set when this answered a getting-to-know chat (app.profile.chat)
     chat_person_id: Optional[int] = None  # ...whose chat it is (the voice is kept as theirs)
+    spoken: Optional[str] = None  # the reply already in the spoken language (app.persona), to say as it is
 
     @property
     def pending(self) -> bool:
         return self.command.status == PENDING
+
+
+CANT_DO = "Sorry, I can't do that yet."  # nothing for the home system to do: small talk, or not built yet
 
 
 def carry_out(session: Session, text: str, english: Optional[str], actions: list[Action], *,
@@ -1453,7 +1457,7 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
     results = _run(session, actions, changes, questions_first=confirm)
     done = [d for _, d in results]
     if not done:
-        done.append(Done(ActionKind.unclear.value, "Sorry, I can't do that yet." if text else ""))
+        done.append(Done(ActionKind.unclear.value, CANT_DO if text else ""))
     changing = [a for a, d in results if d.changed]
     checks = [d.check for _, d in results if d.changed and d.check]
     asks = [d for _, d in results if d.changed and d.ask]
@@ -1714,10 +1718,12 @@ def undo_last(session: Session) -> str:
     session.flush()
     for person_id in changes.get("people_created", []):
         person = session.get(Person, person_id)
-        if person is not None and not _in_use(session, person_id, ignore={"voicecommand", "profilechat", "voicesample"},
-                                              table_name="person"):
+        if person is not None and not _in_use(session, person_id, ignore={"voicecommand", "profilechat", "voicesample",
+                                                                           "bond"}, table_name="person"):
+            from app.persona.bond import forget as forget_bond
             from app.profile.chat import forget_chats
             forget_chats(session, person_id)  # the chat that started when they were added, and its recordings
+            forget_bond(session, person_id)
             for said in session.exec(select(VoiceCommand).where(VoiceCommand.person_id == person_id)).all():
                 said.person_id = None  # what they said in it stays in the history, without the name
                 session.add(said)

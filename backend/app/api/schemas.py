@@ -305,3 +305,19 @@ class AlertRead(ForecastRead):
     cheapest_store: Optional[str] = None
     # another product the people it's for like more, or one as liked for less (from past prices)
     suggestion: Optional[str] = None
+
+
+class BondRead(BaseModel):
+    """How SARA feels about one person (app.persona): hidden from the screen."""
+    person_id: int
+    warmth: float
+    trust: float
+    play: float
+    flirt: float
+    annoyed: float
+    stance: Optional[str] = None  # her own note on how she wants to be with them
+    style: Optional[str] = None  # how they talk to her
+    talks: int
+    last_talk_at: Optional[datetime] = None
+    sara_mood: str
+    sara_mood_strength: float

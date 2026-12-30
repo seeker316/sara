@@ -546,3 +546,23 @@ class VoiceSample(SQLModel, table=True):
     seconds: Optional[float] = None
     chat_id: Optional[int] = Field(default=None, foreign_key="profilechat.id")
     created_at: datetime = Field(default_factory=utcnow)
+
+
+class Bond(SQLModel, table=True):
+    """How SARA feels about one person (person empty: someone she doesn't know), changed a little
+    by every exchange (app.persona). Never shown on the screen. Numbers are -100..100."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    warmth: float = 0  # how fond she is of them
+    trust: float = 0
+    play: float = 0  # how much teasing and joking she does with them
+    flirt: float = 0  # how happily she plays along when they flirt
+    annoyed: float = 0  # fades: halves every SARA_BOND_ANNOYANCE_HALF_LIFE_HOURS
+    annoyed_at: Optional[datetime] = None  # when `annoyed` was last worked out
+    style: str = ""  # how they talk to her ("nerdy, Hinglish, short")
+    stance: str = ""  # her own note on how she wants to be with them
+    talks: int = 0  # exchanges so far
+    stance_talks: int = 0  # `talks` when the stance was last written
+    last_talk_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=utcnow)

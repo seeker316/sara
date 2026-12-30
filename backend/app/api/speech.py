@@ -109,10 +109,19 @@ async def speech_by_key(key: str, registry: ModelRegistry = Depends(get_registry
     return _audio(speech)
 
 
+def spoken_target(session: Session, registry: ModelRegistry, language: Optional[str]) -> Optional[str]:
+    """The language a reply will be put in before it's spoken (None: said in English)."""
+    try:
+        return target_of(registry, voice_for(session, registry, language), language)
+    except UnknownVoiceError:
+        return None
+
+
 def speech_url(session: Session, registry: ModelRegistry, text: Optional[str],
-               language: Optional[str] = None) -> Optional[str]:
+               language: Optional[str] = None, spoken: Optional[str] = None) -> Optional[str]:
     """Where an answer's reply can be heard (started now, when SARA_SPEAK_AHEAD is on), in the
-    language it was asked in when there's a voice for it (spoken Hindi: the Hindi voice)."""
+    language it was asked in when there's a voice for it (spoken Hindi: the Hindi voice).
+    `spoken`: the reply already in that language (app.persona), said as it is."""
     if not text:
         return None
     try:
@@ -120,6 +129,8 @@ def speech_url(session: Session, registry: ModelRegistry, text: Optional[str],
         target = target_of(registry, voice_id, language)
     except UnknownVoiceError:
         return None
+    if spoken and target:
+        text, target = spoken, None
     key = get_speaker().prepare(registry, voice_id, text, ahead=get_settings().speak_ahead, target=target,
                                 model_id=choices.chosen(session, choices.COMMAND_MODEL))
     return f"/speech/{key}" if key else None
