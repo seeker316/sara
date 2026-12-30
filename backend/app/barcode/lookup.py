@@ -9,6 +9,7 @@ SARA_BARCODE_SOURCES. Built in: Open Food Facts (food) and Open Beauty Facts (to
 shampoo, soap...), both free and open, with partial coverage of Indian products.
 """
 
+import json
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -43,6 +44,8 @@ class ProductFacts(BaseModel):
     quantity_text: Optional[str] = None
     package_size: Optional[float] = None
     base_unit: Optional[BaseUnit] = None
+    # What the labels say: {"vegetarian": "yes", "contains peanuts": "yes", "low sugar": "no"}
+    traits: dict[str, str] = {}
 
 
 class BarcodeInfo(ProductFacts):
@@ -128,7 +131,8 @@ class OpenFoodFactsSource(BarcodeSource):
     """Open Food Facts API v2. The same API serves Open Beauty Facts at another address."""
 
     FIELDS = ("product_name,product_name_en,generic_name,brands,quantity,"
-              "product_quantity,product_quantity_unit,categories_tags")
+              "product_quantity,product_quantity_unit,categories_tags,"
+              "labels_tags,allergens_tags,traces_tags,ingredients_analysis_tags,nutriments")
 
     def __init__(self, name: str = "openfoodfacts", base_url: str = "https://world.openfoodfacts.org",
                  http_client: Optional[httpx.Client] = None, timeout: float = 8.0):
@@ -163,7 +167,46 @@ class OpenFoodFactsSource(BarcodeSource):
             name=name.strip() if name else None, brand=brand,
             category=map_category(product.get("categories_tags") or []),
             quantity_text=product.get("quantity") or None, package_size=size, base_unit=unit,
+            traits=label_traits(product),
         )
+
+
+# Open Food Facts allergen tags -> what SARA calls the ingredient ("contains peanuts").
+_ALLERGENS = {"peanuts": "peanuts", "nuts": "nuts", "milk": "milk", "gluten": "gluten", "eggs": "egg",
+              "soybeans": "soy", "sesame-seeds": "sesame", "fish": "fish", "crustaceans": "shellfish",
+              "molluscs": "shellfish", "mustard": "mustard", "celery": "celery", "lupin": "lupin",
+              "sulphur-dioxide-and-sulphites": "sulphites"}
+
+
+def _tags(product: dict[str, Any], field: str) -> set[str]:
+    return {str(t).split(":", 1)[-1].lower() for t in product.get(field) or [] if isinstance(t, str)}
+
+
+def label_traits(product: dict[str, Any]) -> dict[str, str]:
+    """What an Open Food Facts entry says for sure. Only what is stated: a missing allergen is
+    not taken to mean "doesn't contain it" (entries are often incomplete)."""
+    traits: dict[str, str] = {}
+    labels = _tags(product, "labels_tags")
+    analysis = _tags(product, "ingredients_analysis_tags")
+    if "vegan" in labels or "vegan" in analysis:
+        traits["vegan"] = traits["vegetarian"] = "yes"
+    elif "non-vegan" in analysis:
+        traits["vegan"] = "no"
+    if "vegetarian" in labels or "vegetarian" in analysis:
+        traits["vegetarian"] = "yes"
+    elif "non-vegetarian" in analysis or "non-vegetarian" in labels:
+        traits["vegetarian"] = traits["vegan"] = "no"
+    if labels & {"organic", "eu-organic", "india-organic", "usda-organic", "jaivik-bharat"}:
+        traits["organic"] = "yes"
+    if labels & {"no-added-sugar", "sugar-free", "low-sugar", "without-added-sugar"}:
+        traits["low sugar"] = "yes"
+    for tag in _tags(product, "allergens_tags") | _tags(product, "traces_tags"):
+        if tag in _ALLERGENS:
+            traits[f"contains {_ALLERGENS[tag]}"] = "yes"  # traces too: "may contain" counts for allergies
+    sugars = (product.get("nutriments") or {}).get("sugars_100g")
+    if isinstance(sugars, (int, float)) and "low sugar" not in traits:
+        traits["low sugar"] = "yes" if sugars <= 5 else "no"
+    return traits
 
 
 SOURCE_FACTORIES = {
@@ -207,6 +250,7 @@ def _from_cache(row: BarcodeLookup) -> BarcodeInfo:
         code=row.code, found=row.found, source=row.source if row.found else None, name=row.name,
         brand=row.brand, category=row.category, quantity_text=row.quantity_text,
         package_size=row.package_size, base_unit=row.base_unit,
+        traits=json.loads(row.traits) if row.traits else {},
     )
 
 
@@ -235,7 +279,9 @@ def lookup_barcode(session: Session, code: str, sources: list[BarcodeSource]) ->
             errors.append(str(exc))
             continue
         if facts is not None:
-            row = BarcodeLookup(code=canonical, found=True, source=source.name, **facts.model_dump())
+            row = BarcodeLookup(code=canonical, found=True, source=source.name,
+                                **facts.model_dump(exclude={"traits"}),
+                                traits=json.dumps(facts.traits) if facts.traits else None)
             break
     else:
         if errors:  # at least one source couldn't answer: don't remember "not found"

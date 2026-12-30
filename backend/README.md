@@ -27,11 +27,11 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Stock | `GET /inventory`, `GET /inventory/expiring`, `POST /inventory/products/{id}/use`, `/inventory/lots/...` |
 | Prediction | `GET /predictions`, `GET /alerts`, `GET/PUT /routines`, `DELETE /routines/{id}` |
 | Lists | `GET/POST /shopping`, `POST /shopping/{id}/done` |
-| Buying | `POST /shops/plan` (cheapest way to buy the list), `GET /shops`, `PUT /shops/{id}` (on/off), `GET /shops/{id}/search`, `POST /shops/{id}/bill`, `PUT /shops/{id}/choices` |
-| Likes | `GET/POST /preferences`, `DELETE /preferences/{id}`; `GET /reviews`, `POST /reviews/lookup` |
+| Buying | `POST /shops/plan` (cheapest way to buy the list), `GET /shops/plan/last` (why each pick), `GET /shops`, `PUT /shops/{id}` (on/off), `GET /shops/{id}/search`, `POST /shops/{id}/bill`, `PUT /shops/{id}/choices` |
+| Tastes | `GET/POST /preferences` (`?include_learned=true`), `DELETE /preferences/{id}`, `/preferences/rules`, `/preferences/qualities`, `/preferences/styles`, `GET /preferences/questions`, `GET /preferences/summary`; `GET /reviews`, `POST /reviews/lookup` |
 | Catalog | `/products`, `GET /barcodes/{code}`, `POST /barcodes/scan`, `/people`, `/stores` |
 | Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
-| AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models) |
+| AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models), `GET /ai/usage?days=7` (calls, tokens, cost) |
 
 With `SARA_API_TOKEN` set, every endpoint except `/health` needs the header `X-Sara-Token`.
 Confirmed drafts also go to the training archive (`data/dataset/`); export it with
@@ -185,9 +185,9 @@ shopping list over the apps and shops where it costs least, and says why. It com
   store without rules, the charges on your past bills. Moving an item can make delivery free,
   so the split is chosen with the fees in.
 - **A trip outside** only when it saves at least `outside_min_saving` (₹50) in total.
-- **Likes and dislikes** (`/preferences`, or by voice: "I don't like Harvest Gold bread", "Raj
-  loves Amul butter"): something a person it's for dislikes is never picked; something liked
-  wins over a slightly cheaper one. Another brand than usual counts 5% dearer.
+- **Tastes** (see "Preferences" below): diet rules and hates leave a product out; likes,
+  dislikes, wanted qualities and the category's budget style weigh it; another brand than usual
+  counts 5% dearer.
 - **Public ratings**: Instamart's star ratings (also used for the same product on Zepto), and
   reviews looked up on the web by Gemini with Google Search (`POST /reviews/lookup`, or the plan's
   `look_up_reviews`; each answer is kept for 90 days). Products rated below 3.5 stars by 20 or
@@ -212,6 +212,35 @@ The sign-in is saved in `data/shops/<id>.json` (mode 600; in Docker mount a fold
 manifest says third-party app development "is not permitted at this time", so ask
 builders@swiggy.in before switching it on. See [docs/shopping-apps.md](../docs/shopping-apps.md)
 for the screens.
+
+## Preferences
+
+What the household likes, worked into every choice SARA makes (`app/prefs/`; for the HMI:
+`docs/preferences.md`).
+
+- **Said** (voice or `/preferences`): likes and dislikes of a product, brand or category, by one
+  person or everyone ("I don't like Harvest Gold", "Raj loves Amul butter", "the new toothpaste is
+  better than the old one"). Old opinions count less (half their weight is lost after
+  `SARA_PREFERENCE_HALF_LIFE_DAYS`, 365, never more); saying it again refreshes it.
+- **Diet rules and allergies** (`/preferences/rules`, "Raj is vegetarian", "I'm allergic to
+  peanuts"): a product that breaks one is never picked. For an allergy (`strict`), one that can't
+  be confirmed safe is picked only when no safe one can be had, with "check the label". Products
+  are checked from Open Food Facts labels, then the name, then a model (`SARA_TRAIT_MODEL`, else
+  the command model; at most `look_up_traits` products per plan, answers kept 180 days).
+- **Qualities** ("low sugar biscuits", "prefer organic") and **how to spend** per category
+  ("cheapest detergent, best coffee": cheapest, balanced or best).
+- **Learned** (never blocks, fades away over `SARA_LEARNED_HALF_LIFE_DAYS`, 120): a brand bought
+  again and again is liked a little; one tried once and then replaced is "not keen"; swapping
+  the planner's pick (`PUT /shops/{id}/choices`) counts too. "A is better than B" makes B count
+  less.
+- **Everyone at home**: for shared things the opinions add up, so the choice that suits
+  everyone best wins; only a hate (or a diet rule) leaves it out. For something on the list
+  for one person, their dislike leaves it out.
+- **"How did you like it?"**: when the first pack of something tried instead of another brand is
+  finished, SARA asks once (by voice, or a card from `GET /preferences/questions`).
+- **Where it's used**: the shopping plan (and "why Britannia?", "why not Amul?"), run-out alerts
+  (`suggestion`: a better-liked or cheaper alternative), "what do I like?", and
+  `GET /preferences/summary` (short lines for prompts, kept within `max_chars`).
 
 ## Try grocery photos from the terminal
 

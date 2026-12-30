@@ -16,11 +16,11 @@ from sqlmodel import Session, col, select
 from app.ai.base import Provider
 from app.ai.extract import ModelCall, prompt_template, run_structured
 from app.ai.schema import CATEGORIES
-from app.db.models import Person, Product, ShoppingItem
+from app.db.models import Person, Product, ShoppingItem, StockLot
 from app.inventory.service import inventory_summary, shopping_label, stock_by_owner
 from app.inventory.units import format_quantity
 
-MAX_OTHER_PRODUCTS = 150  # known products not in stock that the model is shown, newest first
+MAX_OTHER_PRODUCTS = 60  # known products not in stock that the model is shown, most recently bought first
 
 
 class ActionKind(str, Enum):
@@ -44,6 +44,12 @@ class ActionKind(str, Enum):
     set_model = "set_model"
     plan_shopping = "plan_shopping"
     like = "like"
+    set_diet = "set_diet"
+    want_quality = "want_quality"
+    set_budget = "set_budget"
+    forget_pref = "forget_pref"
+    ask_prefs = "ask_prefs"
+    ask_why = "ask_why"
     set_app = "set_app"
     undo = "undo"
     confirm = "confirm"
@@ -69,7 +75,10 @@ class Action(BaseModel):
     # add_stock: true = just theirs ("for me" and yes, it is mine), false = for everyone
     use_for: Optional[str] = None  # set_model: commands, listening or photos
     liking: Optional[int] = None  # like: -2 hate, -1 don't like, 1 like, 2 love
-    enabled: Optional[bool] = None  # set_app: true use it, false stop using it
+    enabled: Optional[bool] = None  # set_app: true use it, false stop using it; set_diet, want_quality: false removes
+    strict: Optional[bool] = None  # set_diet: an allergy (never risk it)
+    style: Optional[str] = None  # set_budget: cheapest, balanced or best
+    better_than: Optional[str] = None  # like: what it is better than ("the old one", "Pepsodent")
 
     @field_validator("liking")
     @classmethod
@@ -88,7 +97,13 @@ class Action(BaseModel):
         value = (value or "").strip().lower()
         return value if value in ("commands", "listening", "photos") else None
 
-    @field_validator("name", "brand", "unit", "pack_unit", "note", "person")
+    @field_validator("style")
+    @classmethod
+    def _known_style(cls, value: Optional[str]) -> Optional[str]:
+        value = (value or "").strip().lower()
+        return value if value in ("cheapest", "balanced", "best") else None
+
+    @field_validator("name", "brand", "unit", "pack_unit", "note", "person", "better_than")
     @classmethod
     def _clean(cls, value: Optional[str]) -> Optional[str]:
         value = " ".join((value or "").split())
@@ -126,9 +141,13 @@ ACTIONS_SCHEMA: dict = {
             "use_for": _nullable("string"),
             "liking": _nullable("integer"),
             "enabled": _nullable("boolean"),
+            "strict": _nullable("boolean"),
+            "style": _nullable("string"),
+            "better_than": _nullable("string"),
         },
         "required": ["kind", "product_id", "name", "brand", "amount", "unit", "fraction", "pack_size", "pack_unit",
-                     "category", "note", "person", "period_days", "personal", "use_for", "liking", "enabled"],
+                     "category", "note", "person", "period_days", "personal", "use_for", "liking", "enabled",
+                     "strict", "style", "better_than"],
         "additionalProperties": False,
     }},
     "language": _nullable("string")},
@@ -164,7 +183,15 @@ def describe_household(session: Session) -> dict[str, str]:
              + (_owners(line.product, by_owner.get(line.product.id, {}), names) if line.product.personal else "")
              for line in lines]
     others = []
-    for product in session.exec(select(Product).order_by(col(Product.id).desc())).all():
+    last_bought: dict[int, object] = {}
+    for product_id, bought in session.exec(select(StockLot.product_id, StockLot.purchased_at)).all():
+        last_bought[product_id] = max(last_bought.get(product_id, bought), bought)
+    listed = {e.product_id for e in session.exec(select(ShoppingItem).where(col(ShoppingItem.done_at).is_(None))).all()}
+    products = session.exec(select(Product).order_by(col(Product.id).desc())).all()
+    # on the shopping list first, then the most recently bought, then the newest
+    products = sorted(products, key=lambda p: (p.id not in listed, -(last_bought[p.id].timestamp()
+                                                                     if p.id in last_bought else 0), -p.id))
+    for product in products:
         if product.id in in_stock:
             continue
         others.append(f"{product.id}: {display_name(product)}, {product.base_unit.value}{_pack(product)}"
@@ -181,10 +208,11 @@ def describe_household(session: Session) -> dict[str, str]:
 def build_command_prompt(text: str, english: Optional[str], household: dict[str, str],
                          today: Optional[date] = None, waiting: Optional[str] = None,
                          speaker: Optional[str] = None, earlier: Optional[tuple[str, str]] = None,
-                         switchable: str = "(none)") -> str:
+                         switchable: str = "(none)", asked: Optional[str] = None) -> str:
     """`waiting`: the question SARA asked and is waiting on ("Add 2 L of Milk? Say yes or no.").
     `earlier`: a request that SARA had to ask back about, and its question ("bought soap",
-    "Whose Dove Soap is it?"), so "Raj's" can finish it."""
+    "Whose Dove Soap is it?"), so "Raj's" can finish it. `asked`: a product SARA just asked
+    "How did you like it?" about."""
     english_line = f'\nIn English: "{english}"' if english and english != text else ""
     waiting_line = (f'\nSARA just asked: "{waiting}" If what was said answers that, use confirm (yes) or '
                     "cancel (no); if it is a new request instead, ignore the question.\n" if waiting else "")
@@ -192,6 +220,10 @@ def build_command_prompt(text: str, english: Optional[str], household: dict[str,
         waiting_line = (f'\nJust before, someone said "{earlier[0]}" and SARA asked back: "{earlier[1]}" If what '
                         "is said now answers that question, give the actions for that earlier request, completed "
                         "with this answer. If it is a new request instead, ignore the earlier one.\n")
+    if asked and not waiting and not earlier:
+        waiting_line = (f'\nSARA just asked: "How did you like the new {asked}?" If what is said now answers that, '
+                        f"use like for {asked} (liking from how they found it, note: what they said about it, "
+                        "short). If it is a new request instead, ignore the question.\n")
     return prompt_template("command.md").format(
         today=(today or date.today()).strftime("%A %d %B %Y"), text=text, english=english_line,
         waiting=waiting_line, categories=", ".join(CATEGORIES), speaker=speaker or "not known", switchable=switchable,
@@ -200,10 +232,11 @@ def build_command_prompt(text: str, english: Optional[str], household: dict[str,
 
 def understand(provider: Provider, session: Session, text: str, english: Optional[str] = None,
                waiting: Optional[str] = None, speaker: Optional[str] = None,
-               earlier: Optional[tuple[str, str]] = None, switchable: str = "(none)") -> tuple[Understood, ModelCall]:
+               earlier: Optional[tuple[str, str]] = None, switchable: str = "(none)",
+               asked: Optional[str] = None) -> tuple[Understood, ModelCall]:
     """The actions a command asks for, and its language (text only, no audio). `switchable`: the
     voices and models that can be chosen, as text for the prompt."""
     prompt = build_command_prompt(text, english, describe_household(session), waiting=waiting, speaker=speaker,
-                                  earlier=earlier, switchable=switchable)
+                                  earlier=earlier, switchable=switchable, asked=asked)
     result, call = run_structured(provider, [], prompt, ACTIONS_SCHEMA, Understood)
     return result, call

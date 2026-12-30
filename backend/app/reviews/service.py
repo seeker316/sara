@@ -17,6 +17,7 @@ from sqlmodel import Session, col, select
 
 from app.ai.base import Provider, ProviderError
 from app.ai.extract import InvalidOutputError, parse_result, prompt_template
+from app.ai.usage import note
 from app.db.models import ProductReview, as_utc, utcnow
 from app.shops.base import Offer
 
@@ -100,6 +101,7 @@ def look_up(session: Session, provider: Provider, brand: Optional[str], name: st
     prompt = prompt_template("reviews.md").replace("{product}", product).replace(
         "{schema}", json.dumps(SCHEMA, separators=(",", ":")))
     raw, pages = provider.generate_with_search(prompt, SCHEMA)
+    note(session, "reviews", provider.spec.id, raw.usage, provider.spec.cost(raw.usage))
     try:
         answer = parse_result(raw.text, ReviewAnswer) if raw.ok else ReviewAnswer(summary="No answer")
     except InvalidOutputError:

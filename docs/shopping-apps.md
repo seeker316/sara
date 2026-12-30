@@ -11,15 +11,16 @@ SARA can now say where to buy the shopping list most cheaply. It can split the l
 | Shopping apps | Today's prices from the apps that are switched on. Only official connections are used: Zepto and Swiggy Instamart. | Yes |
 | History | Your own bills, typed purchases and noted prices, at any store, with newer prices counting more. Delivery apps without a connection (Blinkit, BigBasket) and shops ("outside") come from here. | Estimate |
 | Fees | Delivery (and the amount from which it is free), packaging, handling and small-cart fees. They come from `shops.yaml`, are corrected by each bill an app shows, and fall back to the charges on your past bills. | Estimate until a bill is checked |
-| Likes | `/preferences`, per person or for everyone. | |
+| Tastes | Likes, diet rules, qualities and budget styles, said or learned. See `docs/preferences.md`. | |
 | Ratings | Instamart's stars, and reviews found on the web. | |
 
 How SARA chooses:
 
 - **Fees decide the split.** It may keep an item on one app so that order reaches free delivery, even when another app sells that item cheaper.
 - **A trip outside is suggested only if it saves at least ₹50** (`outside_min_saving` in `shops.yaml`).
-- **Likes and dislikes:**
-  - Something disliked by the person it's for (or by anyone, for shared things) is never picked.
+- **Tastes** (details in `docs/preferences.md`):
+  - Something that breaks a diet rule, or that someone it's for hates, is never picked.
+  - For something on the list for one person, their dislike leaves it out. For shared things, a mild dislike only counts against it.
   - Something liked wins over a slightly cheaper alternative.
   - A brand you don't usually buy counts 5% dearer.
 - **Poor ratings exclude a product:** below 3.5 stars from 20 or more people.
@@ -158,6 +159,8 @@ The `POST /preferences` body:
 By voice: "I don't like Harvest Gold bread", "Raj loves Amul butter". Voice changes can be undone with "undo".
 
 Deleting a person deletes their likes too (`preferences_removed` in the delete answer).
+
+Diet rules, qualities, budget styles, "how did you like it?" cards, "why this?" and the summary are described in `docs/preferences.md`.
 
 ### 6. Reviews
 

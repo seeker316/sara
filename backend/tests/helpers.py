@@ -113,6 +113,8 @@ class ScriptedProvider(Provider):
         self.command = {"actions": []}  # a dict, or a string sent as it is (e.g. broken JSON)
         self.said_in = {"spoken": "हिंदी में जवाब"}  # a reply put in another language (or a broken string)
         self.said_in_prompts = []
+        self.traits = {}  # trait -> yes/no/unknown, the answer to every trait check
+        self.trait_prompts = []
         self.prompts = []
         self.images = []
         self.media = []
@@ -122,6 +124,11 @@ class ScriptedProvider(Provider):
             self.said_in_prompts.append(prompt)
             text = self.said_in if isinstance(self.said_in, str) else json.dumps(self.said_in)
             return RawResponse(text, Usage(100, 50), "STOP")
+        if "taste checker of SARA" in prompt:  # checking a product for diet rules and qualities: kept apart
+            self.trait_prompts.append(prompt)
+            asked = [line[2:].strip() for line in prompt.splitlines() if line.startswith("- ")]
+            answer = {"traits": [{"trait": t, "value": self.traits.get(t, "unknown")} for t in asked]}
+            return RawResponse(json.dumps(answer), Usage(300, 40), "STOP")
         self.prompts.append(prompt)
         self.images.append(len(images))
         self.media.append([i.mime_type for i in images])

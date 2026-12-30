@@ -99,6 +99,7 @@ class BarcodeLookup(SQLModel, table=True):
     quantity_text: Optional[str] = None  # as the database gives it, e.g. "250 g"
     package_size: Optional[float] = None  # in base units
     base_unit: Optional[BaseUnit] = None
+    traits: Optional[str] = None  # JSON {"vegetarian": "yes", "contains peanuts": "yes"} from labels
     fetched_at: datetime = Field(default_factory=utcnow)
 
 
@@ -356,8 +357,85 @@ class Preference(SQLModel, table=True):
     liking: int  # -2 hate, -1 don't like, 1 like, 2 love
     note: Optional[str] = None  # "too sweet", "better than the old one"
     replaces_product_id: Optional[int] = Field(default=None, foreign_key="product.id")  # "new one is better"
-    source: str = "manual"  # manual, voice
+    replaces_brand: Optional[str] = None  # "Amul is better than Mother Dairy"
+    source: str = "manual"  # manual, voice, asked (answered "how was it?")
     created_at: datetime = Field(default_factory=utcnow)
+
+
+class DietRule(SQLModel, table=True):
+    """What someone (or, person empty, the whole home) never eats: vegetarian, vegan, eggless,
+    jain, or avoid:<ingredient> ("avoid:peanuts"). Strict (an allergy): a product that might break
+    it is left out when a safe one can be had."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    rule: str
+    strict: bool = False
+    note: Optional[str] = None
+    source: str = "manual"
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class QualityWant(SQLModel, table=True):
+    """A quality someone looks for (want 1) or avoids (want -1): "low sugar", "organic", "full
+    cream". About one category, or anything (category empty)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    category: Optional[str] = None
+    quality: str  # lower case
+    want: int = 1
+    source: str = "manual"
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class CategoryStyle(SQLModel, table=True):
+    """How to spend on a category: cheapest, balanced (the default) or best."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    category: str
+    style: str
+    source: str = "manual"
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class ProductTrait(SQLModel, table=True):
+    """Does a product have a trait ("vegetarian", "contains peanuts", "low sugar")? yes, no or
+    unknown, and who said so (openfoodfacts, name, a model). Kept, so each is checked rarely."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    key: str = Field(index=True)  # normalized "brand name" (app.reviews.service.review_key)
+    trait: str = Field(index=True)
+    value: str  # yes, no, unknown
+    source: str
+    checked_at: datetime = Field(default_factory=utcnow)
+
+
+class TasteSignal(SQLModel, table=True):
+    """A hint of what someone likes, from what they did rather than said: they swapped the
+    planner's pick for another (the new one up, the old one down). Learned, so it never blocks."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    product_id: Optional[int] = Field(default=None, foreign_key="product.id")
+    brand: Optional[str] = None
+    category: Optional[str] = None
+    delta: float
+    source: str  # choice
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class TasteQuestion(SQLModel, table=True):
+    """"How did you like the new Colgate?": asked once, when the first pack of a product is
+    finished. Answered by voice or on the screen; the answer becomes a Preference."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    product_id: int = Field(foreign_key="product.id", index=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id")
+    asked_at: datetime = Field(default_factory=utcnow, index=True)
+    answered_at: Optional[datetime] = None
+    preference_id: Optional[int] = Field(default=None, foreign_key="preference.id")
 
 
 class ShopChoice(SQLModel, table=True):
@@ -410,3 +488,17 @@ class ProductReview(SQLModel, table=True):
     sources: Optional[str] = None  # JSON list of web addresses the summary came from
     model_id: Optional[str] = None
     fetched_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class AiUsage(SQLModel, table=True):
+    """One model call and what it cost, for GET /ai/usage (photos and bills are counted on their
+    Draft instead)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    purpose: str = Field(index=True)  # command, speech, traits, reviews
+    model_id: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: Optional[float] = None
+    latency_ms: Optional[int] = None
+    created_at: datetime = Field(default_factory=utcnow, index=True)

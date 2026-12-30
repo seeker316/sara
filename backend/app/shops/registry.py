@@ -41,6 +41,21 @@ class AppSpec(BaseModel):
     fees: FeeRules = FeeRules()
 
 
+class StyleConfig(BaseModel):
+    like_value: float = 0.05  # a liked product counts this much cheaper per point of liking
+    markup_scale: float = 1.0  # times unfamiliar_markup, for another brand than usual
+    quality_bonus: float = 0.04  # has a quality someone wants
+    rating_bonus: float = 0.0  # rated well (4.2+ by min_ratings people): counts this much cheaper
+
+
+DEFAULT_STYLES = {
+    "cheapest": StyleConfig(like_value=0.02, markup_scale=0.5, quality_bonus=0.02),
+    "balanced": StyleConfig(),
+    "best": StyleConfig(like_value=0.10, markup_scale=2.0, quality_bonus=0.06, rating_bonus=0.03),
+}
+STYLES = tuple(DEFAULT_STYLES)
+
+
 class PlannerConfig(BaseModel):
     # A trip to a shop or market is suggested only when it saves at least this much in total.
     outside_min_saving: float = 50
@@ -52,6 +67,15 @@ class PlannerConfig(BaseModel):
     # Products rated below this (stars out of 5, with at least min_ratings ratings) are left out.
     min_rating: float = 3.5
     min_ratings: int = 20
+    # Each point of dislike (-1 don't like) makes a product count this much dearer (0.3 = 30%);
+    # a hate blocks it. A like makes it count cheaper by the budget style's like_value per point.
+    dislike_value: float = 0.3
+    # How to spend, per category ("cheapest detergent, best coffee"; default balanced).
+    styles: dict[str, StyleConfig] = {}
+
+    def style(self, name: Optional[str]) -> StyleConfig:
+        name = name or "balanced"
+        return self.styles.get(name) or DEFAULT_STYLES.get(name) or DEFAULT_STYLES["balanced"]
 
 
 class ShopsConfig(BaseModel):

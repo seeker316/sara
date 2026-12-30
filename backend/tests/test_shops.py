@@ -302,7 +302,7 @@ def test_liked_beats_slightly_cheaper(api):
     api.post("/preferences", json={"product_id": bread, "liking": 2})
     item = plan(api)["groups"][0]["items"][0]
     assert item["name"] == "Britannia Brown Bread"
-    assert item["notes"] == ["Everyone loves Britannia Brown Bread"]
+    assert item["notes"] == ["Everyone loves Britannia Brown Bread", "₹3 more than Modern Brown Bread on Zepto"]
 
 
 def test_amounts_from_the_list(api):

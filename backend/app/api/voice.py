@@ -28,6 +28,7 @@ from sqlmodel import Session, col, select
 
 from app.ai.base import ProviderError
 from app.ai.extract import ExtractionFailedError
+from app.ai.usage import note_call
 from app import choices
 from app.ai.registry import ModelRegistry, get_registry
 from app.shops.registry import ShopRegistry, get_shop_registry
@@ -36,7 +37,8 @@ from app.api.speech import speech_url
 from app.commands.act import (CANCELLED, DONE, EXPIRED, PENDING, Outcome, cancel_command, carry_out,
                               confirm_command, pending_command, recent_question, stops, undo_last, yes_or_no)
 from app.commands.understand import ActionKind
-from app.commands.understand import understand
+from app.commands.understand import display_name, understand
+from app.prefs.service import open_question
 from app.config import get_settings
 from app.db.models import Person, Product, Store, VoiceCommand
 from app.db.session import get_session
@@ -175,14 +177,20 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
                 return said_in(cancel_command(session, waiting), language), 0
             return said_in(confirm_command(session, waiting, registry=registry, answer=answer, shops=shops), language), 0
     earlier = None if waiting else recent_question(session, settings.voice_confirm_seconds)
+    asked = None
+    if waiting is None and earlier is None:  # "How did you like the new Colgate?" just now
+        question = open_question(session, settings.voice_confirm_seconds, person.id if person else None)
+        product = session.get(Product, question.product_id) if question else None
+        asked = display_name(product) if product else None
     try:
         understood, call = understand(registry.provider(choices.chosen(session, choices.COMMAND_MODEL)), session,
                                       text, english, switchable=_switchable(session, registry, shops),
                                       waiting=waiting.reply if waiting else None,
-                                      speaker=person.name if person else None, earlier=earlier)
+                                      speaker=person.name if person else None, earlier=earlier, asked=asked)
     except (ProviderError, ExtractionFailedError) as exc:
         log.warning("command not understood: %s", exc)
         return None, 0
+    note_call(session, "command", call)  # saved with the command
     actions, language = understood.actions, language or understood.language
     kinds = {a.kind for a in actions}
     if waiting is not None:
@@ -238,6 +246,8 @@ async def voice(
     def run():
         heard = transcribe(registry.provider(listening), audio, words,
                            settings.voice_max_seconds)
+        note_call(session, "speech", heard.call)
+        session.commit()
         if not heard.text or not act:
             return heard, None, 0
         outcome, latency = act_on(session, registry, heard.text, heard.english, "voice", who, heard.language,

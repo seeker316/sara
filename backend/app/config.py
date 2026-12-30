@@ -82,6 +82,17 @@ class Settings(BaseSettings):
     review_model: Optional[str] = None
     review_max_age_days: int = 90
 
+    # Preferences. What someone said counts less as it gets old (half of its weight is lost
+    # after this many days, never more); what SARA learned on its own fades away fully.
+    preference_half_life_days: float = 365
+    learned_half_life_days: float = 120
+    # Ask "How did you like it?" when the first pack of a new product is finished.
+    ask_after_trying: bool = True
+    # Checking a product for a diet rule or a quality ("vegetarian", "low sugar") when its labels
+    # and name don't tell: this model (empty = the command model); answers are kept this long.
+    trait_model: Optional[str] = None
+    trait_max_age_days: int = 180
+
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data
     #   database/context.db  compact context for prompts (built in a later step)

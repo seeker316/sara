@@ -21,7 +21,10 @@ from app.prices.sources import PriceSource, get_price_sources
 from app.shops import fees as fee_rules
 from app.shops.base import Bill, Offer, Pick, ShopError, SignInNeeded
 from app.shops.match import find_offer, remember_choice, search
-from app.shops.plan import Plan, plan_shopping
+from app.commands.understand import display_name
+from app.prefs.learn import record_swap
+from app.prefs.traits import trait_provider
+from app.shops.plan import LastPlan, Plan, last_plan, plan_shopping
 from app.shops.registry import FeeRules, ShopRegistry, UnknownAppError, get_shop_registry
 
 router = APIRouter(prefix="/shops", tags=["shops"])
@@ -48,6 +51,9 @@ class PlanRequest(BaseModel):
     refresh: bool = Field(False, description="Ask the apps again instead of reusing prices from the last 30 min")
     look_up_reviews: int = Field(0, ge=0, le=5, description="Look up public reviews of at most this many "
                                  "unfamiliar products on the web (a model call each; answers are kept)")
+    look_up_traits: int = Field(5, ge=0, le=10, description="When someone has a diet rule or wants a quality: "
+                                "ask a model about at most this many products whose labels and name don't "
+                                "tell (answers are kept)")
 
 
 class BillItem(BaseModel):
@@ -133,7 +139,19 @@ def make_plan(body: PlanRequest, session: Session = Depends(get_session),
     order's fees, the comparison with one place for everything, and a summary to say aloud."""
     provider = _review_provider(session, models) if body.look_up_reviews and get_settings().reviews_web else None
     return plan_shopping(session, registry, sources, entry_ids=body.entry_ids, refresh=body.refresh,
-                         provider=provider, look_up_reviews=body.look_up_reviews)
+                         provider=provider, look_up_reviews=body.look_up_reviews,
+                         trait_provider=trait_provider(session, models) if body.look_up_traits else None,
+                         look_up_traits=body.look_up_traits)
+
+
+@router.get("/plan/last", response_model=LastPlan)
+def get_last_plan(session: Session = Depends(get_session)):
+    """The last plan with why each product was picked, what else it could have been, and what
+    was left out and why (a diet rule, a dislike, poor ratings)."""
+    last = last_plan(session)
+    if last is None:
+        raise HTTPException(404, "No plan yet")
+    return last
 
 
 @router.post("/{app_id}/bill", response_model=BillRead)
@@ -172,6 +190,24 @@ def recent_bills(app_id: Optional[str] = None, limit: int = 10, session: Session
                      fees=json.loads(row.fees), lines=json.loads(row.lines)) for row in session.exec(query).all()]
 
 
+def _learn_from_swap(session: Session, place: str, product: Product, offer, person_id) -> None:
+    """Picking another product than the planner did teaches SARA a little about tastes."""
+    last = last_plan(session)
+    found = None
+    for item in (last.items if last else []):
+        if item.picked and item.picked.place == place and (item.picked.product_id == product.id or (
+                item.picked.substitute and item.label.split(" (")[0] in (product.name, display_name(product)))):
+            found = item
+            break
+    if found is None or found.offer_key == offer.key:
+        return
+    picked = found.picked
+    dropped = picked.brand or (product.brand if not picked.substitute else None)
+    chosen = offer.brand or (product.brand if offer.name.lower().startswith((product.brand or "~").lower()) else None)
+    record_swap(session, person_id=person_id, chosen_brand=chosen, dropped_brand=dropped,
+                category=product.category, product_id=product.id)
+
+
 @router.put("/{app_id}/choices", status_code=204)
 def choose_offer(app_id: str, body: ChoiceRequest, session: Session = Depends(get_session),
                  registry: ShopRegistry = Depends(get_shop_registry)):
@@ -184,4 +220,5 @@ def choose_offer(app_id: str, body: ChoiceRequest, session: Session = Depends(ge
         offer = find_offer(session, app, body.key)
     except ShopError as exc:
         raise HTTPException(404, str(exc)) from exc
+    _learn_from_swap(session, app.store_name, product, offer, body.person_id)
     remember_choice(session, app.id, product, offer, body.person_id)

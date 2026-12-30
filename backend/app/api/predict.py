@@ -13,6 +13,8 @@ from app.db.models import BaseUnit, Person, Product, Routine
 from app.db.session import get_session
 from app.inventory.units import convert_to, format_quantity
 from app.predict.service import Forecast, describe, forecast, needs_attention, rate_text, save_routine
+from app.prefs.score import load_tastes
+from app.prefs.suggest import suggestion
 from app.prices.compare import where_to_buy
 from app.prices.sources import PriceSource, get_price_sources
 
@@ -64,11 +66,16 @@ def get_alerts(person_id: Optional[int] = None, session: Session = Depends(get_s
     settings = get_settings()
     items = needs_attention(_for_person(forecast(session, default_lead_days=settings.alert_days), person_id))
     alerts = []
+    tastes = load_tastes(session) if items else None
     for item in items:
         best = where_to_buy(session, item.product, sources, half_life_days=settings.price_half_life_days,
                             max_age_days=settings.price_max_age_days)
+        instead = suggestion(session, tastes, item.owner_id if item.product.personal else None, item.product, best,
+                             sources, half_life_days=settings.price_half_life_days,
+                             max_age_days=settings.price_max_age_days)
         alerts.append(AlertRead(**forecast_read(item).model_dump(), where_to_buy=best.summary,
-                                cheapest_store=best.cheapest.store_name if best.cheapest else None))
+                                cheapest_store=best.cheapest.store_name if best.cheapest else None,
+                                suggestion=instead))
     return alerts
 
 

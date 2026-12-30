@@ -16,9 +16,11 @@ from app.api.schemas import (
     UseResultRead,
 )
 from app.db.models import Person, Product, StockLot, Store
+from app.config import get_settings
 from app.db.session import get_session
 from app.inventory import service
 from app.inventory.units import format_quantity
+from app.prefs.service import maybe_ask
 
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
@@ -159,4 +161,6 @@ def finish_stock(lot_id: int, body: FinishRequest, session: Session = Depends(ge
     lot, product = _get_lot(session, lot_id)
     _check_refs(session, body.person_id)
     lot = service.finish(session, lot, person_id=body.person_id, note=body.note)
+    if get_settings().ask_after_trying and maybe_ask(session, product, lot.owner_id or body.person_id):
+        session.commit()  # "how did you like it?" waits in GET /preferences/questions
     return lot_read(lot, product)

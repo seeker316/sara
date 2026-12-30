@@ -40,3 +40,10 @@ planner:
   unfamiliar_markup: 0.05   # another brand than usual counts 5% dearer, unless someone likes it
   min_rating: 3.5           # leave out products rated below this (stars) ...
   min_ratings: 20           # ... by at least this many people
+  dislike_value: 0.3        # each point of "don't like" counts 30% dearer (a hate leaves it out)
+  # How to spend, per category ("cheapest detergent, best coffee": by voice or PUT /preferences/styles).
+  # These are the defaults; change them here if you like.
+  # styles:
+  #   cheapest: {like_value: 0.02, markup_scale: 0.5, quality_bonus: 0.02}
+  #   balanced: {like_value: 0.05, markup_scale: 1.0, quality_bonus: 0.04}
+  #   best:     {like_value: 0.10, markup_scale: 2.0, quality_bonus: 0.06, rating_bonus: 0.03}

@@ -10,12 +10,18 @@ each order costs on top of the items (delivery, packaging, handling, small-cart 
 moved to an app can make delivery free). A trip outside is suggested only when it saves at least
 `outside_min_saving` in total.
 
-Choosing is not only price. A product someone it's for dislikes is never picked; a liked one
-wins over a slightly cheaper one; another brand than usual counts a little dearer
-(`unfamiliar_markup`), and one the public rates poorly (below `min_rating`) is left out.
+Choosing is not only price (app.prefs.score): a product that breaks someone's diet rule, or that
+someone it's for hates, is never picked; a liked one wins over a slightly cheaper one, a mildly
+disliked one counts dearer; another brand than usual counts a little dearer (`unfamiliar_markup`),
+and one the public rates poorly (below `min_rating`) is left out. With an allergy, a product
+that can't be confirmed safe is picked only when there is no safe one.
+
+The last plan is kept (`last_plan()`), with why each product was picked or left out, so
+"why Britannia?" and "why not Amul?" can be answered.
 """
 
 import itertools
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Optional
@@ -25,10 +31,11 @@ from sqlmodel import Session, col, select
 
 from app.ai.base import Provider, ProviderError
 from app.config import get_settings
-from app.db.models import BaseUnit, Person, Product, ShoppingItem, Store, StoreKind
+from app.db.models import BaseUnit, Person, Product, Setting, ShoppingItem, Store, StoreKind, utcnow
 from app.inventory.service import shopping_label
 from app.inventory.units import UnitError, format_money, format_unit_price, parse_quantity
-from app.prefs.service import Opinion, judge, relevant
+from app.prefs.score import Tastes, load_tastes, taste, weigh
+from app.prefs.traits import TraitChecker
 from app.prices.compare import where_to_buy
 from app.prices.sources import PriceSource
 from app.reviews.service import best_rating, keep_app_ratings, latest, look_up, review_key
@@ -66,6 +73,7 @@ class Choice(BaseModel):
     notes: list[str] = []
     offer: Optional[Offer] = None  # the app's product, for its bill
     weight: float = Field(1.0, exclude=True)  # how much dearer it counts when choosing (likes, ratings)
+    unsure: Optional[str] = Field(None, exclude=True)  # may break someone's allergy rule: why
 
     @property
     def effective(self) -> float:
@@ -112,6 +120,7 @@ class _Need:
     needed: Optional[float]
     unit: Optional[BaseUnit]
     options: list[Choice] = field(default_factory=list)
+    left_out: list[tuple[str, str, str]] = field(default_factory=list)  # (name, place, why)
 
 
 @dataclass
@@ -143,27 +152,9 @@ def _rated(session: Session, offer: Offer, max_age_days: int) -> tuple[Optional[
     return stars, count
 
 
-def _weigh(opinion: Opinion, substitute: bool, rating: Optional[float], count: Optional[int],
-           config: PlannerConfig) -> Optional[tuple[float, list[str]]]:
-    """How much dearer it counts, and why; None: don't pick it."""
-    if opinion.blocked:
-        return None
-    if rating is not None and (count or 0) >= config.min_ratings and rating < config.min_rating:
-        return None
-    weight, notes = 1.0, list(opinion.why)
-    if opinion.liking and opinion.liking > 0:
-        weight -= 0.05 * opinion.liking
-    elif opinion.liking and opinion.liking < 0:
-        weight += 0.1 * -opinion.liking  # a category someone isn't keen on
-    elif substitute:
-        weight += config.unfamiliar_markup
-    return weight, notes
-
-
 def _app_options(session: Session, need: _Need, place: _Place, offers: list[Offer], config: PlannerConfig,
-                 provider: Optional[Provider], budget: list[int]) -> list[Choice]:
+                 provider: Optional[Provider], budget: list[int], tastes: Tastes) -> list[Choice]:
     settings = get_settings()
-    people_prefs = relevant(session, need.entry.for_id)
     found = candidates(offers, need.product, need.entry.name, need.needed, need.unit,
                        choice_for(session, place.app_id, need.product))[:_CANDIDATES]
     if any(c.chosen_before for c in found):  # someone picked this app's product for ours
@@ -173,7 +164,7 @@ def _app_options(session: Session, need: _Need, place: _Place, offers: list[Offe
     for candidate in found:
         offer = candidate.offer
         substitute = not candidate.same_brand
-        opinion = judge(session, people_prefs, product=need.product if not substitute else None,
+        opinion = taste(tastes, need.entry.for_id, product=need.product if not substitute else None,
                         brand=offer.brand, name=offer.name,
                         category=need.product.category if need.product else None)
         rating, count = _rated(session, offer, settings.review_max_age_days)
@@ -185,17 +176,21 @@ def _app_options(session: Session, need: _Need, place: _Place, offers: list[Offe
                 rating, count = review.rating, review.rating_count
             except ProviderError as exc:
                 log.warning("review lookup failed: %s", exc)
-        weighed = _weigh(opinion, substitute, rating, count, config)
-        if weighed is None:
+        weighed = weigh(opinion, config, substitute=substitute, rating=rating, count=count)
+        if weighed.weight is None:
+            need.left_out.append((offer.name, place.name, weighed.left_out or "left out"))
             continue
-        weight, notes = weighed
+        weight, notes = weighed.weight, weighed.notes
         if not candidate.sure:
             weight += 0.02
             notes.append("pack size unclear")
         weight += 0.02 * min(candidate.extra_words, 5)
         if candidate.chosen_before:
             weight -= 0.01
-        options.append(_choice(need, place, candidate, substitute, rating, count, notes, weight))
+            notes.append("your pick on " + place.name)
+        choice = _choice(need, place, candidate, substitute, rating, count, notes, weight)
+        choice.unsure = opinion.unsure_rule if weighed.unsure else None
+        options.append(choice)
     return options
 
 
@@ -210,12 +205,12 @@ def _choice(need: _Need, place: _Place, candidate: Candidate, substitute: bool, 
 
 
 def _history_options(session: Session, need: _Need, places: dict[str, _Place], live_stores: set[str],
-                     sources: list[PriceSource], config: PlannerConfig, registry: ShopRegistry) -> list[Choice]:
+                     sources: list[PriceSource], config: PlannerConfig, registry: ShopRegistry,
+                     tastes: Tastes) -> list[Choice]:
     product = need.product
     if product is None:
         return []
     settings = get_settings()
-    prefs = relevant(session, need.entry.for_id)
     found = where_to_buy(session, product, sources, half_life_days=settings.price_half_life_days,
                          max_age_days=settings.price_max_age_days)
     amount = need.needed
@@ -229,13 +224,14 @@ def _history_options(session: Session, need: _Need, places: dict[str, _Place], l
     for item, store_id, store_name, unit_price, last_quantity, substitute in rows:
         if store_name in live_stores:
             continue  # today's price from the app wins over an old one
-        opinion = judge(session, prefs, product=item)
-        weighed = _weigh(opinion, False, None, None, config)  # bought before: not unfamiliar
-        if weighed is None:
+        opinion = taste(tastes, need.entry.for_id, product=item)
+        # bought before: only half as unfamiliar as an app's other brand
+        weighed = weigh(opinion, config, substitute=substitute, markup_share=0.5)
+        if weighed.weight is None:
+            need.left_out.append((f"{item.brand} {item.name}" if item.brand else item.name, store_name,
+                                  weighed.left_out or "left out"))
             continue
-        weight, notes = weighed
-        if substitute:
-            weight += config.unfamiliar_markup / 2
+        weight, notes = weighed.weight, weighed.notes
         quantity = amount or item.package_size or last_quantity
         if not quantity:
             continue
@@ -245,8 +241,18 @@ def _history_options(session: Session, need: _Need, places: dict[str, _Place], l
         options.append(Choice(entry_id=need.entry.id, label=need.label, place=place.name, kind=place.kind,
                               product_id=item.id, name=label, brand=item.brand, cost=round(unit_price * quantity, 2),
                               pack=None, unit_price=format_unit_price(unit_price, item.base_unit), estimate=True,
-                              substitute=substitute, notes=notes, weight=weight))
+                              substitute=substitute, notes=notes, weight=weight,
+                              unsure=opinion.unsure_rule if weighed.unsure else None))
     return options
+
+
+def _safe_first(need: _Need) -> None:
+    """With an allergy rule: a product that couldn't be confirmed safe only if there is no safe one."""
+    unsure = [o for o in need.options if o.unsure]
+    if unsure and len(unsure) < len(need.options):
+        for option in unsure:
+            need.left_out.append((option.name, option.place, option.unsure))
+        need.options = [o for o in need.options if not o.unsure]
 
 
 def _store_place(session: Session, registry: ShopRegistry, store_id: int) -> _Place:
@@ -357,9 +363,15 @@ def _covered(assignment) -> int:
 
 def plan_shopping(session: Session, registry: ShopRegistry, sources: list[PriceSource], *,
                   entry_ids: Optional[list[int]] = None, refresh: bool = False,
-                  provider: Optional[Provider] = None, look_up_reviews: int = 0) -> Plan:
+                  provider: Optional[Provider] = None, look_up_reviews: int = 0,
+                  trait_provider: Optional[Provider] = None, look_up_traits: int = 5) -> Plan:
+    """`provider` looks up public reviews (at most look_up_reviews); `trait_provider` checks
+    products against diet rules and wanted qualities when labels and names don't tell (at most
+    look_up_traits products)."""
     config = registry.planner
     settings = get_settings()
+    tastes = load_tastes(session, TraitChecker(session, trait_provider, look_up_traits if trait_provider else 0,
+                                               settings.trait_max_age_days))
     query = select(ShoppingItem).where(col(ShoppingItem.done_at).is_(None)).order_by(ShoppingItem.created_at)
     entries = [e for e in session.exec(query).all() if entry_ids is None or e.id in entry_ids]
     needs = []
@@ -398,9 +410,11 @@ def plan_shopping(session: Session, registry: ShopRegistry, sources: list[PriceS
     for place, queries, found in searched:
         for need in needs:
             need.options += _app_options(session, need, place, found.get(queries[need.entry.id], []), config,
-                                         provider, budget)
+                                         provider, budget, tastes)
     for need in needs:
-        need.options += _history_options(session, need, places, live_stores, sources, config, registry)
+        need.options += _history_options(session, need, places, live_stores, sources, config, registry, tastes)
+        _safe_first(need)
+    session.commit()  # trait answers found on the way are kept
 
     names = _search_space(needs, places)
     best = _solve(needs, places, names, config.max_places)
@@ -436,7 +450,78 @@ def plan_shopping(session: Session, registry: ShopRegistry, sources: list[PriceS
                 estimate=any(g.estimate for g in groups), missing=missing, alternatives=alternatives,
                 saving=saving, outside_saving=outside_saving, problems=problems, summary="")
     plan.summary = summarize(plan, chosen is not best, config)
+    _explain(needs, chosen, plan, places)
+    _keep(session, needs, chosen, plan)
     return plan
+
+
+# ---------- why ----------
+
+def _explain(needs: list[_Need], chosen: list[Optional[Choice]], plan: Plan, places: dict[str, _Place]) -> None:
+    """Add the price reasons to each pick: cheapest, or what it costs more and why that's fine."""
+    groups = {g.place: g for g in plan.groups}
+    for need, choice in zip(needs, chosen):
+        if choice is None or not need.options:
+            continue
+        cheapest = min(need.options, key=lambda o: o.cost)
+        if cheapest is choice or cheapest.cost >= choice.cost - 0.5:
+            choice.notes.append("cheapest option")
+            continue
+        more = format_money(choice.cost - cheapest.cost)
+        reason = f"{more} more than {cheapest.name} on {cheapest.place}" if cheapest.kind == APP else \
+            f"{more} more than {cheapest.name} from {cheapest.place}"
+        group = groups.get(choice.place)
+        if cheapest.place != choice.place and group is not None and group.kind != OUTSIDE:
+            rules = places[choice.place].rules
+            if rules.free_delivery_from and group.items_total >= rules.free_delivery_from:
+                reason += f", but it keeps the {choice.place} order above {format_money(rules.free_delivery_from)} " \
+                          "for free delivery"
+            else:
+                reason += f", but one order on {choice.place} saves another order's fees"
+        choice.notes.append(reason)
+        if choice.rating and choice.rating_count:
+            choice.notes.append(f"rated {choice.rating:.1f} by {choice.rating_count}")
+
+
+class WhyItem(BaseModel):
+    label: str
+    picked: Optional[Choice] = None
+    offer_key: Optional[str] = None  # the app's product picked
+    others: list[dict] = []  # {"name", "place", "cost"}: other ways it could be had
+    left_out: list[dict] = []  # {"name", "place", "why"}
+
+
+class LastPlan(BaseModel):
+    made_at: str
+    summary: str
+    items: list[WhyItem]
+
+
+_LAST_PLAN = "last_plan"
+
+
+def _keep(session: Session, needs: list[_Need], chosen: list[Optional[Choice]], plan: Plan) -> None:
+    items = []
+    for need, choice in zip(needs, chosen):
+        others = sorted((o for o in need.options if o is not choice), key=lambda o: o.cost)[:4]
+        items.append(WhyItem(label=need.label, picked=choice, offer_key=choice.offer.key if choice and choice.offer else None,
+                             others=[{"name": o.name, "place": o.place, "cost": o.cost} for o in others],
+                             left_out=[{"name": n, "place": p, "why": w} for n, p, w in need.left_out[:6]]))
+    last = LastPlan(made_at=utcnow().isoformat(), summary=plan.summary, items=items)
+    row = session.get(Setting, _LAST_PLAN) or Setting(key=_LAST_PLAN, value="")
+    row.value, row.updated_at = last.model_dump_json(exclude={"items": {"__all__": {"picked": {"offer"}}}}), utcnow()
+    session.add(row)
+    session.commit()
+
+
+def last_plan(session: Session) -> Optional[LastPlan]:
+    row = session.get(Setting, _LAST_PLAN)
+    if row is None or not row.value:
+        return None
+    try:
+        return LastPlan.model_validate(json.loads(row.value))
+    except ValueError:
+        return None
 
 
 # ---------- in words ----------
@@ -487,3 +572,37 @@ def summarize(plan: Plan, skipped_outside: bool, config: PlannerConfig) -> str:
     if plan.problems:
         text += " Couldn't check " + _names([p.split(':')[0] for p in plan.problems]) + "."
     return text
+
+
+def _matches(said: set[str], text: Optional[str]) -> bool:
+    from app.prefs.score import words
+    found = words(text)
+    return bool(said) and bool(found) and (said <= found or found <= said)
+
+
+def why(session: Session, about: str) -> str:
+    """Why the last plan picked something, or left it out ("why Britannia?", "why not Amul?")."""
+    from app.prefs.score import words
+    last = last_plan(session)
+    if last is None:
+        return "I haven't planned the shopping yet. Ask me for the cheapest way to buy the list."
+    said = words(about)
+    if not said and len(last.items) == 1:
+        said = words(last.items[0].label)
+    for item in last.items:
+        picked = item.picked
+        if picked is None:
+            continue
+        if _matches(said, picked.name) or _matches(said, item.label):
+            reasons = [n for n in picked.notes if n] or ["it was the best value"]
+            return f"I picked {picked.name} on {picked.place} for {format_money(picked.cost)}: {'; '.join(reasons)}."
+        for other in item.others:
+            if _matches(said, other["name"]):
+                reasons = [n for n in picked.notes if n] or ["it was better value"]
+                return (f"{other['name']} on {other['place']} was {format_money(other['cost'])}. I picked "
+                        f"{picked.name} for {format_money(picked.cost)} instead: {'; '.join(reasons)}.")
+    for item in last.items:
+        for out in item.left_out:
+            if _matches(said, out["name"]):
+                return f"I left out {out['name']} on {out['place']}: {out['why']}."
+    return f"{about.strip() or 'That'} wasn't in my last shopping plan."
