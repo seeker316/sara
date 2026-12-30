@@ -49,6 +49,8 @@ class Provider(ABC):
     requires_key: bool = True
     #: whether `generate` takes audio (ImageInput with an audio/* mime type) as well as images
     accepts_audio: bool = False
+    #: whether `generate_with_search` can look things up on the web while answering
+    searches_web: bool = False
 
     def __init__(self, spec: ModelSpec, api_key: Optional[str], http_client: Any = None):
         self.spec = spec
@@ -58,3 +60,8 @@ class Provider(ABC):
     @abstractmethod
     def generate(self, prompt: str, images: list[ImageInput], schema: dict) -> RawResponse:
         """Call the model. `schema` is the JSON Schema the answer must follow."""
+
+    def generate_with_search(self, prompt: str, schema: dict) -> tuple[RawResponse, list[dict]]:
+        """Answer with the help of a web search. Returns the answer and the pages it used
+        ([{"title", "url"}])."""
+        raise ProviderError(f"Model '{self.spec.id}' can't search the web")

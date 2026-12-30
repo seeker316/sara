@@ -69,6 +69,30 @@ class Settings(BaseSettings):
     # Start making the spoken reply as soon as the text reply is sent, so it's ready when asked.
     speak_ahead: bool = True
 
+    # Shopping apps (shops.yaml: which apps, their fees, the planner's rules; empty = shops.yaml,
+    # else shops.example.yaml, else next to models.yaml). Sign-ins are kept in shops_dir (empty =
+    # data/shops), one file per app, readable by SARA only. App prices are reused this long.
+    shops_file: Optional[Path] = None
+    shops_dir: Optional[Path] = None
+    shop_cache_minutes: float = 30
+
+    # Public reviews: look up what people say about a product on the web, with a model that can
+    # search (empty = the command model), and keep the answer this many days.
+    reviews_web: bool = True
+    review_model: Optional[str] = None
+    review_max_age_days: int = 90
+
+    # Preferences. What someone said counts less as it gets old (half of its weight is lost
+    # after this many days, never more); what SARA learned on its own fades away fully.
+    preference_half_life_days: float = 365
+    learned_half_life_days: float = 120
+    # Ask "How did you like it?" when the first pack of a new product is finished.
+    ask_after_trying: bool = True
+    # Checking a product for a diet rule or a quality ("vegetarian", "low sugar") when its labels
+    # and name don't tell: this model (empty = the command model); answers are kept this long.
+    trait_model: Optional[str] = None
+    trait_max_age_days: int = 180
+
     # Everything SARA stores lives under this folder:
     #   database/sara.db     operational data
     #   database/context.db  compact context for prompts (built in a later step)
@@ -108,6 +132,9 @@ class Settings(BaseSettings):
     @property
     def speech_cache_dir(self) -> Path:
         return self.data_dir / "speech"
+
+    def resolve_shops_dir(self) -> Path:
+        return self.shops_dir if self.shops_dir is not None else self.data_dir / "shops"
 
     def resolve_voices_dir(self) -> Path:
         """Piper voice files: SARA_VOICES_DIR, else data/voices, else voices/ next to models.yaml

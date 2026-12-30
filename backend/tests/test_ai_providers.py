@@ -292,3 +292,23 @@ def test_registry_rejects_bad_config():
         ModelsConfig(default="x-test", models=[spec("x")])
     with pytest.raises(ValueError, match="Duplicate"):
         ModelsConfig(default="gemini-test", models=[spec("gemini"), spec("gemini")])
+
+
+def test_gemini_answers_with_a_web_search():
+    answer = _gemini_response('{"found": true}')
+    answer.candidates[0].grounding_metadata = SimpleNamespace(grounding_chunks=[
+        SimpleNamespace(web=SimpleNamespace(uri="https://example.in/p", title="Example")),
+        SimpleNamespace(web=None)])
+    fake = _FakeGenai(answer)
+    raw, pages = GeminiProvider(spec("gemini"), "key", fake).generate_with_search("p", {"type": "object"})
+    config = fake.calls[0]["config"]
+    assert config.tools[0].google_search is not None and config.response_json_schema == {"type": "object"}
+    assert raw.ok and pages == [{"title": "Example", "url": "https://example.in/p"}]
+
+
+def test_gemini_search_without_schema_when_refused():
+    fake = _FakeGenai([_gemini_error(400), _gemini_response('{"found": false}')])
+    raw, pages = _no_sleep_gemini(fake).generate_with_search("p", {"type": "object"})
+    assert fake.calls[1]["config"].response_json_schema is None
+    assert "JSON Schema" in fake.calls[1]["contents"][0]
+    assert raw.ok and pages == []

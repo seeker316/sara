@@ -2,10 +2,12 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
+from sqlmodel import Session, select
 
 from app.ai.base import MissingKeyError, ProviderError
 from app.ai.extract import ExtractionFailedError, ModelCall, extract_groceries
@@ -13,6 +15,8 @@ from app.ai.images import ImageError, prepare_image
 from app.ai.registry import ModelRegistry, UnknownModelError, get_registry
 from app.ai.schema import ExtractionResult
 from app.config import get_settings
+from app.db.models import AiUsage, Draft, utcnow
+from app.db.session import get_session
 from app.ingest.documents import is_pdf
 
 router = APIRouter(tags=["ai"])
@@ -120,3 +124,55 @@ def extract(
         images = [prepare_image(data, max_side=max_side) for data in photos]
         response = extract_groceries(registry.provider(model), images, hints)
     return ExtractResponse(result=response.result, call=CallInfo.from_call(response.call))
+
+
+class UsageLine(BaseModel):
+    purpose: str  # command, speech, photos, traits, reviews
+    model_id: str
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    cost_usd: Optional[float]  # None when models.yaml gives no prices for the model
+
+
+class UsageRead(BaseModel):
+    days: int
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    cost_usd: Optional[float]
+    per_day_input_tokens: int
+    lines: list[UsageLine]
+
+
+@router.get("/ai/usage", response_model=UsageRead, tags=["ai"])
+def ai_usage(days: int = Query(7, ge=1, le=365), session: Session = Depends(get_session)):
+    """How much the AI was used in the last `days` days: calls and tokens per purpose and model,
+    and the cost where models.yaml gives prices."""
+    since = utcnow() - timedelta(days=days)
+    totals: dict[tuple[str, str], list] = {}
+
+    def add(purpose: str, model_id: Optional[str], tokens_in: Optional[int], tokens_out: Optional[int],
+            cost: Optional[float]) -> None:
+        line = totals.setdefault((purpose, model_id or "unknown"), [0, 0, 0, 0.0, True])
+        line[0] += 1
+        line[1] += tokens_in or 0
+        line[2] += tokens_out or 0
+        if cost is None:
+            line[4] = False
+        else:
+            line[3] += cost
+
+    for row in session.exec(select(AiUsage).where(AiUsage.created_at >= since)).all():
+        add(row.purpose, row.model_id, row.input_tokens, row.output_tokens, row.cost_usd)
+    for draft in session.exec(select(Draft).where(Draft.created_at >= since, Draft.ai_used == True)).all():  # noqa: E712
+        add("photos", draft.model_id, draft.ai_input_tokens, draft.ai_output_tokens, draft.ai_cost_usd)
+    lines = [UsageLine(purpose=p, model_id=m, calls=c, input_tokens=i, output_tokens=o,
+                       cost_usd=round(cost, 4) if priced else None)
+             for (p, m), (c, i, o, cost, priced) in sorted(totals.items(), key=lambda kv: -kv[1][1])]
+    tokens_in = sum(line.input_tokens for line in lines)
+    priced = all(line.cost_usd is not None for line in lines)
+    return UsageRead(days=days, calls=sum(line.calls for line in lines), input_tokens=tokens_in,
+                     output_tokens=sum(line.output_tokens for line in lines),
+                     cost_usd=round(sum(line.cost_usd for line in lines), 4) if priced and lines else None,
+                     per_day_input_tokens=tokens_in // days, lines=lines)

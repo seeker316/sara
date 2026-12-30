@@ -1,0 +1,50 @@
+# Shopping apps SARA compares prices on, and the rules of its shopping planner.
+# Copy to shops.yaml (on the Jetson: /srv/sara/config/shops.yaml) and fill in your address ids.
+# shops.yaml is kept out of Git. Nothing here can place an order: SARA only compares.
+#
+# Each app can be switched on or off while SARA runs ("use Instamart too", PUT /shops/{id});
+# `enabled` is only the starting point. Sign in once per app (see backend/README.md, "Shopping
+# apps"): the sign-in is kept in data/shops/<id>.json, readable by SARA only.
+
+apps:
+  - id: zepto
+    adapter: zepto          # Zepto's official MCP server (github.com/zeptonow/mcp)
+    name: Zepto
+    enabled: true
+    address_id: null        # from: python -m app.shops.signin zepto --addresses
+    fees:                   # corrected automatically by each bill Zepto shows
+      delivery_fee: 35
+      free_delivery_from: 199
+      packaging_fee: 13
+
+  - id: instamart
+    adapter: instamart      # Swiggy's official MCP server (mcp.swiggy.com/builders)
+    name: Swiggy Instamart
+    # Off: Swiggy's manifest says third-party app development "is not permitted at this time".
+    # Ask builders@swiggy.in before switching it on. Its bills also replace your app cart.
+    enabled: false
+    address_id: null
+    fees: {}                # learned from its bills
+
+# Stores with no live app, priced from your own bills: what an order costs on top of the items.
+# Without rules, the charges on your past bills from that store are used.
+stores: {}
+#  Blinkit:
+#    delivery_fee: 30
+#    free_delivery_from: 199
+#    handling_fee: 4
+
+planner:
+  outside_min_saving: 50    # suggest a trip to a shop or market only if it saves at least this (₹)
+  max_places: 3             # at most this many apps and shops in one plan
+  unfamiliar_markup: 0.05   # another brand than usual counts 5% dearer, unless someone likes it
+  min_rating: 3.5           # leave out products rated below this (stars) ...
+  min_ratings: 20           # ... by at least this many people
+  dislike_value: 0.3        # each point of "don't like" counts 30% dearer (a hate leaves it out)
+  best_max_times: 2.0       # "the best coffee": the liked or best-rated one, up to 2x the cheapest price
+  # How to spend, per category ("cheapest detergent, best coffee": by voice or PUT /preferences/styles).
+  # These are the defaults; change them here if you like.
+  # styles:
+  #   cheapest: {like_value: 0.02, markup_scale: 0.5, quality_bonus: 0.02}
+  #   balanced: {like_value: 0.05, markup_scale: 1.0, quality_bonus: 0.04}
+  #   best:     {like_value: 0.10, markup_scale: 2.0, quality_bonus: 0.06, rating_bonus: 0.03}

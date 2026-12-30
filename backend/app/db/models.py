@@ -99,6 +99,7 @@ class BarcodeLookup(SQLModel, table=True):
     quantity_text: Optional[str] = None  # as the database gives it, e.g. "250 g"
     package_size: Optional[float] = None  # in base units
     base_unit: Optional[BaseUnit] = None
+    traits: Optional[str] = None  # JSON {"vegetarian": "yes", "contains peanuts": "yes"} from labels
     fetched_at: datetime = Field(default_factory=utcnow)
 
 
@@ -341,3 +342,163 @@ class VoiceCommand(SQLModel, table=True):
     latency_ms: Optional[int] = None
     created_at: datetime = Field(default_factory=utcnow, index=True)
     undone_at: Optional[datetime] = None
+
+
+class Preference(SQLModel, table=True):
+    """A like or dislike: of one product, a brand or a whole category, by one person or (person
+    empty) by everyone. The shopping planner uses it: a disliked product is never picked, a liked
+    one wins over a slightly cheaper one."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    product_id: Optional[int] = Field(default=None, foreign_key="product.id", index=True)
+    brand: Optional[str] = Field(default=None, index=True)  # as said; matched without case
+    category: Optional[str] = None
+    liking: int  # -2 hate, -1 don't like, 1 like, 2 love
+    note: Optional[str] = None  # "too sweet", "better than the old one"
+    replaces_product_id: Optional[int] = Field(default=None, foreign_key="product.id")  # "new one is better"
+    replaces_brand: Optional[str] = None  # "Amul is better than Mother Dairy"
+    source: str = "manual"  # manual, voice, asked (answered "how was it?")
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class DietRule(SQLModel, table=True):
+    """What someone (or, person empty, the whole home) never eats: vegetarian, vegan, eggless,
+    jain, or avoid:<ingredient> ("avoid:peanuts"). Strict (an allergy): a product that might break
+    it is left out when a safe one can be had."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    rule: str
+    strict: bool = False
+    note: Optional[str] = None
+    source: str = "manual"
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class QualityWant(SQLModel, table=True):
+    """A quality someone looks for (want 1) or avoids (want -1): "low sugar", "organic", "full
+    cream". About one category, or anything (category empty)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    category: Optional[str] = None
+    quality: str  # lower case
+    want: int = 1
+    source: str = "manual"
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class CategoryStyle(SQLModel, table=True):
+    """How to spend on a category: cheapest, balanced (the default) or best."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    category: str
+    style: str
+    source: str = "manual"
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class ProductTrait(SQLModel, table=True):
+    """Does a product have a trait ("vegetarian", "contains peanuts", "low sugar")? yes, no or
+    unknown, and who said so (openfoodfacts, name, a model). Kept, so each is checked rarely."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    key: str = Field(index=True)  # normalized "brand name" (app.reviews.service.review_key)
+    trait: str = Field(index=True)
+    value: str  # yes, no, unknown
+    source: str
+    checked_at: datetime = Field(default_factory=utcnow)
+
+
+class TasteSignal(SQLModel, table=True):
+    """A hint of what someone likes, from what they did rather than said: they swapped the
+    planner's pick for another (the new one up, the old one down). Learned, so it never blocks."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    product_id: Optional[int] = Field(default=None, foreign_key="product.id")
+    brand: Optional[str] = None
+    category: Optional[str] = None
+    delta: float
+    source: str  # choice
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class TasteQuestion(SQLModel, table=True):
+    """"How did you like the new Colgate?": asked once, when the first pack of a product is
+    finished. Answered by voice or on the screen; the answer becomes a Preference."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    product_id: int = Field(foreign_key="product.id", index=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id")
+    asked_at: datetime = Field(default_factory=utcnow, index=True)
+    answered_at: Optional[datetime] = None
+    preference_id: Optional[int] = Field(default=None, foreign_key="preference.id")
+
+
+class ShopChoice(SQLModel, table=True):
+    """Which product of a shopping app stands for one of ours, once someone picked or corrected
+    it. Used next time if it still comes up in the app's search."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    app_id: str = Field(index=True)
+    product_id: int = Field(foreign_key="product.id", index=True)
+    offer_key: str  # the app's own product id (Zepto pvid, Instamart spinId)
+    name: str
+    pack: Optional[str] = None
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id")
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class OfferCache(SQLModel, table=True):
+    """One search of a shopping app and what it found, kept a short while (prices change)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    app_id: str = Field(index=True)
+    query: str = Field(index=True)
+    offers: str  # JSON list of app.shops.base.Offer
+    fetched_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class AppBill(SQLModel, table=True):
+    """A bill a shopping app showed for a cart (a preview: nothing was ordered). Its fees teach
+    SARA what the app charges."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    app_id: str = Field(index=True)
+    items_total: Optional[float] = None  # rupees, before fees
+    fees: str = "[]"  # JSON [{"name", "amount", "was"}]
+    total: float
+    lines: str = "[]"  # JSON [{"name", "quantity", "price"}]
+    created_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class ProductReview(SQLModel, table=True):
+    """What the public thinks of a product: a shopping app's star rating, or a summary of reviews
+    found on the web. Kept for a while, so each product is looked up rarely."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    key: str = Field(index=True)  # normalized "brand name" (app.reviews.base.review_key)
+    source: str  # web, or a shopping app's id
+    rating: Optional[float] = None  # out of 5
+    rating_count: Optional[int] = None
+    summary: Optional[str] = None
+    sources: Optional[str] = None  # JSON list of web addresses the summary came from
+    model_id: Optional[str] = None
+    fetched_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class AiUsage(SQLModel, table=True):
+    """One model call and what it cost, for GET /ai/usage (photos and bills are counted on their
+    Draft instead)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    purpose: str = Field(index=True)  # command, speech, traits, reviews
+    model_id: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: Optional[float] = None
+    latency_ms: Optional[int] = None
+    created_at: datetime = Field(default_factory=utcnow, index=True)

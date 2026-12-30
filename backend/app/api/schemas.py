@@ -29,6 +29,7 @@ class PersonDeleted(BaseModel):
     stock_lots: int  # their personal stock lots (in use), now nobody's, or given_to's
     given_to: Optional[str] = None  # who got their stock, if anyone
     routines_removed: int
+    preferences_removed: int = 0  # their likes, dislikes, diet rules, qualities and spending styles
     list_entries_for_everyone: int  # shopping-list entries that were for them
 
 
@@ -166,6 +167,9 @@ class UseResultRead(BaseModel):
     used_display: str
     short: float = Field(description="Asked for but not in stock (the count may have been low)")
     lots: list[LotRead]
+    question: Optional[str] = Field(None, description="When this finished the first pack of something new: "
+                                    "\"How did you like the new Colgate Toothpaste?\" (it also waits in "
+                                    "GET /preferences/questions)")
 
 
 class ExpiringLot(BaseModel):
@@ -252,3 +256,5 @@ class ForecastRead(BaseModel):
 class AlertRead(ForecastRead):
     where_to_buy: Optional[str] = None  # e.g. "Milk: cheapest at Blinkit, ₹56/L; ..."
     cheapest_store: Optional[str] = None
+    # another product the people it's for like more, or one as liked for less (from past prices)
+    suggestion: Optional[str] = None

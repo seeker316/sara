@@ -29,10 +29,12 @@ from sqlalchemy import func
 from sqlmodel import Session, SQLModel, col, select
 
 from app import choices
+from app.ai.schema import CATEGORIES
 from app.commands.understand import Action, ActionKind, display_name
 from app.config import get_settings
-from app.db.models import (BaseUnit, Person, Product, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot,
-                           VoiceCommand, as_utc, utcnow)
+from app.db.models import (BaseUnit, CategoryStyle, DietRule, Person, Preference, Product, QualityWant, Routine,
+                           ShoppingItem, StockEvent, StockEventKind, StockLot, TasteQuestion, VoiceCommand, as_utc,
+                           utcnow)
 from app.ingest.catalog import find_product
 from app.inventory.service import (ANY_OWNER, StockError, add_lot, expiring_lots, finish_one, inventory_summary,
                                    open_entries_for, remove_stock, set_remaining, shopping_label, use_product)
@@ -87,8 +89,15 @@ class Changes:
     routines_created: list[int] = field(default_factory=list)
     routines_before: dict[str, dict] = field(default_factory=dict)
     settings_before: dict[str, Optional[str]] = field(default_factory=dict)
+    preferences_created: list[int] = field(default_factory=list)
+    preferences_before: list[dict] = field(default_factory=list)  # replaced by a new one
+    # diet rules, qualities and styles: [table, id] created and [table, row] replaced or forgotten
+    taste_created: list[list] = field(default_factory=list)
+    taste_before: list[list] = field(default_factory=list)
+    questions_answered: list[int] = field(default_factory=list)  # "how did you like it?" answered
     speaker_id: Optional[int] = None  # who is speaking, if known (not saved with the changes)
     registry: Any = None  # the models and voices, for switching them (not saved)
+    shops: Any = None  # the shopping apps (app.shops.registry.ShopRegistry; not saved)
 
     def remember_lots(self, session: Session, product: Product, finished_too: bool = False) -> None:
         lots = _all_lots(session, product) if finished_too else _active_lots(session, product)
@@ -115,7 +124,7 @@ class Changes:
         return len(entries)
 
     def to_json(self) -> str:
-        return json.dumps({k: v for k, v in self.__dict__.items() if k not in ("speaker_id", "registry")})
+        return json.dumps({k: v for k, v in self.__dict__.items() if k not in ("speaker_id", "registry", "shops")})
 
 
 class NeedMore(Exception):
@@ -408,7 +417,8 @@ def _add_stock(session: Session, action: Action, changes: Changes) -> Done:
         owner = None if created else _owner_for_new(session, action, product, changes)
     if created:
         quantity, base = _new_amount(action, pack)
-        product = Product(name=_cap(action.name), brand=action.brand, category=action.category, base_unit=base,
+        category = action.category if action.category in CATEGORIES else None
+        product = Product(name=_cap(action.name), brand=action.brand, category=category, base_unit=base,
                           package_size=pack[0] if pack and pack[1] == base else None)
         session.add(product)
         session.flush()
@@ -614,8 +624,19 @@ def _finished(session: Session, action: Action, changes: Changes) -> Done:
                     product.id, name, plan=f"mark {one} as finished ({amount} stays in stock)", check=check,
                     expected=expected)
     listed, plan_listed = _put_on_list(session, product, changes, person)
-    return Done(action.kind.value, f"Marked {name} as finished." + listed, True, product.id, name,
-                plan=f"mark {name} as finished" + plan_listed, check=check, expected=expected)
+    return Done(action.kind.value, f"Marked {name} as finished." + listed + _ask_taste(session, product, person, changes),
+                True, product.id, name, plan=f"mark {name} as finished" + plan_listed, check=check, expected=expected)
+
+
+def _ask_taste(session: Session, product: Product, person: Optional[Person], changes: Changes) -> str:
+    """After the first pack of something new: "How did you like the new Colgate?" (asked once)."""
+    from app.prefs.service import maybe_ask
+    if not get_settings().ask_after_trying:
+        return ""
+    asker = person.id if person else changes.speaker_id
+    if maybe_ask(session, product, asker) is None:
+        return ""
+    return f" How did you like the new {display_name(product)}?"
 
 
 def _put_on_list(session: Session, product: Product, changes: Changes,
@@ -991,6 +1012,290 @@ def _set_model(session: Session, action: Action, changes: Changes) -> Done:
                    f"Now using {action.name} for {use}.")
 
 
+# ---------- shopping apps, the cheapest way to buy, likes ----------
+
+def _shops(changes: Changes):
+    if changes.shops is None:
+        from app.shops.registry import get_shop_registry
+        changes.shops = get_shop_registry()
+    return changes.shops
+
+
+def _plan_shopping(session: Session, action: Action, changes: Changes) -> Done:
+    from app.prices.sources import get_price_sources
+    from app.shops.plan import plan_shopping
+    from app.prefs.traits import trait_provider
+    # by voice, at most 2 products are checked by a model (about a second each); the rest next time
+    plan = plan_shopping(session, _shops(changes), get_price_sources(),
+                         trait_provider=trait_provider(session, changes.registry), look_up_traits=2)
+    return Done(action.kind.value, plan.summary)
+
+
+def _set_app(session: Session, action: Action, changes: Changes) -> Done:
+    shops = _shops(changes)
+    names = _and([spec.name for spec in shops.specs()])
+    if not shops.specs():
+        return Done(action.kind.value, "No shopping apps are set up yet.")
+    spec = shops.by_name(action.name or "")
+    if spec is None:
+        raise NeedMore(f"Which app? I know {names}.")
+    on = action.enabled if action.enabled is not None else True
+    if shops.enabled(session, spec.id) == on:
+        return Done(action.kind.value, f"I'm already {'using' if on else 'leaving out'} {spec.name}.")
+    key = f"shop:{spec.id}"
+    changes.settings_before.setdefault(key, choices.stored(session, key))
+    shops.set_enabled(session, spec.id, on, commit=False)
+    plan = f"{'use' if on else 'stop using'} {spec.name} for prices"
+    message = f"{'Now comparing prices on' if on else 'Stopped checking'} {spec.name}."
+    if on and not shops.app(spec.id).signed_in():
+        message += " It still needs a sign-in before I can see its prices."
+    return Done(action.kind.value, message, True, plan=plan)
+
+
+def _subject(session: Session, action: Action, changes: Changes) -> Optional[Person]:
+    """Whose taste it is. "me" from an unknown speaker (the shared screen) means the home."""
+    if not action.person:
+        return None
+    if action.person.strip().lower() in _ME and changes.speaker_id is None:
+        return None
+    return _person(session, action.person, changes)
+
+
+def _who_words(person: Optional[Person], changes: Changes) -> tuple[str, bool]:
+    """("you", True) for the speaker, else the name or "everyone"."""
+    if person is not None and person.id == changes.speaker_id:
+        return "you", True
+    return (person.name if person else "everyone"), False
+
+
+def _old_one(session: Session, product: Product) -> Optional[Product]:
+    """"The old one": what was bought before this, in the same category."""
+    if not product.category:
+        return None
+    best = None
+    for lot in session.exec(select(StockLot).order_by(col(StockLot.purchased_at).desc())).all():
+        other = session.get(Product, lot.product_id)
+        if other is not None and other.id != product.id and (other.category or "") == product.category:
+            best = other
+            break
+    return best
+
+
+def _better_than(session: Session, said: Optional[str], product: Optional[Product]) -> tuple[Optional[int], Optional[str]]:
+    if not said:
+        return None, None
+    if said.lower() in ("the old one", "old one", "the old", "old", "purana", "purana wala", "pehle wala",
+                        "the previous one", "the last one") and product is not None:
+        old = _old_one(session, product)
+        return (old.id, None) if old else (None, None)
+    other = resolve(session, Action(kind=ActionKind.like, name=said))
+    if other is not None and (product is None or other.id != product.id):
+        return other.id, None
+    return None, said
+
+
+def _answer_questions(session: Session, product: Optional[Product], pref: Preference, changes: Changes) -> None:
+    from app.prefs.service import answer_question
+    if product is None:
+        return
+    for question in session.exec(select(TasteQuestion).where(TasteQuestion.product_id == product.id,
+                                                             col(TasteQuestion.answered_at).is_(None))).all():
+        answer_question(session, question, pref)
+        changes.questions_answered.append(question.id)
+
+
+def _like(session: Session, action: Action, changes: Changes) -> Done:
+    from app.prefs.service import LIKINGS, save_preference
+    if action.liking is None:
+        raise NeedMore(f"Do you like {_said(action)} or not?")
+    person = _subject(session, action, changes)
+    product = resolve(session, action) if (action.product_id or action.name) else None
+    brand = action.brand
+    if product is not None and brand and (product.brand or "").lower() != brand.lower():
+        product = None  # a brand we haven't bought: about the brand
+    if product is not None:
+        brand = None
+    category = action.category if product is None and not brand else None
+    if product is None and not brand and not category:
+        raise NeedMore(f"Which product or brand do you mean by {_said(action)}?")
+    worse_id, worse_brand = _better_than(session, action.better_than, product)
+    pref, replaced = save_preference(session, liking=action.liking, person_id=person.id if person else None,
+                                     product_id=product.id if product else None, brand=brand, category=category,
+                                     note=action.note, replaces_product_id=worse_id, replaces_brand=worse_brand,
+                                     source="voice")
+    changes.preferences_created.append(pref.id)
+    changes.preferences_before += [{k: v for k, v in old.model_dump(mode="json").items() if k != "id"}
+                                   for old in replaced]
+    _answer_questions(session, product, pref, changes)
+    who, you = _who_words(person, changes)
+    verb = LIKINGS[action.liking]
+    if you:
+        verb = {"hates": "hate", "doesn't like": "don't like", "likes": "like", "loves": "love"}[verb]
+    elif person is None and action.liking == -1:
+        who, verb = "nobody here", "likes"  # not "everyone doesn't like"
+    about = display_name(product) if product else (brand or category)
+    note = f" ({pref.note})" if pref.note else ""
+    over = ""
+    if worse_id and (worse := session.get(Product, worse_id)):
+        over = f", more than {display_name(worse)}"
+    elif worse_brand:
+        over = f", more than {worse_brand}"
+    return Done(action.kind.value, f"Noted: {who} {verb} {about}{over}{note}.", True,
+                product_id=product.id if product else None, product=about,
+                plan=f"note that {who} {verb} {about}", expected=True)
+
+
+def _taste_row(changes: Changes, row, replaced: list) -> None:
+    changes.taste_created.append([type(row).__name__, row.id])
+    changes.taste_before += [[type(old).__name__, old.model_dump(mode="json")] for old in replaced]
+
+
+def _rule_words(rule: str, strict: bool, who: str, you: bool) -> str:
+    be = "are" if you else "is"
+    whom = "anyone" if who == "everyone" else who
+    if rule.startswith("avoid:"):
+        what = rule.split(":", 1)[1]
+        return f"{who} {be} allergic to {what}" if strict else f"no {what} for {whom}"
+    if rule == "eggless":
+        return f"no eggs for {whom}"
+    return f"{who} {be} {rule}"
+
+
+def _set_diet(session: Session, action: Action, changes: Changes) -> Done:
+    from app.prefs.service import PreferenceError, normal_rule, save_rule
+    if not action.name:
+        raise NeedMore("Which diet or allergy? For example vegetarian, or allergic to peanuts.")
+    try:
+        rule = normal_rule(action.name)
+    except PreferenceError as exc:
+        raise NeedMore(str(exc)) from exc
+    person = _subject(session, action, changes)
+    who, you = _who_words(person, changes)
+    person_id = person.id if person else None
+    if action.enabled is False:
+        rows = [r for r in session.exec(select(DietRule).where(DietRule.rule == rule)).all() if r.person_id == person_id]
+        if not rows:
+            return Done(action.kind.value, f"I have no such rule for {'you' if you else who}.")
+        for row in rows:
+            changes.taste_before.append(["DietRule", row.model_dump(mode="json")])
+            session.delete(row)
+        words = _rule_words(rule, rows[0].strict, who, you)
+        return Done(action.kind.value, f"Removed: {words}.", True, plan=f"forget that {words}")
+    strict = bool(action.strict)
+    row, replaced = save_rule(session, rule=rule, person_id=person_id, strict=strict, note=action.note,
+                              source="voice")
+    _taste_row(changes, row, replaced)
+    words = _rule_words(rule, strict, who, you)
+    then = (" I'll only pick things I can confirm are safe." if strict
+            else " I won't pick anything that breaks it.")
+    return Done(action.kind.value, f"Noted: {words}.{then}", True, plan=f"note that {words}")
+
+
+def _want_quality(session: Session, action: Action, changes: Changes) -> Done:
+    from app.prefs.service import save_quality
+    if not action.name:
+        raise NeedMore("Which quality? For example low sugar or organic.")
+    quality = " ".join(action.name.lower().replace("-", " ").split())
+    person = _subject(session, action, changes)
+    who, you = _who_words(person, changes)
+    person_id = person.id if person else None
+    where = f" in {action.category}" if action.category else ""
+    if action.enabled is False:
+        rows = [q for q in session.exec(select(QualityWant).where(QualityWant.quality == quality)).all()
+                if q.person_id == person_id]
+        if not rows:
+            return Done(action.kind.value, f"I had nothing saved about {quality}.")
+        for row in rows:
+            changes.taste_before.append(["QualityWant", row.model_dump(mode="json")])
+            session.delete(row)
+        return Done(action.kind.value, f"Forgot about {quality}.", True, plan=f"forget about {quality}",
+                    expected=True)
+    want = -1 if (action.liking or 1) < 0 else 1
+    row, replaced = save_quality(session, quality=quality, want=want, person_id=person_id,
+                                 category=action.category, source="voice")
+    _taste_row(changes, row, replaced)
+    verb = ("look" if you else "looks") + " for" if want > 0 else ("avoid" if you else "avoids")
+    return Done(action.kind.value, f"Noted: {who} {verb} {quality}{where}.", True,
+                plan=f"note that {who} {verb} {quality}{where}", expected=True)
+
+
+_STYLE_WORDS = {"cheapest": "the cheapest {c}", "best": "the best {c}", "balanced": "a balance of price and quality for {c}"}
+
+
+def _set_budget(session: Session, action: Action, changes: Changes) -> Done:
+    from app.prefs.service import save_style
+    if not action.style:
+        raise NeedMore("Should I get the cheapest, the best, or a balance?")
+    if not action.category:
+        raise NeedMore(f"For which kind of things should I get the {action.style}?")
+    person = _subject(session, action, changes)
+    row, replaced = save_style(session, category=action.category, style=action.style,
+                               person_id=person.id if person else None, source="voice")
+    _taste_row(changes, row, replaced)
+    words = _STYLE_WORDS[action.style].format(c=action.category)
+    return Done(action.kind.value, f"Noted: {words} from now on.", True, plan=f"get {words}", expected=True)
+
+
+def _forget_pref(session: Session, action: Action, changes: Changes) -> Done:
+    from app.prefs.score import words as taste_words
+    from app.prefs.service import PreferenceError, normal_rule
+    said = taste_words(f"{action.brand or ''} {action.name or ''}")
+    if not said:
+        raise NeedMore("What should I forget?")
+    person = _subject(session, action, changes)
+    scope = (lambda pid: pid == person.id) if person else (lambda pid: True)
+    product = resolve(session, action) if action.name else None
+    forgotten = []
+    for pref in session.exec(select(Preference)).all():
+        if not scope(pref.person_id):
+            continue
+        about = session.get(Product, pref.product_id) if pref.product_id else None
+        names = taste_words(f"{about.brand or ''} {about.name}") if about else taste_words(pref.brand or pref.category)
+        if (product is not None and pref.product_id == product.id) or (names and names <= said) or (
+                names and said <= names):
+            forgotten.append(("pref", pref, display_name(about) if about else (pref.brand or pref.category)))
+    try:
+        rule = normal_rule(" ".join(sorted(said)))
+    except PreferenceError:
+        rule = None
+    for row in session.exec(select(DietRule)).all():
+        if scope(row.person_id) and (row.rule == rule or taste_words(row.rule.replace("avoid:", "")) <= said):
+            forgotten.append(("DietRule", row, row.rule.replace("avoid:", "")))
+    for row in session.exec(select(QualityWant)).all():
+        if scope(row.person_id) and taste_words(row.quality) <= said:
+            forgotten.append(("QualityWant", row, row.quality))
+    if not forgotten:
+        return Done(action.kind.value, f"I have nothing saved about {_said(action)}.")
+    for kind, row, _ in forgotten:
+        if kind == "pref":
+            changes.preferences_before.append({k: v for k, v in row.model_dump(mode="json").items() if k != "id"})
+        else:
+            changes.taste_before.append([kind, row.model_dump(mode="json")])
+        session.delete(row)
+    what = _and(list(dict.fromkeys(name for _, _, name in forgotten)))
+    return Done(action.kind.value, f"Forgot what I knew about {what}.", True, plan=f"forget what I know about {what}")
+
+
+def _ask_prefs(session: Session, action: Action, changes: Changes) -> Done:
+    from app.context.builder import preference_lines
+    person = _subject(session, action, changes)
+    sign = None if action.liking is None else (1 if action.liking > 0 else -1)
+    lines = preference_lines(session, person.id if person else None, max_chars=360, sign=sign,
+                             speaker_id=changes.speaker_id)
+    who, _ = _who_words(person, changes)
+    if not lines:
+        return Done(action.kind.value, f"I don't know {'your' if who == 'you' else who + chr(39) + 's'} tastes yet."
+                    if who != "everyone" else "I don't know anyone's tastes yet.")
+    return Done(action.kind.value, " ".join(lines))
+
+
+def _ask_why(session: Session, action: Action, changes: Changes) -> Done:
+    from app.shops.plan import why
+    speaker = session.get(Person, changes.speaker_id) if changes.speaker_id is not None else None
+    return Done(action.kind.value, why(session, f"{action.brand or ''} {action.name or ''}".strip(),
+                                       speaker.name if speaker else None))
+
+
 def _nothing_waiting(session: Session, action: Action, changes: Changes) -> Done:
     return Done(action.kind.value, "There's nothing waiting for a yes or no.")
 
@@ -1002,11 +1307,15 @@ _HANDLERS = {
     ActionKind.set_pack: _set_pack, ActionKind.set_routine: _set_routine, ActionKind.set_personal: _set_personal,
     ActionKind.set_warning: _set_warning, ActionKind.add_person: _add_person, ActionKind.ask_low: _ask_low,
     ActionKind.set_voice: _set_voice, ActionKind.set_model: _set_model,
+    ActionKind.plan_shopping: _plan_shopping, ActionKind.set_app: _set_app, ActionKind.like: _like,
+    ActionKind.set_diet: _set_diet, ActionKind.want_quality: _want_quality, ActionKind.set_budget: _set_budget,
+    ActionKind.forget_pref: _forget_pref, ActionKind.ask_prefs: _ask_prefs, ActionKind.ask_why: _ask_why,
     ActionKind.confirm: _nothing_waiting, ActionKind.cancel: _nothing_waiting,
 }
 
 
-_QUESTIONS = {ActionKind.ask_stock, ActionKind.ask_list, ActionKind.ask_expiring, ActionKind.ask_low}
+_QUESTIONS = {ActionKind.ask_stock, ActionKind.ask_list, ActionKind.ask_expiring, ActionKind.ask_low,
+              ActionKind.plan_shopping, ActionKind.ask_prefs, ActionKind.ask_why}
 
 
 def _run(session: Session, actions: list[Action], changes: Changes,
@@ -1017,6 +1326,8 @@ def _run(session: Session, actions: list[Action], changes: Changes,
     def order(action: Action) -> int:
         if action.kind == ActionKind.undo:
             return 0
+        if action.kind == ActionKind.plan_shopping:
+            return 1  # always first: it keeps the app prices it fetched (commits)
         return 1 if questions_first and action.kind in _QUESTIONS else 2
 
     results = []
@@ -1087,13 +1398,13 @@ class Outcome:
 def carry_out(session: Session, text: str, english: Optional[str], actions: list[Action], *,
               confirm: bool = True, source: str = "voice", model_id: Optional[str] = None,
               latency_ms: Optional[int] = None, speaker_id: Optional[int] = None, registry: Any = None,
-              language: Optional[str] = None) -> Outcome:
+              language: Optional[str] = None, shops: Any = None) -> Outcome:
     """Do what was asked, or (confirm=True) check it and ask before changing anything. Logged.
     Not every change is asked about: something running out on time is saved straight away, and
     something that looks wrong ("finished" much sooner than usual) is always asked about.
     `speaker_id`: who is speaking, when the device or request says; "my soap" is theirs."""
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=speaker_id, registry=registry)
+                      speaker_id=speaker_id, registry=registry, shops=shops)
     actions = _merge(actions)
     results = _run(session, actions, changes, questions_first=confirm)
     done = [d for _, d in results]
@@ -1200,7 +1511,8 @@ def recent_question(session: Session, max_age_seconds: float) -> Optional[tuple[
     return last.text, last.reply
 
 
-def confirm_command(session: Session, command: VoiceCommand, registry: Any = None, answer: bool = True) -> Outcome:
+def confirm_command(session: Session, command: VoiceCommand, registry: Any = None, answer: bool = True,
+                    shops: Any = None) -> Outcome:
     """Yes: run the waiting command for real (it is checked again, as things may have changed).
     answer=False: "no" to a question whose no is an answer (VoiceCommand.if_no): run that instead."""
     if not answer and command.if_no is None:
@@ -1208,7 +1520,7 @@ def confirm_command(session: Session, command: VoiceCommand, registry: Any = Non
     chosen = command.pending_actions if answer else command.if_no
     actions = [Action.model_validate(a) for a in json.loads(chosen or "[]")]
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=command.person_id, registry=registry)
+                      speaker_id=command.person_id, registry=registry, shops=shops)
     done = [d for _, d in _run(session, actions, changes)]
     _finish_changes(session, changes)
     command.status = DONE
@@ -1244,6 +1556,9 @@ def _in_use(session: Session, row_id: int, ignore: frozenset[str] | set[str] = f
                     select(func.count()).select_from(table).where(fk.parent == row_id)).one():
                 return True
     return False
+
+
+_TASTE_TABLES = {"DietRule": DietRule, "QualityWant": QualityWant, "CategoryStyle": CategoryStyle}
 
 
 def undo_last(session: Session) -> str:
@@ -1283,6 +1598,32 @@ def undo_last(session: Session) -> str:
             session.add(product)
     for key, value in changes.get("settings_before", {}).items():
         choices.put_back(session, key, value)
+    for question_id in changes.get("questions_answered", []):
+        question = session.get(TasteQuestion, question_id)
+        if question is not None:
+            question.answered_at = question.preference_id = None
+            session.add(question)
+    session.flush()
+    for pref_id in changes.get("preferences_created", []):
+        pref = session.get(Preference, pref_id)
+        if pref is not None:
+            session.delete(pref)
+    for before in changes.get("preferences_before", []):
+        if before.get("created_at"):
+            before["created_at"] = _time(before["created_at"])
+        session.add(Preference(**before))
+    for table, row_id in changes.get("taste_created", []):
+        row = session.get(_TASTE_TABLES[table], row_id)
+        if row is not None:
+            session.delete(row)
+    session.flush()
+    for table, before in changes.get("taste_before", []):
+        before = dict(before)
+        if before.get("created_at"):
+            before["created_at"] = _time(before["created_at"])
+        if before.get("person_id") is not None and session.get(Person, before["person_id"]) is None:
+            continue  # deleted since
+        session.add(_TASTE_TABLES[table](**before))
     for routine_id in changes.get("routines_created", []):
         routine = session.get(Routine, routine_id)
         if routine is not None:

@@ -15,12 +15,29 @@ from app.api.schemas import (
     UseRequest,
     UseResultRead,
 )
+from app.commands.understand import display_name
 from app.db.models import Person, Product, StockLot, Store
+from app.config import get_settings
 from app.db.session import get_session
 from app.inventory import service
 from app.inventory.units import format_quantity
+from app.prefs.service import maybe_ask
 
 router = APIRouter(prefix="/inventory", tags=["inventory"])
+
+
+def _ask_if_finished(session: Session, product: Product, lots: list[StockLot],
+                     person_id: Optional[int]) -> Optional[str]:
+    """When this emptied the first pack of something new (a tap on "Finished", or "−" down to
+    zero): ask once how it was. The question waits in GET /preferences/questions."""
+    emptied = [lot for lot in lots if lot.finished_at is not None]
+    if not emptied or not get_settings().ask_after_trying:
+        return None
+    question = maybe_ask(session, product, emptied[0].owner_id or person_id)
+    if question is None:
+        return None
+    session.commit()
+    return f"How did you like the new {display_name(product)}?"
 
 
 def lot_read(lot: StockLot, product: Product) -> LotRead:
@@ -98,8 +115,10 @@ def use_product(product_id: int, body: UseRequest, session: Session = Depends(ge
     result = service.use_product(session, product, body.amount, body.unit,
                                  person_id=body.person_id, note=body.note,
                                  owner_id=service.ANY_OWNER if body.owner_id is None else body.owner_id)
+    question = _ask_if_finished(session, product, result.lots, body.person_id)
     return UseResultRead(used=result.used, used_display=format_quantity(result.used, product.base_unit),
-                         short=result.short, lots=[lot_read(lot, product) for lot in result.lots])
+                         short=result.short, lots=[lot_read(lot, product) for lot in result.lots],
+                         question=question)
 
 
 @router.get("/lots", response_model=list[LotRead])
@@ -141,6 +160,7 @@ def use_stock(lot_id: int, body: UseRequest, session: Session = Depends(get_sess
     _check_refs(session, body.person_id)
     lot = service.record_use(session, lot, product, body.amount, body.unit,
                              person_id=body.person_id, note=body.note)
+    _ask_if_finished(session, product, [lot], body.person_id)
     return lot_read(lot, product)
 
 
@@ -151,6 +171,7 @@ def correct_remaining(lot_id: int, body: RemainingRequest, session: Session = De
     _check_refs(session, body.person_id)
     lot = service.set_remaining(session, lot, product, fraction=body.fraction, amount=body.amount,
                                 unit=body.unit, person_id=body.person_id, note=body.note)
+    _ask_if_finished(session, product, [lot], body.person_id)
     return lot_read(lot, product)
 
 
@@ -159,4 +180,5 @@ def finish_stock(lot_id: int, body: FinishRequest, session: Session = Depends(ge
     lot, product = _get_lot(session, lot_id)
     _check_refs(session, body.person_id)
     lot = service.finish(session, lot, person_id=body.person_id, note=body.note)
+    _ask_if_finished(session, product, [lot], body.person_id)
     return lot_read(lot, product)
