@@ -1428,6 +1428,8 @@ def _play_music(session: Session, action: Action, changes: Changes) -> Done:
     """The HMI has the player, so it finds and plays this. The reply doesn't promise that it was found."""
     if not changes.music:
         return Done(action.kind.value, f"{NO_MUSIC}.", talk="cant_do")
+    if not action.name and action.brand:  # "songs by Seedhe Maut": only the artist was said
+        action = action.model_copy(update={"name": action.brand, "brand": None, "category": "artist"})
     if not action.name:
         return Done(action.kind.value, "Okay, music on.", music={"do": "resume"})
     kind = action.category if action.category in MUSIC_KINDS else None

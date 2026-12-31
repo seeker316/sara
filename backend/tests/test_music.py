@@ -36,6 +36,13 @@ def test_artist_and_own_playlist(client, model):
     assert tell(client, model, "play some music", act("play_music"))["music"]["do"] == "resume"
 
 
+def test_only_an_artist_said_is_not_resume(client, model):
+    """"Seedhe Maut ke gaane bajao": the model may give the artist and no name."""
+    body = tell(client, model, "seedhe maut ke gaane bajao", act("play_music", brand="Seedhe Maut"))
+    assert (body["music"]["do"], body["music"]["name"], body["music"]["kind"]) == ("play", "Seedhe Maut", "artist")
+    assert body["music"]["artist"] is None and body["reply"] == "Okay, Seedhe Maut."
+
+
 @pytest.mark.parametrize("press", ["pause", "resume", "next", "previous", "louder", "quieter"])
 def test_controls(client, model, press):
     assert tell(client, model, press, act("control_music", name=press))["music"]["do"] == press
