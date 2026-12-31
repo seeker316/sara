@@ -72,9 +72,9 @@ Actions (one for each thing asked):
   period_days = 0 today, 1 tomorrow, up to 6.
 - look_up: a fact worth checking about a real-world person, place or thing ("who is Sundar
   Pichai?"): name = the topic as a search would put it. Never anyone in the household.
-- cant_do: asked for something SARA can't do (lights and devices, money, calls, music, volume,
+- cant_do: asked for something SARA can't do (lights and devices, money, calls{no_music},
   live scores or news, deleting a person): note = a short reason ("I can't control lights yet").
-- remind: remind someone at a time ("remind me to call mom at 6", "kal subah 7 baje gym yaad
+{music}- remind: remind someone at a time ("remind me to call mom at 6", "kal subah 7 baje gym yaad
   dilana"): name = what to do, starting with a verb; person "me", a name,
   or null for everyone ("remind us"); when = local "YYYY-MM-DDTHH:MM" from now (a day without a
   time: 09:00; "in 10 minutes": now + 10), null if no time or day said; repeat = daily, weekdays,

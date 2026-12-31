@@ -65,6 +65,17 @@ class ActionInfo(BaseModel):
     product: Optional[str]
 
 
+class MusicRequest(BaseModel):
+    """For the HMI, which has the player: what to do once the reply was said."""
+
+    do: str  # play, pause, resume, next, previous, louder, quieter or volume
+    name: Optional[str] = None  # play: what to look for ("Seedhe Maut")
+    artist: Optional[str] = None  # play: whose song or album, if said
+    kind: Optional[str] = None  # play: song, artist, album or playlist, if said
+    mine: bool = False  # play: their own playlist
+    level: Optional[int] = None  # volume: 0 to 100
+
+
 class VoiceResponse(BaseModel):
     text: str  # what was said, word for word; empty when nothing was understood
     reply: str  # what SARA did or answers, to show under the text
@@ -86,6 +97,7 @@ class VoiceResponse(BaseModel):
     # answer without "Hey SARA" again
     listening: bool = False
     details: Optional[str] = None  # a fuller answer for the screen (a recipe's steps); not spoken
+    music: Optional[MusicRequest] = None  # only for a device that sent X-Sara-Music: 1
 
 
 class TextCommand(BaseModel):
@@ -171,7 +183,7 @@ def _switchable(session: Session, registry: ModelRegistry, shops: Optional[ShopR
 def act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str],
            source: str, person: Optional[Person] = None,
            language: Optional[str] = None, shops: Optional[ShopRegistry] = None,
-           tone: Optional[str] = None) -> tuple[Optional[Outcome], int]:
+           tone: Optional[str] = None, music: bool = False) -> tuple[Optional[Outcome], int]:
     """Understand and carry out a command, or answer the question SARA is waiting on (a yes or no,
     or a getting-to-know question: app.profile.chat). A failing model doesn't lose what was
     heard: the reply says so instead. Returns the outcome and the model's latency (0 when no
@@ -181,7 +193,7 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
     if only_my_name(text) or only_my_name(english):  # "सारा" too, through its English
         return answer_my_name(session, text, english, source=source, speaker_id=person.id if person else None,
                               language=language), 0
-    outcome, latency = _act_on(session, registry, text, english, source, person, language, shops)
+    outcome, latency = _act_on(session, registry, text, english, source, person, language, shops, music)
     outcome = profile_chat.follow_up(session, outcome)
     if outcome is not None and getattr(outcome, "chat_person_id", None):  # a chat answer is theirs
         person = session.get(Person, outcome.chat_person_id) or person
@@ -244,12 +256,12 @@ def _person_of(session: Session, command: VoiceCommand) -> Optional[Person]:
 
 
 _JUST_TALK = {ActionKind.talk, ActionKind.weather, ActionKind.look_up, ActionKind.cant_do, ActionKind.my_day,
-              ActionKind.ask_reminders, ActionKind.snooze}
+              ActionKind.ask_reminders, ActionKind.snooze, ActionKind.play_music, ActionKind.control_music}
 
 
 def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str], source: str,
             person: Optional[Person], language: Optional[str],
-            shops: Optional[ShopRegistry]) -> tuple[Optional[Outcome], int]:
+            shops: Optional[ShopRegistry], music: bool = False) -> tuple[Optional[Outcome], int]:
     settings = get_settings()
     waiting = pending_command(session, settings.voice_confirm_seconds)
 
@@ -285,7 +297,7 @@ def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optio
                                       text, english, switchable=_switchable(session, registry, shops),
                                       waiting=waiting.reply if waiting else None,
                                       speaker=person.name if person else None, earlier=earlier, asked=asked,
-                                      recent=recent_exchanges(session))
+                                      recent=recent_exchanges(session), music=music)
     except (ProviderError, ExtractionFailedError) as exc:
         log.warning("command not understood: %s", exc)
         return None, 0
@@ -306,7 +318,7 @@ def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optio
             cancel_command(session, waiting)  # a new request replaces the one waiting for yes/no
     outcome = carry_out(session, text, english, actions, confirm=settings.voice_confirm, source=source,
                         model_id=call.model_id, latency_ms=call.latency_ms, speaker_id=person.id if person else None,
-                        registry=registry, language=language, shops=shops)
+                        registry=registry, language=language, shops=shops, music=music)
     log.info("command model=%s actions=%s language=%s latency_ms=%d status=%s changed=%s", call.model_id,
              [a.kind.value for a in actions], language, call.latency_ms, outcome.command.status,
              outcome.command.changed)
@@ -340,6 +352,7 @@ async def voice(
     act: bool = Query(True, description="false = only transcribe, change nothing"),
     person: Optional[str] = _PERSON_QUERY,
     x_sara_person: Optional[str] = Header(None),
+    x_sara_music: Optional[str] = Header(None, description="1 = this device can play music"),
     session: Session = Depends(get_session),
     registry: ModelRegistry = Depends(get_registry),
     shops: ShopRegistry = Depends(get_shop_registry),
@@ -359,7 +372,7 @@ async def voice(
         if not heard.text or not act:
             return heard, None, 0
         outcome, latency = act_on(session, registry, heard.text, heard.english, "voice", who, heard.language,
-                                  shops=shops, tone=heard.tone)
+                                  shops=shops, tone=heard.tone, music=x_sara_music == "1")
         if outcome is not None and outcome.chat_person_id is not None:  # their voice, for recognising it later
             profile_chat.keep_sample(session, outcome.chat_person_id, outcome.chat_id, audio,
                                      request.headers.get("content-type"), heard.audio.seconds)
@@ -382,13 +395,14 @@ async def voice(
                               outcome.spoken if outcome else None),
         yes_means=outcome.yes_means if outcome else None, no_means=outcome.no_means if outcome else None,
         listening=keeps_listening(outcome), details=outcome.details if outcome else None,
+        music=outcome.music if outcome else None,
     )
 
 
 @router.post("/text", response_model=VoiceResponse)
 async def text_command(body: TextCommand, person: Optional[str] = _PERSON_QUERY,
-                       x_sara_person: Optional[str] = Header(None), session: Session = Depends(get_session),
-                       registry: ModelRegistry = Depends(get_registry),
+                       x_sara_person: Optional[str] = Header(None), x_sara_music: Optional[str] = Header(None),
+                       session: Session = Depends(get_session), registry: ModelRegistry = Depends(get_registry),
                        shops: ShopRegistry = Depends(get_shop_registry)):
     """The same as speaking, for a typed command (phones, testing)."""
     text = " ".join(body.text.split())
@@ -396,7 +410,8 @@ async def text_command(body: TextCommand, person: Optional[str] = _PERSON_QUERY,
         raise HTTPException(422, "Type a command")
     who = speaker(session, x_sara_person, person)
     with http_errors():
-        outcome, latency = await run_in_threadpool(act_on, session, registry, text, None, "text", who, shops=shops)
+        outcome, latency = await run_in_threadpool(act_on, session, registry, text, None, "text", who, shops=shops,
+                                                   music=x_sara_music == "1")
     reply = outcome.reply if outcome else NOT_UNDERSTOOD
     return VoiceResponse(text=text, reply=reply, english=text, language=outcome.language if outcome else None,
                          seconds=None, model_id=None, latency_ms=latency, actions=_actions(outcome),
@@ -407,7 +422,8 @@ async def text_command(body: TextCommand, person: Optional[str] = _PERSON_QUERY,
                                                outcome.spoken if outcome else None),
                          yes_means=outcome.yes_means if outcome else None,
                          no_means=outcome.no_means if outcome else None,
-                         listening=keeps_listening(outcome), details=outcome.details if outcome else None)
+                         listening=keeps_listening(outcome), details=outcome.details if outcome else None,
+                         music=outcome.music if outcome else None)
 
 
 def _waiting(session: Session, command_id: int) -> VoiceCommand:

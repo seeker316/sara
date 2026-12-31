@@ -77,6 +77,7 @@ class Done:
     talk: Optional[str] = None
     facts: Optional[str] = None  # what a lookup found, for her to answer from
     details: Optional[str] = None  # a fuller answer for the screen (the morning summary's lines)
+    music: Optional[dict] = None  # what the HMI should play or press (it has the player): see _play_music
 
 
 @dataclass
@@ -110,6 +111,7 @@ class Changes:
     chat_id: Optional[int] = None  # the getting-to-know chat this answers, if any (not saved)
     registry: Any = None  # the models and voices, for switching them (not saved)
     shops: Any = None  # the shopping apps (app.shops.registry.ShopRegistry; not saved)
+    music: bool = False  # the device that asked can play music (not saved)
 
     def remember_lots(self, session: Session, product: Product, finished_too: bool = False) -> None:
         lots = _all_lots(session, product) if finished_too else _active_lots(session, product)
@@ -1407,6 +1409,35 @@ def _cant_do(session: Session, action: Action, changes: Changes) -> Done:
     return Done(action.kind.value, f"{_cap(reason)}." if reason else "I can't do that yet.", talk="cant_do")
 
 
+NO_MUSIC = "I can't play music from here"
+MUSIC_KINDS = ("song", "artist", "album", "playlist")
+MUSIC_CONTROLS = {"pause": "Okay, music off.", "resume": "Music's back on.", "next": "Next one.",
+                  "previous": "Going back one.", "louder": "A bit louder.", "quieter": "A bit quieter."}
+
+
+def _play_music(session: Session, action: Action, changes: Changes) -> Done:
+    """The HMI has the player, so it finds and plays this. The reply doesn't promise that it was found."""
+    if not changes.music:
+        return Done(action.kind.value, f"{NO_MUSIC}.", talk="cant_do")
+    if not action.name:
+        return Done(action.kind.value, "Okay, music on.", music={"do": "resume"})
+    kind = action.category if action.category in MUSIC_KINDS else None
+    return Done(action.kind.value, f"Okay, {action.name}.", music={
+        "do": "play", "name": action.name, "artist": action.brand, "kind": kind, "mine": action.person == "me"})
+
+
+def _control_music(session: Session, action: Action, changes: Changes) -> Done:
+    if not changes.music:
+        return Done(action.kind.value, f"{NO_MUSIC}.", talk="cant_do")
+    press = (action.name or "").lower()
+    if press == "volume" and action.amount is not None:
+        level = round(min(max(action.amount, 0), 100))
+        return Done(action.kind.value, f"Volume {level}.", music={"do": "volume", "level": level})
+    if press not in MUSIC_CONTROLS:
+        return Done(action.kind.value, "What should I do with the music?", talk="unclear")
+    return Done(action.kind.value, MUSIC_CONTROLS[press], music={"do": press})
+
+
 def _unclear(session: Session, action: Action, changes: Changes) -> Done:
     ask = (action.note or "").strip()
     if ask and not ask.endswith("?"):
@@ -1714,6 +1745,7 @@ _HANDLERS = {
     ActionKind.note_fact: _note_fact, ActionKind.get_to_know: _get_to_know,
     ActionKind.confirm: _nothing_waiting, ActionKind.cancel: _nothing_waiting,
     ActionKind.ask_people: _ask_people, ActionKind.clear_stock: _clear_stock, ActionKind.talk: _talk,
+    ActionKind.play_music: _play_music, ActionKind.control_music: _control_music,
     ActionKind.cant_do: _cant_do, ActionKind.unclear: _unclear, ActionKind.weather: _weather,
     ActionKind.look_up: _look_up, ActionKind.remind: _remind, ActionKind.ask_reminders: _ask_reminders,
     ActionKind.forget_reminder: _forget_reminder, ActionKind.my_day: _my_day, ActionKind.set_morning: _set_morning,
@@ -1819,6 +1851,7 @@ class Outcome:
     talk: Optional[str] = None  # how SARA should answer when it is talk, not a change (Done.talk)
     facts: Optional[str] = None  # what a lookup found
     details: Optional[str] = None  # a fuller answer for the screen (app.persona), not spoken
+    music: Optional[dict] = None  # what the HMI should play or press (Done.music)
 
     @property
     def pending(self) -> bool:
@@ -1830,13 +1863,14 @@ class Outcome:
 def carry_out(session: Session, text: str, english: Optional[str], actions: list[Action], *,
               confirm: bool = True, source: str = "voice", model_id: Optional[str] = None,
               latency_ms: Optional[int] = None, speaker_id: Optional[int] = None, registry: Any = None,
-              language: Optional[str] = None, shops: Any = None, chat_id: Optional[int] = None) -> Outcome:
+              language: Optional[str] = None, shops: Any = None, chat_id: Optional[int] = None,
+              music: bool = False) -> Outcome:
     """Do what was asked, or (confirm=True) check it and ask before changing anything. Logged.
     Not every change is asked about: something running out on time is saved straight away, and
     something that looks wrong ("finished" much sooner than usual) is always asked about.
     `speaker_id`: who is speaking, when the device or request says; "my soap" is theirs."""
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=speaker_id, registry=registry, shops=shops, chat_id=chat_id)
+                      speaker_id=speaker_id, registry=registry, shops=shops, chat_id=chat_id, music=music)
     actions = _with_shopping(_merge(actions))
     results = _run(session, actions, changes, questions_first=confirm)
     if any(d.talk is None for _, d in results):  # something was done: chat around it isn't a reply of its own
@@ -1892,7 +1926,8 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
     session.commit()
     session.refresh(command)
     return Outcome(reply=command.reply, done=done, command=command, yes_means=yes_means, no_means=no_means,
-                   language=language, talk=talk, facts=facts, details=details)
+                   language=language, talk=talk, facts=facts, details=details,
+                   music=next((d.music for d in done if d.music), None))
 
 
 # Only her name ("SARA", "Hey SARA"): answered at once, without a model
@@ -1974,7 +2009,8 @@ def pending_command(session: Session, max_age_seconds: float) -> Optional[VoiceC
 
 
 _TALK_ONLY = {ActionKind.talk.value, ActionKind.weather.value, ActionKind.look_up.value, ActionKind.cant_do.value,
-              ActionKind.my_day.value, ActionKind.ask_reminders.value}
+              ActionKind.my_day.value, ActionKind.ask_reminders.value, ActionKind.play_music.value,
+              ActionKind.control_music.value}
 
 
 def _just_talk(command: VoiceCommand) -> bool:
