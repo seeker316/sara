@@ -1,6 +1,7 @@
 """SARA backend entry point. Run: uvicorn app.main:app --reload  (API page at /docs)"""
 
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
@@ -44,7 +45,20 @@ async def lifespan(_app: FastAPI):
     prune_backups()  # restore-defaults backups older than SARA_RESET_BACKUP_DAYS
     with Session(get_engine()) as session:
         stores.seed_default_stores(session)
+    threading.Thread(target=_enrol_voices, name="voiceid-enrol", daemon=True).start()
     yield
+
+
+def _enrol_voices() -> None:
+    """Voiceprints for kept recordings that have none (the first start, or a new speaker model)."""
+    from app.voiceid import engine, prints
+    if not engine.enabled():
+        return
+    try:
+        with Session(get_engine()) as session:
+            prints.enrol_samples(session)
+    except Exception as exc:  # never stops SARA from starting
+        logging.getLogger("sara.voiceid").warning("voiceid: enrolling kept recordings failed: %s", exc)
 
 
 app = FastAPI(title="SARA backend", version=__version__, lifespan=lifespan)

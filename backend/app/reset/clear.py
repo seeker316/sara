@@ -25,7 +25,7 @@ from app.db.models import Product, Setting, VoiceCommand, utcnow
 
 log = logging.getLogger("sara.reset")
 
-CLEARED = ("person", "formerperson", "personfact", "voicesample", "bond", "profilechat", "preference", "dietrule",
+CLEARED = ("person", "formerperson", "personfact", "voicesample", "voiceprint", "bond", "profilechat", "preference", "dietrule",
            "qualitywant", "categorystyle", "tastesignal", "tastequestion", "shopchoice", "routine", "stocklot",
            "stockevent", "shoppingitem", "reminder", "setting")
 BARRIER = "reset_after_command"  # Setting: undo never reaches commands from before the last reset

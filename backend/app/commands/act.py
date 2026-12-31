@@ -77,6 +77,7 @@ class Done:
     talk: Optional[str] = None
     facts: Optional[str] = None  # what a lookup found, for her to answer from
     details: Optional[str] = None  # a fuller answer for the screen (the morning summary's lines)
+    needs_speaker: Optional[Action] = None  # NeedSpeaker: the action to do once it's known who spoke
 
 
 @dataclass
@@ -84,6 +85,7 @@ class Changes:
     """Rows created and values replaced by one command, for undo."""
 
     max_event_before: int = 0
+    unsure: bool = False  # the voice sounded like someone, but SARA wasn't sure who (app.voiceid)
     lots_created: list[int] = field(default_factory=list)
     events_created: list[int] = field(default_factory=list)
     products_created: list[int] = field(default_factory=list)
@@ -141,6 +143,11 @@ class Changes:
 
 class NeedMore(Exception):
     """Not enough was said to act; the message asks for what's missing. Raised before any write."""
+
+
+class NeedSpeaker(NeedMore):
+    """It depends on who is speaking, and nobody knows ("my soap" from the shared screen). When
+    SARA wasn't sure of the voice, she asks who it was instead (app.api.voice), then does it."""
 
 
 def _iso(value: Optional[datetime]) -> Optional[str]:
@@ -244,7 +251,7 @@ def _person(session: Session, said: str, changes: Changes) -> Person:
     if key in _ME:
         speaker = session.get(Person, changes.speaker_id) if changes.speaker_id is not None else None
         if speaker is None:
-            raise NeedMore("Who is speaking? Say the name, for example \"Raj's soap\".")
+            raise NeedSpeaker("Who is speaking? Say the name, for example \"Raj's soap\".")
         return speaker
     found = people_names.matching(session, said)
     if len(found) > 1:
@@ -1083,6 +1090,8 @@ def _subject(session: Session, action: Action, changes: Changes) -> Optional[Per
     if not action.person:
         return None
     if action.person.strip().lower() in _ME and changes.speaker_id is None:
+        if changes.unsure:  # someone's voice, not sure whose: ask rather than make it the home's
+            raise NeedSpeaker("Whose taste is that? Say the name, for example \"Raj likes Amul\".")
         return None
     return _person(session, action.person, changes)
 
@@ -1356,7 +1365,7 @@ def _get_to_know(session: Session, action: Action, changes: Changes) -> Done:
     """Start the getting-to-know chat (app.profile.chat starts it once this is done)."""
     said = action.person or "me"
     if said.strip().lower() in _ME and changes.speaker_id is None:
-        raise NeedMore("Who should I get to know? Say \"get to know Raj\", with the name.")
+        raise NeedSpeaker("Who should I get to know? Say \"get to know Raj\", with the name.")
     person = _person(session, said, changes)
     return Done(action.kind.value, "", person_id=person.id)
 
@@ -1457,7 +1466,9 @@ def _whom(session: Session, action: Action, changes: Changes, ask: str) -> Optio
         if changes.speaker_id is not None:
             return session.get(Person, changes.speaker_id)
         if said and ask:
-            raise NeedMore(ask)
+            raise NeedSpeaker(ask)
+        if said and changes.unsure:  # "what's my day?": theirs, once she knows who
+            raise NeedSpeaker("Who is asking? Say the name.")
         return None
     return _person(session, said, changes)
 
@@ -1480,7 +1491,7 @@ def _remind(session: Session, action: Action, changes: Changes) -> Done:
                   flags=re.I)  # "take my vitamins" is said to them: "take your vitamins"
     said = (action.person or "").strip()
     if said.lower() in _ME and changes.speaker_id is None:
-        raise NeedMore(f"Who should I remind to {what}? Say the name, for example \"remind Raj to {what}\".")
+        raise NeedSpeaker(f"Who should I remind to {what}? Say the name, for example \"remind Raj to {what}\".")
     person = _person(session, said, changes) if said else None
     if not action.when:
         raise NeedMore(f"When should I remind {_for_words(person, changes)} to {what}?")
@@ -1748,6 +1759,8 @@ def _run(session: Session, actions: list[Action], changes: Changes,
             continue
         try:
             results.append((action, handler(session, action, changes)))
+        except NeedSpeaker as exc:  # raised before writing anything
+            results.append((action, Done(action.kind.value, str(exc), needs_speaker=action)))
         except NeedMore as exc:  # raised before writing anything
             results.append((action, Done(action.kind.value, str(exc))))
         except (StockError, UnitError) as exc:
@@ -1830,13 +1843,14 @@ class Outcome:
 def carry_out(session: Session, text: str, english: Optional[str], actions: list[Action], *,
               confirm: bool = True, source: str = "voice", model_id: Optional[str] = None,
               latency_ms: Optional[int] = None, speaker_id: Optional[int] = None, registry: Any = None,
-              language: Optional[str] = None, shops: Any = None, chat_id: Optional[int] = None) -> Outcome:
+              language: Optional[str] = None, shops: Any = None, chat_id: Optional[int] = None,
+              unsure: bool = False) -> Outcome:
     """Do what was asked, or (confirm=True) check it and ask before changing anything. Logged.
     Not every change is asked about: something running out on time is saved straight away, and
     something that looks wrong ("finished" much sooner than usual) is always asked about.
     `speaker_id`: who is speaking, when the device or request says; "my soap" is theirs."""
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
-                      speaker_id=speaker_id, registry=registry, shops=shops, chat_id=chat_id)
+                      speaker_id=speaker_id, registry=registry, shops=shops, chat_id=chat_id, unsure=unsure)
     actions = _with_shopping(_merge(actions))
     results = _run(session, actions, changes, questions_first=confirm)
     if any(d.talk is None for _, d in results):  # something was done: chat around it isn't a reply of its own

@@ -20,6 +20,9 @@ dependencies = [
     "pypdfium2>=4.30",
     # Speech: local voices (app/speech/engines/piper.py)
     "piper-tts>=1.9,<2",
+    # Knowing who speaks from their voice (app.voiceid); numpy comes with it
+    "sherpa-onnx>=1.12,<3",
+    "numpy>=1.24",
 ]
 
 [project.optional-dependencies]

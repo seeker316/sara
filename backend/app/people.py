@@ -14,7 +14,7 @@ from typing import Optional
 
 from sqlmodel import Session, col, func, select
 
-from app.db.models import Bond, FormerPerson, Person, PersonFact, VoiceSample, utcnow
+from app.db.models import Bond, FormerPerson, Person, PersonFact, Voiceprint, VoiceSample, utcnow
 
 
 def _cap(word: str) -> str:
@@ -96,12 +96,13 @@ def remember(session: Session, person: Person) -> Optional[FormerPerson]:
     bonds = session.exec(select(Bond).where(Bond.person_id == person.id)).all()
     facts = session.exec(select(PersonFact).where(PersonFact.person_id == person.id)).all()
     samples = session.exec(select(VoiceSample).where(VoiceSample.person_id == person.id)).all()
+    voiceprints = session.exec(select(Voiceprint).where(Voiceprint.person_id == person.id)).all()
     if not facts and not samples and not any(b.talks for b in bonds):
         return None
     former = FormerPerson(name=person.name, first_name=first_name(person), last_name=person.last_name)
     session.add(former)
     session.flush()
-    for row in [*bonds, *facts, *samples]:
+    for row in [*bonds, *facts, *samples, *voiceprints]:
         row.person_id, row.former_id = None, former.id
         if hasattr(row, "chat_id"):
             row.chat_id = None  # their chats go
@@ -136,7 +137,7 @@ def reconnect(session: Session, person: Person, former: FormerPerson, now: Optio
             session.flush()
         old.person_id, old.former_id, old.returned_at = person.id, None, now
         session.add(old)
-    for table in (PersonFact, VoiceSample):
+    for table in (PersonFact, VoiceSample, Voiceprint):
         for row in session.exec(select(table).where(table.former_id == former.id)).all():
             row.person_id, row.former_id = person.id, None
             session.add(row)

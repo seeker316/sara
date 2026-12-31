@@ -3,11 +3,14 @@ they should need a login later (planned with the rest of the security work).
 
 Getting to know someone on the screen (app.profile.chat): POST /people/{id}/chat starts the
 chat, /chat/answer takes each answer, /chat/stop ends it. By voice it starts on its own after
-"add Raj". What SARA knows about someone that isn't a taste is under /people/{id}/about."""
+"add Raj". What SARA knows about someone that isn't a taste is under /people/{id}/about.
+"Learn my voice" (app.voiceid): GET /people/{id}/voice for sentences to read, POST a recording of
+each to /people/{id}/voice."""
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, update
 from sqlmodel import Session, SQLModel, col, select
@@ -21,7 +24,8 @@ from app.api.speech import speech_url
 from app.commands.act import FACT_TOPICS, PENDING
 from app.config import get_settings
 from app.db.models import (CategoryStyle, DietRule, Person, PersonFact, Preference, ProfileChat, QualityWant, Reminder,
-                           Routine, ShoppingItem, StockLot, TasteQuestion, TasteSignal, VoiceCommand, VoiceSample)
+                           Routine, ShoppingItem, StockLot, TasteQuestion, TasteSignal, VoiceCommand, Voiceprint,
+                           VoiceSample)
 from app.db.session import get_session
 from app.persona import bond as bonds
 from app.profile import chat as profile_chat
@@ -97,7 +101,7 @@ def rename_person(person_id: int, body: PersonUpdate, session: Session = Depends
 
 # their own rows, deleted with them
 _THEIRS = ("routine", "preference", "dietrule", "qualitywant", "categorystyle", "tastesignal", "tastequestion",
-           "personfact", "profilechat", "voicesample", "bond")
+           "personfact", "profilechat", "voicesample", "voiceprint", "bond")
 
 
 @router.delete("/{person_id}", response_model=PersonDeleted)
@@ -139,6 +143,8 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
     samples -= session.exec(select(func.count()).select_from(VoiceSample).where(
         VoiceSample.former_id == former.id)).one() if former else 0
     profile_chat.forget_chats(session, person.id)
+    for print_ in session.exec(select(Voiceprint).where(Voiceprint.person_id == person.id)).all():
+        session.delete(print_)  # not remembered: their voice goes too
     bonds.forget(session, person.id)
     if give_to is not None:
         session.execute(update(StockLot).where(StockLot.owner_id == person.id).values(owner_id=give_to))
@@ -258,6 +264,83 @@ def delete_fact(person_id: int, fact_id: int, session: Session = Depends(get_ses
         raise HTTPException(404, "No such fact")
     session.delete(row)
     session.commit()
+
+
+# ---------- learn my voice ----------
+
+SENTENCES = (
+    "Hi SARA, add two litres of milk to the shopping list, please.",
+    "Remind me to call mom at six in the evening.",
+    "Kal subah saat baje mujhe gym yaad dilana.",
+    "What's the weather like today, and what's my day looking like?",
+    "Mera sabun khatam hone wala hai, usse list mein daal do.",
+)
+ENOUGH = 3  # voiceprints for SARA to know a voice
+MAX_RECORDING = 2 * 1024 * 1024
+
+
+class VoiceRead(BaseModel):
+    """How well SARA knows someone's voice (from their chat answers, these recordings and
+    commands she was sure about). Everything stays on this box."""
+
+    enabled: bool  # false: no speaker model on this box, voices aren't recognised
+    prints: int
+    enough: bool  # she knows the voice
+    sentences: list[str]  # to read aloud, one recording each
+
+
+class VoiceLearnt(VoiceRead):
+    kept: bool  # this recording was used (false: too short, too quiet, or not a WAV)
+    sounds_like: Optional[str] = None  # set when it sounded clearly like someone else: say so
+
+
+def _voice_read(session: Session, person_id: int) -> dict:
+    from app import voiceid
+    from app.voiceid import prints
+    count = prints.count(session, person_id)
+    return {"enabled": voiceid.enabled(), "prints": count, "enough": count >= ENOUGH, "sentences": list(SENTENCES)}
+
+
+@router.get("/{person_id}/voice", response_model=VoiceRead)
+def get_voice(person_id: int, session: Session = Depends(get_session)):
+    """How well SARA knows their voice, and sentences to read for "learn my voice"."""
+    _get(session, person_id)
+    return _voice_read(session, person_id)
+
+
+@router.post("/{person_id}/voice", response_model=VoiceLearnt)
+async def learn_voice(person_id: int, request: Request, session: Session = Depends(get_session)):
+    """One "learn my voice" recording (the raw WAV as the body, a sentence read aloud): kept on
+    this box as theirs, like their chat answers."""
+    from app import voiceid
+    from app.voiceid import engine, match, prints
+    person = _get(session, person_id)
+    if not voiceid.enabled():
+        raise HTTPException(409, "Voices aren't recognised on this box (no speaker model)")
+    from app.speech.transcribe import AudioError, inspect_audio
+    audio = await request.body()
+    if len(audio) > MAX_RECORDING:
+        raise HTTPException(413, "The recording is too large")
+    try:
+        seconds = inspect_audio(audio).seconds
+    except AudioError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    def run() -> dict:
+        vector = engine.embed(audio)
+        if vector is None:
+            return {**_voice_read(session, person_id), "kept": False}
+        heard = match.identify(session, vector)
+        other = session.get(Person, heard.person_id) if heard.confident and heard.person_id != person.id else None
+        if other is not None:  # it's someone else's voice: not kept as theirs
+            return {**_voice_read(session, person_id), "kept": False, "sounds_like": people.first_name(other)}
+        sample = profile_chat.keep_sample(session, person.id, None, audio, request.headers.get("content-type"),
+                                          seconds)
+        prints.add(session, vector, "learn", person.id, voice_sample_id=sample.id if sample else None)
+        session.commit()
+        return {**_voice_read(session, person_id), "kept": True}
+
+    return await run_in_threadpool(run)
 
 
 @router.get("/{person_id}/voice-samples", response_model=list[VoiceSampleRead])

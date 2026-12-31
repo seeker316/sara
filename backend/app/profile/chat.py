@@ -35,8 +35,8 @@ from app.ai.usage import note_call
 from app.commands.act import DONE, PENDING, Done, Outcome, carry_out, undo_last
 from app.commands.understand import Action, ActionKind, display_name
 from app.config import get_settings
-from app.db.models import (DietRule, Person, PersonFact, Preference, Product, ProfileChat, VoiceCommand, VoiceSample,
-                           as_utc, utcnow)
+from app.db.models import (DietRule, Person, PersonFact, Preference, Product, ProfileChat, VoiceCommand, Voiceprint,
+                           VoiceSample, as_utc, utcnow)
 from app.prefs.score import LIKINGS, rule_text
 
 log = logging.getLogger("sara.profile")
@@ -527,6 +527,14 @@ def _name_said(session: Session, chat: ProfileChat, text: str, english: Optional
     return outcome
 
 
+def _sounds_different(session: Session, person: Person, former) -> bool:
+    """Their voice so far clearly isn't the voice of the person SARA remembers (app.voiceid).
+    False when there isn't enough of either to tell."""
+    from app.voiceid import match, prints
+    score = match.sounds_like(prints.of(session, person.id), prints.of(session, former_id=former.id))
+    return score is not None and score < get_settings().voiceid_maybe
+
+
 def _answer_about_name(session: Session, chat: ProfileChat, person: Person, text: str, english: Optional[str],
                        language: Optional[str], force: bool) -> tuple[Optional[Outcome], int]:
     """The answer to "what's your last name?" or "are you the Raj Sharma who was here before?".
@@ -542,7 +550,13 @@ def _answer_about_name(session: Session, chat: ProfileChat, person: Person, text
         former = people.former_match(session, person)
         if yes is None or former is None:
             return _not_about_name(session, chat, text, english, language, force)
-        if yes:
+        if yes and _sounds_different(session, person, former):
+            person.former_answered_at = now  # "yes", but not their voice: a fresh start
+            session.add(person)
+            chat.status, chat.question = FINISHED, None
+            reply = f"Hmm, you don't sound like the {first} I knew. Nice to meet you, {first}!"
+            log.info("person %d said they were former %d, but the voice is different", person.id, former.id)
+        elif yes:
             people.reconnect(session, person, former, now)
             chat.status, chat.question = FINISHED, None
             reply = f"I knew it! Welcome back, {first}.{_remembered(session, person)}"
@@ -640,6 +654,10 @@ def delete_samples(session: Session, person_id: int) -> int:
     """Delete someone's kept recordings, files too. Not committed."""
     data_dir = get_settings().data_dir
     samples = session.exec(select(VoiceSample).where(VoiceSample.person_id == person_id)).all()
+    ids = [s.id for s in samples]
+    for print_ in session.exec(select(Voiceprint).where(col(Voiceprint.voice_sample_id).in_(ids))).all() if ids else []:
+        session.delete(print_)  # the voiceprints made from them go with them
+    session.flush()
     for sample in samples:
         try:
             (data_dir / sample.path).unlink(missing_ok=True)

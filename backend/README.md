@@ -33,6 +33,7 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | Voice | `POST /voice` (a recording -> what was said and what SARA did), `POST /voice/text`, `POST /voice/{id}/confirm` and `/cancel`, `POST /voice/undo`, `GET /voice/history` |
 | AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models), `GET /ai/usage?days=7` (calls, tokens, cost) |
 | Home | `GET/PUT /home` (the city used for the weather) |
+| Voices | `GET/POST /people/{id}/voice` (learn my voice); `speaker` on `/voice` answers |
 | Planner | `GET/POST /reminders`, `PATCH/DELETE /reminders/{id}`, `GET /announcements`, `POST /announcements/{id}/said`; `PATCH /people/{id}` `morning_at`; `PUT /home` `summary_at`, `quiet_from`, `quiet_until` |
 | Reset | `GET /reset`, `POST /reset/start`, `POST /reset/{id}/confirm` (restore defaults, approved by two emailed codes) |
 
@@ -400,6 +401,30 @@ Each person's day (`app/planner/`). Times are local (the box's time zone), kept 
   summary time and quiet hours back.
 - Cost: one model call per reminder said (and per nudge), one for the household summary a day,
   and one per person who talks to her before noon; the weather is free.
+
+## Knowing who is talking (voice recognition)
+
+`app/voiceid/`: on the Jetson only, no cloud and no cost per command.
+- A speaker model (3D-Speaker CAM++, ~30 MB, via sherpa-onnx on the CPU) turns a recording into a
+  voiceprint. Put the `.onnx` file in `voiceid/` next to models.yaml (on the Jetson,
+  `/srv/sara/config/voiceid/`), or set `SARA_VOICEID_MODEL` (`off` turns it off). Without it,
+  nothing changes.
+- Each person's prints come from their kept chat answers (made at startup for old ones), "learn
+  my voice" (`GET`/`POST /people/{id}/voice`), and `/voice` commands she was sure about (with the
+  picker agreeing, or none), at most 30 of those per person.
+- Every `/voice` recording is compared while it is transcribed (about 0.1 s). A person's score is
+  the mean of their 3 best matches. She is sure at `SARA_VOICEID_SURE` with a lead of
+  `SARA_VOICEID_MARGIN` over the next person; unsure from `SARA_VOICEID_MAYBE`; below that, it's
+  nobody she knows.
+- Sure: that person, even when the picker says someone else. Unsure: the picker, if any. With no
+  picker, and only when it matters ("remind me", "my soap", "what's my day?", tastes, her good
+  morning summary), she asks "Sorry, I couldn't quite tell who that was. Prateek or Raj?". The
+  answer (the name said or typed, a button, or a voice she's sure of) has what waited done as
+  them. Anything else drops the question.
+- The answer has `speaker` (`id`, `name`, `how`: voice / picker / asked, `sure`).
+- Prints are deleted with the person (kept with them when SARA remembers someone deleted), with
+  their deleted recordings, and by restore defaults. A returning person who says "yes, that's
+  me" but clearly sounds like someone else gets a fresh start.
 
 ## Restore defaults
 

@@ -362,6 +362,8 @@ class VoiceCommand(SQLModel, table=True):
     latency_ms: Optional[int] = None
     created_at: datetime = Field(default_factory=utcnow, index=True)
     undone_at: Optional[datetime] = None
+    # JSON, while SARA waits to hear who said it (app.voiceid): {"candidates": [ids], "actions": [...]}
+    asked_who: Optional[str] = None
 
 
 class Preference(SQLModel, table=True):
@@ -568,6 +570,24 @@ class VoiceSample(SQLModel, table=True):
     path: str  # relative to the data folder
     seconds: Optional[float] = None
     chat_id: Optional[int] = Field(default=None, foreign_key="profilechat.id")
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class Voiceprint(SQLModel, table=True):
+    """What a person's voice sounds like to SARA's speaker model: one embedding from one
+    recording (app.voiceid). Made and kept on the Jetson only. `person_id` and `former_id` both
+    empty: from a recording she asked "who was that?" about (`command_id`), not answered yet."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    former_id: Optional[int] = Field(default=None, foreign_key="formerperson.id", index=True)  # deleted: remembered
+    embedding: bytes  # float32, unit length
+    model: str  # the speaker model's file name: prints from another model aren't compared
+    # sample (a kept chat answer), learn ("learn my voice"), command (a /voice recording she
+    # was sure about), asked (one she asked about and was told)
+    source: str = "sample"
+    voice_sample_id: Optional[int] = Field(default=None, foreign_key="voicesample.id")
+    command_id: Optional[int] = Field(default=None, foreign_key="voicecommand.id")
     created_at: datetime = Field(default_factory=utcnow)
 
 

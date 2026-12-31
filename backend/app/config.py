@@ -99,6 +99,13 @@ class Settings(BaseSettings):
     # recognising who is speaking later; at most this many per person.
     keep_voice_samples: bool = True
     voice_samples_max: int = 20
+    # Knowing who speaks from their voice (app.voiceid): the speaker model (an .onnx file; empty =
+    # the first one in voiceid/ next to models.yaml, "off" = not used) and how sure is sure:
+    # cosine scores against a person's voiceprints (from the voice test on 2026-12-31)
+    voiceid_model: Optional[str] = None
+    voiceid_sure: float = 0.50
+    voiceid_maybe: float = 0.30
+    voiceid_margin: float = 0.12
     # SARA's personality (app.persona): every reply said her way, with her own mood and a bond
     # with each person that grows with how they treat her. Off: plain replies. One more model
     # call per reply (empty = the command model); slower than this many seconds: the plain reply.
@@ -189,6 +196,20 @@ class Settings(BaseSettings):
         except FileNotFoundError:
             return own
         return beside if beside.is_dir() else own
+
+    def resolve_voiceid_model(self) -> Optional[Path]:
+        """The speaker model file, or None when there is none (voices aren't recognised)."""
+        if (self.voiceid_model or "").strip().lower() == "off":
+            return None
+        if self.voiceid_model:
+            path = Path(self.voiceid_model)
+            return path if path.is_file() else None
+        try:
+            folder = self.resolve_models_file().parent / "voiceid"
+        except FileNotFoundError:
+            return None
+        found = sorted(folder.glob("*.onnx")) if folder.is_dir() else []
+        return found[0] if found else None
 
     def resolve_models_file(self) -> Path:
         if self.models_file is not None:

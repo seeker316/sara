@@ -30,6 +30,8 @@ Status: ✅ done, ◐ partly, ✗ not yet.
 8. **Each person's own stock and list items.**
 9. **Reminders and the morning summary:** poll `/announcements`, say what's due with the mic
    left open after reminders, and turn the music down while SARA speaks (section 10).
+10. **Knowing voices:** show `speaker`, the name buttons for "Prateek or Raj?", and the "Learn my
+   voice" card (section 11).
 
 ## 1. Voice
 
@@ -220,20 +222,18 @@ New in the backend. Nothing changes on existing screens.
 By voice, all of this already works ("remind me to call mom at 6", "every month on the 5th remind
 us to pay rent", "baad mein", "move the gym reminder to 8", "what's my day?").
 
-## Coming next: SARA knows who is talking from their voice
+## 11. SARA knows who is talking from their voice
 
-Being built in the backend now. The calls aren't final; this is what the screen will need.
+New in the backend. The voice is compared on the Jetson only; nothing is sent anywhere.
 
-- **Who SARA thinks is talking.** The `/voice` answer will say who she thinks spoke and how sure
-  she was. Show it small, for example "Talking to Prateek".
-- **When she isn't sure, she asks herself, in her own words.** For example: "Sorry, I couldn't
-  quite tell who that was. Prateek or Raj?" Show it like any of her questions, with the names as
-  the buttons (as with the either-or labels). Picking a name in the person picker answers it too.
-- **Voice or picker.** When the picker shows one person but she's sure from the voice it's
-  someone else, the voice wins. When she isn't sure, the picker wins.
-- **"Learn my voice" on each person's card.** It shows a few sentences to read aloud and records
-  each one. It's optional: she also learns from the get-to-know chats.
-- **No "forget my voice" button yet.** That waits for authentication, like rename and delete.
+| What | How | Status |
+|---|---|---|
+| Who SARA thinks is talking | The `/voice` (and `/voice/text`) answer has `speaker`: `{id, name, first_name, how, sure}`, or null when she doesn't know. Show it small, e.g. "Talking to Prateek". `how` is `voice` (she knew the voice), `picker` (the picker or phone said) or `asked` (she asked). When `how` is `voice` and the picker shows someone else, move the picker to them. | ✗ new |
+| Voice or picker | Nothing to build: when she's sure of the voice, it wins over the picker; when she isn't, the picker wins. Keep sending `X-Sara-Person`. | ✓ backend |
+| "Prateek or Raj?" | When she isn't sure and it matters ("remind me", "my soap", "what's my day?"), the reply asks "Sorry, I couldn't quite tell who that was. Prateek or Raj?", with `yes_means` / `no_means` set to the two names. Show the names as the two buttons: ✓ (`POST /voice/{command_id}/confirm`) is the first name, ✗ (`/cancel`) the second. Saying or typing the name works too. With three names, they're in `details`; with one, it's a plain yes/no ("Was that you, Raj?"). `listening` is true. | ✗ new |
+| "Learn my voice" on each person's card | `GET /people/{id}/voice` gives `enabled` (false: no speaker model on the box, hide the card), `prints`, `enough` and 5 `sentences`. Show one sentence at a time with a record button; send each recording as the body of `POST /people/{id}/voice` (WAV). The answer has the new `prints` / `enough`, `kept` (false: too short or quiet, "try again") and `sounds_like` (it sounded like someone else: "That sounded like Raj. Is Prateek reading?"). At `enough`, show "SARA knows your voice". It's optional: she also learns from the getting-to-know chats and from commands she's sure about. | ✗ new |
+
+**No "forget my voice" button yet.** That waits for authentication, like rename and delete.
 
 ## Coming later (nothing to build yet)
 

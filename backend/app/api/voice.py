@@ -9,7 +9,10 @@ Changes wait for a yes (SARA_VOICE_CONFIRM): the reply asks "Add 2 L of Milk? Sa
 /cancel from a button) decides. A new request instead of yes/no drops the waiting one.
 
 Who is speaking, when known, comes with the request: the X-Sara-Person header or ?person=
-(a name or person id, e.g. the phone's owner). Then "my soap" is theirs.
+(a name or person id, e.g. the phone's owner). Then "my soap" is theirs. A recording's voice is
+also compared with everyone's voiceprints (app.voiceid): a voice SARA is sure of wins over the
+picker; when she isn't sure and it matters, she asks who it was, then does it as them. `speaker`
+says who she took it to be, and how.
 
 Every answer has a `speech_url`: GET it for the reply spoken (a WAV), in the voice in use.
 The models used are the ones chosen in /settings (or by voice), else the .env ones.
@@ -34,7 +37,7 @@ from app.ai.registry import ModelRegistry, get_registry
 from app.shops.registry import ShopRegistry, get_shop_registry
 from app.api.ai import http_errors
 from app.api.speech import speech_url, spoken_target
-from app.commands.act import (CANCELLED, DONE, EXPIRED, PENDING, Outcome, answer_my_name, cancel_command,
+from app.commands.act import (CANCELLED, DONE, EXPIRED, PENDING, Done, Outcome, answer_my_name, cancel_command,
                               carry_out, confirm_command, only_my_name, pending_command, recent_exchanges,
                               recent_question, stops, undo_last, yes_or_no)
 from app.commands.understand import ActionKind
@@ -48,6 +51,10 @@ from app.db.models import Person, Product, Store, VoiceCommand
 from app.db.session import get_session
 from app.speech.language import NAMES, SCRIPTS
 from app.speech.transcribe import AudioError, transcribe
+from app import voiceid
+from app.voiceid import VoiceMatch
+from app.voiceid import prints as voiceprints
+from app.voiceid import who as asking
 
 log = logging.getLogger("sara.voice")
 
@@ -63,6 +70,16 @@ class ActionInfo(BaseModel):
     changed: bool  # whether anything changed (stock, the list, routines, people)
     product_id: Optional[int]
     product: Optional[str]
+
+
+class SpeakerInfo(BaseModel):
+    """Who SARA took the speaker to be."""
+
+    id: int
+    name: str
+    first_name: str
+    how: str  # voice (she knew the voice), picker (the screen or phone said), asked (she asked)
+    sure: Optional[float] = None  # how much it sounded like them, 0..1, when the voice was compared
 
 
 class VoiceResponse(BaseModel):
@@ -86,6 +103,7 @@ class VoiceResponse(BaseModel):
     # answer without "Hey SARA" again
     listening: bool = False
     details: Optional[str] = None  # a fuller answer for the screen (a recipe's steps); not spoken
+    speaker: Optional[SpeakerInfo] = None  # who she took it to be; None when nobody is known
 
 
 class TextCommand(BaseModel):
@@ -171,22 +189,113 @@ def _switchable(session: Session, registry: ModelRegistry, shops: Optional[ShopR
 def act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str],
            source: str, person: Optional[Person] = None,
            language: Optional[str] = None, shops: Optional[ShopRegistry] = None,
-           tone: Optional[str] = None) -> tuple[Optional[Outcome], int]:
+           tone: Optional[str] = None, voice: Optional[VoiceMatch] = None) -> tuple[Optional[Outcome], int]:
     """Understand and carry out a command, or answer the question SARA is waiting on (a yes or no,
     or a getting-to-know question: app.profile.chat). A failing model doesn't lose what was
     heard: the reply says so instead. Returns the outcome and the model's latency (0 when no
     model was needed). `language`: what it was said in, when the speech model knows; the
     outcome's `language` is what the reply should be said in. The reply is then said SARA's way
-    (app.persona); `tone`: how their voice sounded."""
+    (app.persona); `tone`: how their voice sounded. `voice`: whom the recording sounded like
+    (app.voiceid): when it's unsure and the command needs to know, she asks who it was."""
     if only_my_name(text) or only_my_name(english):  # "सारा" too, through its English
         return answer_my_name(session, text, english, source=source, speaker_id=person.id if person else None,
                               language=language), 0
-    outcome, latency = _act_on(session, registry, text, english, source, person, language, shops)
+    unsure = _unsure(session, person, voice)
+    outcome, latency = _act_on(session, registry, text, english, source, person, language, shops, bool(unsure))
     outcome = profile_chat.follow_up(session, outcome)
     if outcome is not None and getattr(outcome, "chat_person_id", None):  # a chat answer is theirs
         person = session.get(Person, outcome.chat_person_id) or person
+    elif person is None:
+        outcome = asking.ask(session, outcome, unsure)
     outcome = good_morning(session, outcome, person)
     return tell_missed(session, her_way(session, registry, outcome, text, person, tone), person), latency
+
+
+def _unsure(session: Session, person: Optional[Person], voice: Optional[VoiceMatch]) -> list[Person]:
+    """Whom the voice may be, when nobody is known and SARA isn't sure."""
+    if person is not None or voice is None:
+        return []
+    found = [session.get(Person, pid) for pid in voice.candidates]
+    return [p for p in found if p is not None]
+
+
+def choose(session: Session, picked: Optional[Person], voice: Optional[VoiceMatch]) -> tuple[Optional[Person],
+                                                                                             Optional[str]]:
+    """Who is speaking: a voice SARA is sure of, else the picker's person, else nobody."""
+    if voice is not None and voice.confident and voice.person_id is not None:
+        heard = session.get(Person, voice.person_id)
+        if heard is not None:
+            if picked is not None and picked.id != heard.id:
+                log.info("voice says person %d, the picker said %d: the voice wins", heard.id, picked.id)
+            return heard, "voice"
+    return (picked, "picker") if picked is not None else (None, None)
+
+
+def learn(session: Session, outcome: Optional[Outcome], voice: Optional[VoiceMatch], picked: Optional[Person],
+          how: Optional[str], kept_sample: bool) -> None:
+    """Keep the recording's voiceprint: as theirs when SARA was sure (and the picker agreed), or
+    for later when she asked who it was."""
+    if voice is None or outcome is None:
+        return
+    if how == "voice" and not kept_sample and (picked is None or picked.id == voice.person_id):
+        voiceprints.add(session, voice.vector, "command", voice.person_id, command_id=outcome.command.id)
+    elif outcome.command.asked_who:
+        voiceprints.add(session, voice.vector, "asked", None, command_id=outcome.command.id)
+    session.commit()
+
+
+def run_as(session: Session, registry: ModelRegistry, row: VoiceCommand, person: Person, source: str,
+           voice: Optional[VoiceMatch] = None, shops: Optional[ShopRegistry] = None,
+           tone: Optional[str] = None) -> Outcome:
+    """They said who it was: what waited on it is done as them, and their voice is learnt."""
+    waiting_actions = asking.actions(row)
+    asking.answered(session, row)
+    voiceprints.claim(session, row.id, person.id)
+    if voice is not None:
+        voiceprints.add(session, voice.vector, "asked", person.id, command_id=row.id)
+    session.commit()
+    outcome = carry_out(session, row.text, row.english, waiting_actions, confirm=get_settings().voice_confirm,
+                        source=source, speaker_id=person.id, registry=registry, language=row.language, shops=shops)
+    outcome.language = row.language or outcome.language
+    outcome = profile_chat.follow_up(session, outcome)
+    outcome = good_morning(session, outcome, person)
+    return tell_missed(session, her_way(session, registry, outcome, row.text, person, tone), person)
+
+
+def answer_who(session: Session, registry: ModelRegistry, text: str, english: Optional[str], source: str,
+               language: Optional[str], shops: Optional[ShopRegistry] = None, voice: Optional[VoiceMatch] = None,
+               tone: Optional[str] = None) -> Optional[tuple[Outcome, Optional[Person]]]:
+    """The answer to "who was that?", if SARA asked and this is one: the outcome, and who it was.
+    Anything else drops the question (None: it's a command of its own)."""
+    row = asking.waiting(session)
+    if row is None:
+        return None
+    person = asking.answered_by(session, row, text, english, voice)
+    if person is not None:
+        log.info("command %d was person %d (they said)", row.id, person.id)
+        return run_as(session, registry, row, person, source, voice, shops, tone), person
+    said_no, still = asking.said_no(row, session, text, english), asking.actions(row)
+    asking.answered(session, row)
+    if said_no:  # "was that you, Raj?" "no": who then?
+        reply = asking.question([])
+        command = VoiceCommand(source=source, text=row.text, english=row.english, language=row.language,
+                               reply=reply, status=DONE, asked_who=json.dumps(
+                                   {"candidates": [], "actions": [a.model_dump(mode="json") for a in still]}))
+        session.add(command)
+        session.commit()
+        session.refresh(command)
+        return Outcome(reply=reply, done=[Done(ActionKind.unclear.value, reply)], command=command,
+                       language=language), None
+    session.commit()
+    return None
+
+
+def _speaker_info(person: Optional[Person], how: Optional[str], voice: Optional[VoiceMatch]) -> Optional[SpeakerInfo]:
+    if person is None:
+        return None
+    sure = voice.scores.get(person.id) if voice is not None else None
+    return SpeakerInfo(id=person.id, name=person.name, first_name=people.first_name(person), how=how or "picker",
+                       sure=round(max(0.0, min(1.0, sure)), 2) if sure is not None else None)
 
 
 def good_morning(session: Session, outcome: Optional[Outcome], person: Optional[Person]) -> Optional[Outcome]:
@@ -249,7 +358,7 @@ _JUST_TALK = {ActionKind.talk, ActionKind.weather, ActionKind.look_up, ActionKin
 
 def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str], source: str,
             person: Optional[Person], language: Optional[str],
-            shops: Optional[ShopRegistry]) -> tuple[Optional[Outcome], int]:
+            shops: Optional[ShopRegistry], unsure: bool = False) -> tuple[Optional[Outcome], int]:
     settings = get_settings()
     waiting = pending_command(session, settings.voice_confirm_seconds)
 
@@ -306,7 +415,7 @@ def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optio
             cancel_command(session, waiting)  # a new request replaces the one waiting for yes/no
     outcome = carry_out(session, text, english, actions, confirm=settings.voice_confirm, source=source,
                         model_id=call.model_id, latency_ms=call.latency_ms, speaker_id=person.id if person else None,
-                        registry=registry, language=language, shops=shops)
+                        registry=registry, language=language, shops=shops, unsure=unsure)
     log.info("command model=%s actions=%s language=%s latency_ms=%d status=%s changed=%s", call.model_id,
              [a.kind.value for a in actions], language, call.latency_ms, outcome.command.status,
              outcome.command.changed)
@@ -346,28 +455,45 @@ async def voice(
 ):
     """Turn one recorded command (the raw WAV as the body) into text, then do what it asks."""
     settings = get_settings()
-    who = speaker(session, x_sara_person, person)
+    picked = speaker(session, x_sara_person, person)
     audio = await _read_body(request)
     words = vocabulary(session)
     listening = model or choices.chosen(session, choices.SPEECH_MODEL)
+    started = voiceid.listen(audio) if act else None  # their voiceprint, made while it's transcribed
 
     def run():
         heard = transcribe(registry.provider(listening), audio, words,
                            settings.voice_max_seconds)
         note_call(session, "speech", heard.call)
         session.commit()
+        match = voiceid.hear(session, started)
+        who, how = choose(session, picked, match)
         if not heard.text or not act:
-            return heard, None, 0
-        outcome, latency = act_on(session, registry, heard.text, heard.english, "voice", who, heard.language,
-                                  shops=shops, tone=heard.tone)
+            return heard, None, 0, who, how, match
+        answered = answer_who(session, registry, heard.text, heard.english, "voice", heard.language, shops, match,
+                              heard.tone)
+        if answered is not None:
+            outcome, latency = answered[0], 0
+            if answered[1] is not None:
+                who, how = answered[1], "asked"
+        else:
+            outcome, latency = act_on(session, registry, heard.text, heard.english, "voice", who, heard.language,
+                                      shops=shops, tone=heard.tone, voice=match)
+        kept = None
         if outcome is not None and outcome.chat_person_id is not None:  # their voice, for recognising it later
-            profile_chat.keep_sample(session, outcome.chat_person_id, outcome.chat_id, audio,
-                                     request.headers.get("content-type"), heard.audio.seconds)
-        return heard, outcome, latency
+            kept = profile_chat.keep_sample(session, outcome.chat_person_id, outcome.chat_id, audio,
+                                            request.headers.get("content-type"), heard.audio.seconds)
+            if kept is not None and match is not None:
+                voiceprints.add(session, match.vector, "sample", kept.person_id, voice_sample_id=kept.id)
+                session.commit()
+            who = session.get(Person, outcome.chat_person_id) or who
+        if answered is None:
+            learn(session, outcome, match, picked, how, kept is not None)
+        return heard, outcome, latency, who, how if who is not None else None, match
 
     try:
         with http_errors():
-            heard, outcome, command_ms = await run_in_threadpool(run)
+            heard, outcome, command_ms, who, how, match = await run_in_threadpool(run)
     except AudioError as exc:
         raise HTTPException(422, str(exc)) from exc
     reply = "" if not heard.text or not act else (outcome.reply if outcome else NOT_UNDERSTOOD)
@@ -382,6 +508,7 @@ async def voice(
                               outcome.spoken if outcome else None),
         yes_means=outcome.yes_means if outcome else None, no_means=outcome.no_means if outcome else None,
         listening=keeps_listening(outcome), details=outcome.details if outcome else None,
+        speaker=_speaker_info(who, how, match),
     )
 
 
@@ -395,8 +522,17 @@ async def text_command(body: TextCommand, person: Optional[str] = _PERSON_QUERY,
     if not text:
         raise HTTPException(422, "Type a command")
     who = speaker(session, x_sara_person, person)
+    how = "picker" if who is not None else None
+
+    def run():
+        answered = answer_who(session, registry, text, None, "text", None, shops)
+        if answered is not None:
+            return answered[0], 0, answered[1] or who, "asked" if answered[1] else how
+        outcome, latency = act_on(session, registry, text, None, "text", who, shops=shops)
+        return outcome, latency, who, how
+
     with http_errors():
-        outcome, latency = await run_in_threadpool(act_on, session, registry, text, None, "text", who, shops=shops)
+        outcome, latency, who, how = await run_in_threadpool(run)
     reply = outcome.reply if outcome else NOT_UNDERSTOOD
     return VoiceResponse(text=text, reply=reply, english=text, language=outcome.language if outcome else None,
                          seconds=None, model_id=None, latency_ms=latency, actions=_actions(outcome),
@@ -407,7 +543,8 @@ async def text_command(body: TextCommand, person: Optional[str] = _PERSON_QUERY,
                                                outcome.spoken if outcome else None),
                          yes_means=outcome.yes_means if outcome else None,
                          no_means=outcome.no_means if outcome else None,
-                         listening=keeps_listening(outcome), details=outcome.details if outcome else None)
+                         listening=keeps_listening(outcome), details=outcome.details if outcome else None,
+                         speaker=_speaker_info(who, how, None))
 
 
 def _waiting(session: Session, command_id: int) -> VoiceCommand:
@@ -427,7 +564,10 @@ def _waiting(session: Session, command_id: int) -> VoiceCommand:
 @router.post("/{command_id}/confirm", response_model=DecisionResponse)
 def confirm(command_id: int, session: Session = Depends(get_session),
             registry: ModelRegistry = Depends(get_registry), shops: ShopRegistry = Depends(get_shop_registry)):
-    """Yes, for a command waiting for confirmation (the ✓ button). The same as saying "yes"."""
+    """Yes, for a command waiting for confirmation (the ✓ button). The same as saying "yes". For
+    "Prateek or Raj?", the first name (yes_means)."""
+    if (row := session.get(VoiceCommand, command_id)) is not None and row.asked_who:
+        return _who_button(session, registry, shops, row, first=True)
     outcome = profile_chat.follow_up(session, confirm_command(session, _waiting(session, command_id),
                                                               registry=registry, shops=shops))
     outcome = her_way(session, registry, outcome, "(tapped yes on the screen)", _person_of(session, outcome.command))
@@ -443,7 +583,10 @@ def cancel(command_id: int, drop: bool = Query(False, description="Drop it even 
            session: Session = Depends(get_session), registry: ModelRegistry = Depends(get_registry),
            shops: ShopRegistry = Depends(get_shop_registry)):
     """No, for a command waiting for confirmation (the ✗ button). The same as saying "no": nothing
-    changes, except for an either-or question (no_means was set), where no does that instead."""
+    changes, except for an either-or question (no_means was set), where no does that instead.
+    For "Prateek or Raj?", the second name (no_means)."""
+    if (row := session.get(VoiceCommand, command_id)) is not None and row.asked_who and not drop:
+        return _who_button(session, registry, shops, row, first=False)
     command = _waiting(session, command_id)
     outcome = profile_chat.follow_up(session, cancel_command(session, command) if drop
                                      else confirm_command(session, command, registry=registry, answer=False,
@@ -453,6 +596,23 @@ def cancel(command_id: int, drop: bool = Query(False, description="Drop it even 
                             actions=_actions(outcome),
                             speech_url=speech_url(session, registry, outcome.reply, outcome.command.language,
                                                   outcome.spoken))
+
+
+def _who_button(session: Session, registry: ModelRegistry, shops: Optional[ShopRegistry], row: VoiceCommand,
+                first: bool) -> DecisionResponse:
+    """A name tapped for "Prateek or Raj?" (or yes / no for "was that you, Raj?")."""
+    asked = asking.candidates(session, row)
+    person = (asked[0] if asked else None) if first else (asked[1] if len(asked) == 2 else None)
+    if person is None:
+        asking.answered(session, row)
+        session.commit()
+        reply = "Okay, sorry! Tell me again with your name."
+        return DecisionResponse(command_id=row.id, status=row.status, reply=reply,
+                                speech_url=speech_url(session, registry, reply, row.language, None))
+    outcome = run_as(session, registry, row, person, row.source, shops=shops)
+    return DecisionResponse(command_id=row.id, status=outcome.command.status, reply=outcome.reply,
+                            actions=_actions(outcome),
+                            speech_url=speech_url(session, registry, outcome.reply, outcome.language, outcome.spoken))
 
 
 @router.post("/undo", response_model=UndoResponse)
