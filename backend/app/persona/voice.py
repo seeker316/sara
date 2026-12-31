@@ -44,7 +44,11 @@ _COMMON = {"likes", "like", "loves", "love", "enjoys", "playing", "plays", "play
            "they", "them", "with", "from", "about", "have", "has", "every", "favourite", "favorite", "wants",
            "prefers", "hates", "doesn't", "does", "works", "lives", "when", "what", "this", "that", "into",
            "some", "most", "also", "often", "usually", "always", "never", "good", "well", "much", "more",
-           "lot", "lots", "friends", "time", "weekends", "evenings", "sara", "home"}
+           "lot", "lots", "friends", "time", "weekends", "evenings", "sara", "home", "night", "nights", "whole",
+           "spend", "spends", "tonight", "today", "tomorrow", "morning", "evening", "week", "weekend", "games"}
+# they ask what she knows about them: then she may use all of it
+_ABOUT_ME = re.compile(r"\babout me\b|\bmy (hobb|interest|like|favou?rite)|\bdo i (like|love|enjoy)|"
+                       r"\bwhat (do )?i (like|love|enjoy)|\bmere (baare|hobb|shauk)", re.I)
 SUMMARY_MORE_SECONDS = 4  # the day is a longer answer: waited for a little longer
 SPEAK_UP_SECONDS = 15  # said on her own (GET /announcements): nobody is waiting on it
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="persona")
@@ -118,29 +122,36 @@ def _topics(text: str) -> set[str]:
 
 def _facts(session: Session, person_id: Optional[int], said: str = "", talk: Optional[str] = None,
            rng=None) -> str:
-    """What she knows about them, as background, and whether she may bring any of it up now. She
-    may when they touch the topic themselves; otherwise only now and then (FACT_CHANCE), one thing,
-    and not one she has named in her last replies to them (no poker in every reply)."""
+    """What she may bring up about them now. All of it when they ask about themselves, or what
+    touches the topic they raised; otherwise, now and then (FACT_CHANCE), one thing she hasn't
+    named in her last replies to them, and most of the time nothing, with what she has talked
+    about lately named, to be left alone (no poker in every reply). Shown the facts as
+    "background", the model still brought them up."""
     if person_id is None:
         return "nothing"
     rows = session.exec(select(PersonFact).where(PersonFact.person_id == person_id)
                         .order_by(col(PersonFact.id).desc()).limit(6)).all()
     if not rows:
         return "nothing yet"
-    background = "; ".join(r.fact for r in rows)
+    if _ABOUT_ME.search(said or ""):
+        return "; ".join(r.fact for r in rows) + " (they asked about themselves: answer from this)"
     asked = [r.fact for r in rows if _topics(r.fact) & _topics(said)]
     if asked:
-        return f"{background}\n(They brought up something you know: {'; '.join(asked)}. Use it if it helps.)"
+        return "; ".join(asked) + " (they brought this up: use it if it helps)"
     replies = session.exec(select(VoiceCommand.reply).where(VoiceCommand.person_id == person_id)
                            .order_by(col(VoiceCommand.id).desc()).limit(RECENT_REPLIES)).all()
     used = _topics(" ".join(r or "" for r in replies))
-    fresh = [r.fact for r in rows if not (_topics(r.fact) & used)]
+    stale = [r.fact for r in rows if _topics(r.fact) & used]
+    fresh = [r.fact for r in rows if r.fact not in stale]
     chance = TALK_FACT_CHANCE if talk in ("chat", "greeting") else FACT_CHANCE
     rng = rng or random
     if fresh and rng.random() < chance:
-        return f"{background}\n(This time you may bring up one of these, only if it fits naturally: {rng.choice(fresh)}.)"
-    return (f"{background}\n(Background only: don't mention any of it this time, unless they ask about "
-            "themselves.)")
+        return f"{rng.choice(fresh)} (you may bring this up once, only if it fits naturally)"
+    note = "nothing to bring up this time"
+    if stale:
+        note += (f". You've talked about this lately, so leave it alone unless they bring it up: "
+                 f"{'; '.join(stale)}")
+    return note
 
 
 # Told once, when someone who deleted their profile turns out to be back (app.people.reconnect).
