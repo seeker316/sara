@@ -270,6 +270,8 @@ class DraftItem(SQLModel, table=True):
     warnings: Optional[str] = None  # JSON list
     ai_original: Optional[str] = None  # JSON of the item as first produced
     lot_id: Optional[int] = Field(default=None, foreign_key="stocklot.id")  # set when confirmed
+    # whose a personal product is (empty: whoever shopped); ignored for shared products
+    owner_id: Optional[int] = Field(default=None, foreign_key="person.id")
 
 
 class StockEvent(SQLModel, table=True):

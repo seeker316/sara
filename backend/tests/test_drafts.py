@@ -90,6 +90,34 @@ def test_create_review_and_confirm(client, fake_ai, toothpaste):
     assert client.patch(f"/drafts/{draft_id}/items/{items['Onion']}", json={"count": 1}).status_code == 409
 
 
+def test_a_personal_item_goes_to_its_owner_or_whoever_shopped(client, fake_ai):
+    prateek = client.post("/people", json={"name": "Prateek Kumar"}).json()["id"]
+    raj = client.post("/people", json={"name": "Raj Sharma"}).json()["id"]
+    soap = client.post("/products", json={"name": "Soap", "base_unit": "pcs", "personal": True}).json()["id"]
+    razor = client.post("/products", json={"name": "Razor", "base_unit": "pcs", "personal": True}).json()["id"]
+    client.post("/shopping", json={"product_id": razor, "for_id": raj})
+    fake_ai.answer["items"] = [ai_item("Soap", count=1), ai_item("Razor", count=1),
+                               ai_item("Onion", count=3, count_kind="piece")]
+    draft = _create(client)
+    items = {i["name"]: i for i in draft["items"]}
+    client.patch(f"/drafts/{draft['id']}/items/{items['Soap']['id']}", json={"product_id": soap})
+    linked = client.patch(f"/drafts/{draft['id']}/items/{items['Razor']['id']}",
+                          json={"product_id": razor, "owner_id": raj}).json()
+    marked = {i["name"]: i for i in linked["items"]}
+    assert marked["Razor"]["personal"] and marked["Razor"]["owner_id"] == raj
+    assert marked["Soap"]["personal"] and marked["Soap"]["owner_id"] is None
+    assert not marked["Onion"]["personal"]
+    assert client.patch(f"/drafts/{draft['id']}/items/{items['Soap']['id']}",
+                        json={"owner_id": 999}).status_code == 404
+    client.patch(f"/drafts/{draft['id']}", json={"person_id": prateek})  # Prateek shopped
+
+    lots = client.post(f"/drafts/{draft['id']}/confirm").json()["lots"]
+    owners = {lot["product_id"]: lot["owner_id"] for lot in lots}
+    onion = next(p["id"] for p in client.get("/products").json() if p["name"] == "Onion")
+    assert owners == {soap: prateek, razor: raj, onion: None}
+    assert client.get("/shopping").json() == []  # Raj's razor is ticked off his list
+
+
 def test_confirm_refuses_items_without_quantity_and_changes_nothing(client, fake_ai):
     fake_ai.answer["items"] = [HAUL[1], ai_item("Rice", count_kind=None, count=None)]
     draft = _create(client)

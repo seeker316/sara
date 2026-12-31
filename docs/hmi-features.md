@@ -36,6 +36,8 @@ Status: ✅ done, ◐ partly, ✗ not yet.
 12. **Cooking:** the "What can I cook?" button, dish cards, the recipe view, "We made this" and the
    week's meal plan (section 13).
 13. **The voice menu:** build it from `GET /voices`, which now has two voices (section 14).
+14. **Groceries from the pantry camera**, and the rest of the draft review: add an item, "not
+   kept", price and expiry, who shopped and the store, and whose a personal item is (section 3).
 
 ## 1. Voice
 
@@ -76,12 +78,21 @@ if it's ignored: the question also waits in `GET /preferences/questions`.
 
 ## 3. Adding groceries
 
-| Feature | Calls | Details | Status |
-|---|---|---|---|
-| Photos and bills, then a draft to check and confirm | `/drafts`, `PATCH /drafts/{id}/items/{id}`, `/confirm`, `/discard` | `README.md`, Bills | ✅ on the phone |
-| Barcode scan | Pi reads it, then `GET /barcodes/{code}` | | ✅ |
-| Pantry camera: live view, light, photo | the camera directly | | ✅ |
-| A pantry-camera photo made into a draft | `POST /camera/draft` | `README.md` | ✗ the photo is only shown |
+Nothing goes into the stock until someone confirms the draft. The phone does the basic review
+already. The touch screen's camera doesn't make drafts yet, and some review steps are missing.
+
+| Feature | Calls | Status |
+|---|---|---|
+| Photos and bills, then a draft to check and confirm | `POST /drafts`, `PATCH /drafts/{id}/items/{id}`, `/confirm`, `/discard` (`README.md`, Bills) | ✅ on the phone |
+| A pantry-camera photo made into a draft | The Pi already takes the photo (`/capture`). Send it as `files` to `POST /drafts`. Add `single_item=true` when one product is held up (a known barcode then skips the AI), and `hints` if you want ("Blinkit order"). It takes 10–60 s, so show a spinner. Then open the same review as on the phone. Don't use `POST /camera/draft`: the Jetson has no camera set up. | ✗ the photo is only shown |
+| Add a missed item | `POST /drafts/{id}/items {"name": "Bread", "count": 1, "count_kind": "package"}` | ✗ |
+| "Bought, not kept" (a carry bag, a gift) | `PATCH .../items/{id} {"add_to_stock": false}`: the item is recorded in spending but not put in stock. The draft already shows it as `keep`. Give it a switch. | ✗ |
+| Price and expiry on an item | `PATCH .../items/{id} {"price": 45, "expires_on": "2027-01-10"}`. Without an expiry, the product's usual shelf life sets one. | ✗ |
+| Who shopped, the store, the date | `PATCH /drafts/{id} {"person_id": 2, "store_id": 3, "purchased_at": "..."}`. Stores come from `GET /stores`. | ✗ |
+| Whose a personal item is | An item with `personal: true` (soap, a razor) gets a "Whose?" picker: `PATCH .../items/{id} {"owner_id": 3}`. Left empty, it goes to whoever shopped. Shared items don't need the picker. | ✗ new |
+| Add the bill later | `POST /drafts/{id}/bill` with the bill files (one bill per draft; a 409 says it already has one) | ✗ |
+| After confirming | The answer has `lots` (what went into stock) and `purchase`. Bought items are ticked off the shopping list by themselves, so reload the list and the stock. | ◐ only the count is shown |
+| Barcode scan | The Pi reads it, then `GET /barcodes/{code}` | ✅ |
 
 ## 4. Buying
 

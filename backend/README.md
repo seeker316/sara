@@ -40,7 +40,9 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 
 With `SARA_API_TOKEN` set, every endpoint except `/health` needs the header `X-Sara-Token`.
 Confirmed drafts also go to the training archive (`data/dataset/`); export it with
-`python -m app.dataset.export dataset.jsonl`.
+`python -m app.dataset.export dataset.jsonl`. A personal product on a draft (the item's
+`personal` is true) goes to the item's `owner_id` when it's set, otherwise to whoever shopped
+(the draft's `person_id`). Shared products belong to nobody.
 
 ## Bills
 

@@ -345,6 +345,7 @@ def confirm_draft(session: Session, draft: Draft, archive: Archive, data_dir: Pa
                 amount = quantity_for(item, product)
                 lot = service.add_lot(session, product, amount, product.base_unit.value, store_id=store_id,
                                       purchased_at=bought, expires_on=item.expires_on, person_id=draft.person_id,
+                                      owner_id=item.owner_id or draft.person_id,  # personal products only
                                       note=f"draft {draft.id}", commit=False)
                 item.lot_id = lot.id
                 lots.append(lot)

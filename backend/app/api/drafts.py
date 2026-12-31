@@ -56,6 +56,8 @@ class DraftItemRead(BaseModel):
     bill_text: Optional[str]
     bill_match: Optional[str]
     add_to_stock: bool
+    owner_id: Optional[int] = None  # whose it is, for a personal product (empty: who shopped)
+    personal: bool = False  # matched to a personal product: ask whose it is
     confidence: Optional[float]
     notes: Optional[str]
     expires_on: Optional[date]
@@ -90,6 +92,7 @@ class _ItemFields(BaseModel):
     notes: Optional[str] = None
     expires_on: Optional[date] = None
     product_id: Optional[int] = None
+    owner_id: Optional[int] = Field(default=None, description="Whose it is, for a personal product; empty: who shopped")
 
 
 class DraftItemCreate(_ItemFields):
@@ -217,8 +220,9 @@ def _check(session: Session, values: dict) -> dict:
         del values["add_to_stock"]
     if values.get("store_id") is not None and session.get(Store, values["store_id"]) is None:
         raise HTTPException(404, "Store not found")
-    if values.get("person_id") is not None and session.get(Person, values["person_id"]) is None:
-        raise HTTPException(404, "Person not found")
+    for key in ("person_id", "owner_id"):
+        if values.get(key) is not None and session.get(Person, values[key]) is None:
+            raise HTTPException(404, "Person not found")
     return values
 
 
@@ -252,12 +256,14 @@ def _bill_read(session: Session, draft: Draft) -> Optional[DraftBill]:
 def to_read(session: Session, draft: Draft) -> DraftRead:
     photos = session.exec(select(DraftPhoto).where(DraftPhoto.draft_id == draft.id).order_by(DraftPhoto.position)).all()
     items = session.exec(select(DraftItem).where(DraftItem.draft_id == draft.id).order_by(DraftItem.position)).all()
-    names = {p.id: p.name for p in session.exec(
+    products = {p.id: p for p in session.exec(
         select(Product).where(col(Product.id).in_({i.product_id for i in items if i.product_id}))).all()}
     read_items = []
     for item in items:
         data = DraftItemRead.model_validate(item)
-        data.product_name = names.get(item.product_id)
+        product = products.get(item.product_id)
+        data.product_name = product.name if product else None
+        data.personal = bool(product and product.personal)
         read_items.append(data)
     return DraftRead(
         **draft.model_dump(exclude={"warnings", "ai_raw", "bill_ai_raw"}),
