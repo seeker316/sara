@@ -50,8 +50,9 @@ class Person(SQLModel, table=True):
     last_name: Optional[str] = None  # empty for people added before last names were asked (she asks)
     name_asked_at: Optional[datetime] = None  # when SARA last asked their last name or if they were here before
     former_answered_at: Optional[datetime] = None  # when they said whether they're someone she remembers
-    morning_at: Optional[str] = "08:00"  # local "HH:MM" of their morning summary (app.planner); empty = off
+    morning_at: Optional[str] = "05:00"  # their morning summary is given from this local "HH:MM" (app.planner); empty = off
     morning_said_on: Optional[date] = None  # the last day it was said
+    morning_queued_on: Optional[date] = None  # the day it waits in GET /announcements (their first talk was a command)
     morning_words: Optional[str] = None  # JSON {"on", "text", "details"}: today's summary, made once
     created_at: datetime = Field(default_factory=utcnow)
 
@@ -600,7 +601,11 @@ class Reminder(SQLModel, table=True):
     person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
     text: str  # what to do, as said: "call mom"
     due_at: datetime = Field(index=True)  # the next time it is due (UTC)
-    repeat: str = "none"  # none, daily, weekdays or weekly
+    repeat: str = "none"  # none, daily, weekdays, weekly, monthly, yearly, or days: "mon,thu"
+    anchor_day: Optional[int] = None  # monthly and yearly: the day of the month it was set for (the 31st)
+    important: bool = False  # asked again (nags) until it's done
+    nags: int = 0  # times it was asked again
+    nag_at: Optional[datetime] = None  # said, not done yet: when to ask again (important ones)
     status: str = Field(default="open", index=True)  # open, said, done, missed or cancelled
     created_by: Optional[int] = Field(default=None, foreign_key="person.id")
     words: Optional[str] = None  # her words for it, made once when it is due

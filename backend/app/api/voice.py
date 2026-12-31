@@ -185,7 +185,32 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
     outcome = profile_chat.follow_up(session, outcome)
     if outcome is not None and getattr(outcome, "chat_person_id", None):  # a chat answer is theirs
         person = session.get(Person, outcome.chat_person_id) or person
+    outcome = good_morning(session, outcome, person)
     return tell_missed(session, her_way(session, registry, outcome, text, person, tone), person), latency
+
+
+def good_morning(session: Session, outcome: Optional[Outcome], person: Optional[Person]) -> Optional[Outcome]:
+    """Their first talk of the morning (after their morning_at, before noon, once a day) brings
+    their summary: a greeting is answered with it, "what's my day?" is it; after anything else
+    it waits in GET /announcements, to be played right after the reply."""
+    from app.planner import reminders, summary
+    if (outcome is None or person is None or getattr(outcome, "chat_id", None) or outcome.talk == "name"
+            or not summary.morning_due(person)):
+        return outcome
+    today = reminders.now().date()
+    if outcome.talk == "greeting":
+        lines = summary.facts(session, person)
+        outcome.facts = outcome.details = "\n".join(lines)
+        outcome.reply = outcome.command.reply = summary.plain(person, lines)
+        outcome.talk = "morning"
+        summary.said_today(session, person, today)
+    elif outcome.talk == "summary" and any(d.kind == ActionKind.my_day.value for d in outcome.done):
+        summary.said_today(session, person, today)
+    elif not outcome.pending and not outcome.reply.rstrip().endswith("?"):
+        person.morning_queued_on = today  # said after this reply; an open question goes first
+        session.add(person)
+        session.commit()
+    return outcome
 
 
 def tell_missed(session: Session, outcome: Optional[Outcome], person: Optional[Person]) -> Optional[Outcome]:
@@ -219,7 +244,7 @@ def _person_of(session: Session, command: VoiceCommand) -> Optional[Person]:
 
 
 _JUST_TALK = {ActionKind.talk, ActionKind.weather, ActionKind.look_up, ActionKind.cant_do, ActionKind.my_day,
-              ActionKind.ask_reminders}
+              ActionKind.ask_reminders, ActionKind.snooze}
 
 
 def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str], source: str,

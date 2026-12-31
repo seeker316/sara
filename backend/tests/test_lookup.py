@@ -100,25 +100,32 @@ def test_wikipedia_summary(web):
         wiki.summary("ISRO")
 
 
+def place(body: dict) -> dict:
+    return {k: body[k] for k in ("place", "resolved", "source")}
+
+
 def test_the_home_city_can_be_changed(client, web):
     home = client.get("/home").json()
-    assert home == {"place": "Bengaluru", "resolved": "Bengaluru, Karnataka, India", "source": "default"}
+    assert place(home) == {"place": "Bengaluru", "resolved": "Bengaluru, Karnataka, India", "source": "default"}
     changed = client.put("/home", json={"place": " pune "})
-    assert changed.status_code == 200 and changed.json() == {"place": "Pune", "resolved": "Pune, Maharashtra, India",
-                                                             "source": "set"}
+    assert changed.status_code == 200 and place(changed.json()) == {"place": "Pune", "source": "set",
+                                                                    "resolved": "Pune, Maharashtra, India"}
     assert client.get("/home").json()["place"] == "Pune"
     wrong = client.put("/home", json={"place": "Atlantis"})
     assert wrong.status_code == 422 and "Atlantis" in wrong.json()["detail"]
     web.down = True
     assert client.put("/home", json={"place": "Delhi"}).status_code == 503
-    assert client.get("/home").json() == {"place": "Pune", "resolved": "Pune, Maharashtra, India", "source": "set"}
+    assert place(client.get("/home").json()) == {"place": "Pune", "resolved": "Pune, Maharashtra, India",
+                                                 "source": "set"}
 
 
 def test_restore_defaults_puts_the_home_city_back(client, web):
     from sqlmodel import Session
     from app.db.session import get_engine
     from app.reset.clear import restore_defaults
-    client.put("/home", json={"place": "Pune"})
+    client.put("/home", json={"place": "Pune", "summary_at": None, "quiet_from": "22:00", "quiet_until": "06:00"})
     with Session(get_engine()) as session:
         restore_defaults(session)
-    assert client.get("/home").json()["source"] == "default"
+    home = client.get("/home").json()
+    assert home["source"] == "default"
+    assert (home["summary_at"], home["quiet_from"], home["quiet_until"]) == ("08:00", "23:00", "07:00")

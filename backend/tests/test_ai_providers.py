@@ -250,6 +250,31 @@ def test_gemini_does_not_retry_client_errors():
     assert len(fake.calls) == 1 and provider.waits == []
 
 
+def test_gemini_waits_at_most_its_timeout_once():
+    import httpx
+    fake = _FakeGenai([httpx.ReadTimeout("no answer"), _gemini_response()])
+    provider = _no_sleep_gemini(fake)
+    with pytest.raises(ProviderError, match="no answer"):
+        provider.generate("p", [IMG], {})
+    assert len(fake.calls) == 1  # not tried again: that could hold a thread for minutes
+    fake = _FakeGenai([httpx.ConnectError("down"), _gemini_response()])
+    assert _no_sleep_gemini(fake).generate("p", [IMG], {}).ok  # other network errors are retried
+
+
+def test_gemini_client_has_a_timeout():
+    from app.ai.providers import gemini
+    seen = {}
+    real = gemini.genai.Client
+    try:
+        gemini.genai.Client = lambda **kwargs: seen.update(kwargs)
+        GeminiProvider(spec("gemini"), "key")
+        assert seen["http_options"].timeout == 120_000  # milliseconds
+        GeminiProvider(spec("gemini", options={"timeout": 30}), "key")
+        assert seen["http_options"].timeout == 30_000
+    finally:
+        gemini.genai.Client = real
+
+
 # ---------- Registry ----------
 
 def _registry(secrets=None):

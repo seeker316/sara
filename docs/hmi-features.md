@@ -28,7 +28,8 @@ Status: ✅ done, ◐ partly, ✗ not yet.
 6. **Getting to know someone:** the chat card after adding a person, and "About" on their card.
 7. **Running-low alerts.**
 8. **Each person's own stock and list items.**
-9. **Reminders and the morning summary:** poll `/announcements` and say what's due (section 10).
+9. **Reminders and the morning summary:** poll `/announcements`, say what's due with the mic
+   left open after reminders, and turn the music down while SARA speaks (section 10).
 
 ## 1. Voice
 
@@ -209,11 +210,15 @@ New in the backend. Nothing changes on existing screens.
 
 | What | How | Status |
 |---|---|---|
-| Say what's due | Poll `GET /announcements` every 30 s (like `/alerts`). For each item: show a card (`person`, `text`, and `details` below it when there), play `speech_url`, then `POST /announcements/{id}/said`, so it isn't given again. `kind` is `reminder` or `summary`. | ✗ new |
-| Reminders on each person's card | `GET /reminders?person={id}` (theirs and everyone's, soonest first, with `when` ready to show, e.g. "at 6 pm today"). Buttons: done (`PATCH /reminders/{id} {"status": "done"}`) and delete (`DELETE /reminders/{id}`). A small form to add one: `POST /reminders {"text", "person_id" (empty = everyone), "due_at", "repeat": none/daily/weekdays/weekly}`. | ✗ new |
-| Morning summary time | On each person's card, "Morning summary at" with a time picker, or off: `PATCH /people/{id} {"morning_at": "07:30"}` (null = off; before 12). It's on at 08:00 for everyone by default; `GET /people` shows `morning_at`. | ✗ new |
+| Say what's due | Poll `GET /announcements` every 30 s (like `/alerts`). For each item: show a card (`person`, `text`, and `details` below it when there), play `speech_url`, then `POST /announcements/{id}/said`, so it isn't given again. `kind` is `reminder`, `summary` (one person's, right after their first command of the morning) or `household` (everyone's, once a day). | ✗ new |
+| Keep the mic open after a reminder | When an item has `listening: true` (reminders do), open the mic for about 8 s after playing it, as for answers with `listening`. Then "baad mein", "done" or "le li" is understood as being about that reminder. | ✗ new |
+| Turn the music down while SARA speaks | While a `speech_url` plays (announcements and answers), lower the Spotify volume (`set_volume` in `hmi/app.py`), then put it back. | ✗ new |
+| Reminders on each person's card | `GET /reminders?person={id}` (theirs and everyone's, soonest first, with `when` ready to show, e.g. "at 6 pm today", "every month on the 5th at 9 am"). Buttons: done (`PATCH /reminders/{id} {"status": "done"}`) and delete (`DELETE /reminders/{id}`). A small form to add one: `POST /reminders {"text", "person_id" (empty = everyone), "due_at", "repeat", "important"}`. `repeat` is none, daily, weekdays, weekly, monthly, yearly, or days such as `mon,thu`. `important` (a checkbox, "keep asking until done") makes SARA ask again every 20 minutes, twice at most, until it's marked done; show those with a mark. | ✗ new |
+| Morning summary from | On each person's card, "Morning summary from" with a time picker, or off: `PATCH /people/{id} {"morning_at": "07:00"}` (null = off; before 12). It's given the first time they talk to SARA after that time, until noon. On from 05:00 for everyone by default; `GET /people` shows `morning_at`. | ✗ new |
+| Household summary and quiet hours | In settings: "Household summary at" (`PUT /home {"summary_at": "08:00"}`, null = off) and "Quiet hours" from/until (`PUT /home {"quiet_from": "23:00", "quiet_until": "07:00"}`, both together; both null = off). `GET /home` shows all three. In quiet hours SARA only says reminders set for that time. | ✗ new |
 
-By voice, all of this already works ("remind me to call mom at 6", "what's my day?").
+By voice, all of this already works ("remind me to call mom at 6", "every month on the 5th remind
+us to pay rent", "baad mein", "move the gym reminder to 8", "what's my day?").
 
 ## Coming next: SARA knows who is talking from their voice
 

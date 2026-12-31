@@ -135,10 +135,18 @@ TALK = {
                "aren't in it.",
     "reminder": "(a reminder you were asked to give, due now: \"{plain}\") Remind them your way, by name, "
                 "short; keep what it is about.",
+    "nudge": "(an important reminder you gave a while ago, not done yet: \"{plain}\") Ask them again whether "
+             "it's done, your way, by name, short; keep what it is about.",
+    "morning": "(their first words to you this morning; their day, from the home system: \"{facts}\") Greet "
+               "them back as yourself, then tell their day from this only, like a friend would: what matters "
+               "today first, skip what doesn't, no list. Don't add facts that aren't in it.",
 }
 # Said on her own, nobody having spoken (app.planner: GET /announcements)
 SPEAKING_UP = {"summary": "(nobody spoke: it's their morning, and you're telling them their day on your own)",
-               "reminder": "(nobody spoke: you're speaking up on your own to remind them)"}
+               "household": "(nobody spoke: you're telling the whole household the day on your own; nothing "
+                            "personal about anyone)",
+               "reminder": "(nobody spoke: you're speaking up on your own to remind them)",
+               "nudge": "(nobody spoke: you're speaking up on your own to ask again)"}
 LOOKED_UP_NOTHING = ("(they asked about something real, but looking it up found nothing: \"{plain}\") Say so; "
                      "add what you know only if you are sure of it.")
 
@@ -181,7 +189,7 @@ def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tupl
         "tone": f" (their voice sounded {tone})" if tone and tone != "unclear" else "",
         "plain": plain,
         "rules": " ".join(rules),
-        "now": f"{(now or datetime.now().astimezone()).strftime('%A %d %B %Y, %I:%M %p')} at home in "
+        "now": f"{(now or _now()).strftime('%A %d %B %Y, %I:%M %p')} at home in "
                f"{_home(session)}",
         "more": ("a fuller answer for the screen when one would help (the steps of a recipe, a list, an "
                  "explanation), plain text, at most 120 words; otherwise null." if talk in ("question", "look_up")
@@ -202,10 +210,26 @@ NUMBER_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "
                 "eleven", "twelve")  # "two litres" keeps the 2
 
 
+def _now() -> datetime:
+    from app.planner import reminders  # the planner's clock: the same "now" as the reminders
+    return reminders.now()
+
+
+_CLOCK = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b", re.I)
+
+
+def _changed_a_time(plain: str, reply: str) -> bool:
+    """Her words turn a time round: "9 am" in the plain reply, "9 pm" in hers."""
+    said = {(int(h), int(m or 0)): ap.lower() for h, m, ap in _CLOCK.findall(plain)}
+    return any(said.get((int(h), int(m or 0)), ap.lower()) != ap.lower() for h, m, ap in _CLOCK.findall(reply))
+
+
 def keeps_facts(plain: str, reply: str, names: list[str], asks: bool, talk: Optional[str] = None) -> Optional[str]:
     """Why her reply can't be used, or None when it keeps what matters."""
     if not reply.strip():
         return "empty"
+    if _changed_a_time(plain, reply):
+        return "changed a time"
     if talk in TALK:  # talk: nothing to keep, only keep it short and keep asking when it asked
         if asks and "?" not in reply:
             return "no longer asks"
@@ -289,7 +313,7 @@ def say_it_her_way(session: Session, registry, outcome, said: str, person: Optio
                           asks=asks, plays_along=bonds.plays_along(bond, mood[0], rng), spoken_in=spoken_in,
                           command_id=outcome.command.id, talk=talk, facts=facts)
     timeout = settings.personality_talk_timeout if talk else settings.personality_timeout
-    if talk == "summary":
+    if talk in ("summary", "morning"):
         timeout += SUMMARY_MORE_SECONDS
     model = settings.personality_model or choices.chosen(session, choices.COMMAND_MODEL)
     try:
@@ -325,7 +349,8 @@ def say_it_her_way(session: Session, registry, outcome, said: str, person: Optio
 
 def _kept_the_point(plain: str, reply: str) -> bool:
     """A reminder in her words still says what it is about: one of its words is in it."""
-    words = {w for w in re.findall(r"[a-z]+", plain.lower()) if len(w) > 3 and w != "reminder"}
+    words = {w for w in re.findall(r"[a-z]+", plain.lower()) if len(w) > 3
+             and w not in ("reminder", "asking", "again", "done", "everyone")}
     return not words or any(w in reply.lower() for w in words)
 
 
@@ -338,8 +363,9 @@ def speak_up(session: Session, registry, plain: str, person: Optional[Person], m
         return plain
     bond = bonds.bond_of(session, person.id if person else None)
     mood = bonds.mood_of(session)
+    talk = "summary" if mode == "household" else mode
     prompt = build_prompt(session, person=person, bond=bond, mood=mood, said=SPEAKING_UP[mode], tone=None,
-                          plain=plain, asks=False, plays_along=False, spoken_in=None, talk=mode, facts=facts)
+                          plain=plain, asks=False, plays_along=False, spoken_in=None, talk=talk, facts=facts)
     model = settings.personality_model or choices.chosen(session, choices.COMMAND_MODEL)
     try:
         provider = registry.provider(model)
@@ -353,8 +379,8 @@ def speak_up(session: Session, registry, plain: str, person: Optional[Person], m
         return plain
     note_call(session, "persona", call)
     session.commit()
-    problem = keeps_facts(plain, answer.reply, [], False, mode)
-    if problem is None and mode == "reminder" and not _kept_the_point(plain, answer.reply):
+    problem = keeps_facts(plain, answer.reply, [], False, talk)
+    if problem is None and mode in ("reminder", "nudge") and not _kept_the_point(plain, answer.reply):
         problem = "dropped what it is about"
     log.info("persona %s model=%s latency_ms=%d used=%s", mode, call.model_id, call.latency_ms, problem is None)
     return plain if problem else answer.reply.strip()

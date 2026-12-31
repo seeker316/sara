@@ -3,7 +3,7 @@ reminders, their routine, what of theirs is running low, what expires), then sai
 one personality call. Each line is plain and correct; she picks what matters today."""
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 from sqlmodel import Session, col, select
@@ -11,7 +11,7 @@ from sqlmodel import Session, col, select
 from app import people
 from app.commands.understand import display_name
 from app.config import get_settings
-from app.db.models import Person, PersonFact
+from app.db.models import Person, PersonFact, Setting, utcnow
 from app.inventory.service import expiring_lots
 from app.planner import reminders
 from app.predict.service import OUT, days_text, forecast, needs_attention
@@ -42,14 +42,16 @@ def _names(items: list[str]) -> str:
 
 
 def facts(session: Session, person: Optional[Person], at: Optional[datetime] = None) -> list[str]:
-    """Their day as plain lines (or the household's, for nobody in particular)."""
+    """Their day as plain lines; for nobody in particular, the household's (nothing personal:
+    only reminders for everyone, and shared things)."""
     at = at or reminders.now()
     lines = []
     sky = _weather(session)
     if sky:
         lines.append(f"Weather: {sky}")
     end = at.replace(hour=23, minute=59, second=59)
-    today = [r for r in reminders.open_reminders(session, person.id if person else None)
+    today = [r for r in (reminders.open_reminders(session, person.id) if person is not None else
+                         [r for r in reminders.open_reminders(session) if r.person_id is None])
              if reminders.local(r.due_at) <= end]
     if today:
         def item(r) -> str:
@@ -72,7 +74,7 @@ def facts(session: Session, person: Optional[Person], at: Optional[datetime] = N
         lines.append(f"Running low at home: {_names(home)}.")
     soon, seen = [], set()
     for lot, product in expiring_lots(session, 1, today=at.date()):
-        if product.id in seen or (lot.owner_id is not None and person is not None and lot.owner_id != person.id):
+        if product.id in seen or (lot.owner_id is not None and (person is None or lot.owner_id != person.id)):
             continue
         seen.add(product.id)
         when = "already expired" if lot.expires_on < at.date() else (
@@ -95,14 +97,17 @@ def for_someone(session: Session, reminder, person: Optional[Person]) -> str:
     return f" ({people.first_name(whose)})" if whose else ""
 
 
-def plain(person: Optional[Person], lines: list[str]) -> str:
+def plain(person: Optional[Person], lines: list[str], at: Optional[datetime] = None) -> str:
     """What is said when her own words fail."""
-    hello = f"Good morning, {people.first_name(person)}." if person else "Here's the day."
+    morning = (at or reminders.now()).hour < UNTIL_HOUR
+    who = people.first_name(person) if person else "everyone"
+    hello = f"Good morning, {who}." if morning else ("Here's your day." if person else "Here's the day.")
     return " ".join([hello] + [line.removeprefix("Weather: ") for line in lines])
 
 
 def morning_due(person: Person, at: Optional[datetime] = None) -> bool:
-    """Whether it's time for their morning summary: after their time, before noon, once a day."""
+    """Whether their morning summary can be given now (on their first talk of the morning): after
+    their time, before noon, once a day."""
     at = at or reminders.now()
     clock = reminders.clock_of(person.morning_at)
     if clock is None or person.morning_said_on == at.date() or at.hour >= UNTIL_HOUR:
@@ -133,3 +138,58 @@ def said_today(session: Session, person: Person, on: date) -> None:
     session.add(person)
     session.commit()
 
+
+
+def queued(person: Person, at: Optional[datetime] = None) -> bool:
+    """Their summary waits in GET /announcements: their first talk this morning was a command."""
+    at = at or reminders.now()
+    return person.morning_queued_on == at.date() and person.morning_said_on != at.date() and at.hour < UNTIL_HOUR
+
+
+# ---------- the household summary, once a day at a set time ----------
+
+SUMMARY_AT, HOUSEHOLD_WORDS = "summary_at", "household_words"  # Setting keys
+DEFAULT_SUMMARY_AT = "08:00"
+HOUSEHOLD_WINDOW = timedelta(hours=2)  # not said by then (the screen was off): skipped that day
+
+
+def summary_at(session: Session) -> Optional[str]:
+    row = session.get(Setting, SUMMARY_AT)
+    return reminders.clock_of(row.value if row is not None else DEFAULT_SUMMARY_AT)
+
+
+def set_summary_at(session: Session, value: Optional[str]) -> None:
+    row = session.get(Setting, SUMMARY_AT) or Setting(key=SUMMARY_AT, value="")
+    row.value, row.updated_at = reminders.clock_of(value) or "", utcnow()
+    session.add(row)
+    session.commit()
+
+
+def household_words(session: Session) -> dict:
+    row = session.get(Setting, HOUSEHOLD_WORDS)
+    try:
+        words = json.loads(row.value) if row is not None else {}
+    except ValueError:
+        words = {}
+    return words if isinstance(words, dict) else {}
+
+
+def household_due(session: Session, at: Optional[datetime] = None) -> bool:
+    """Its time has come today (within HOUSEHOLD_WINDOW), and it wasn't said yet today."""
+    at = at or reminders.now()
+    clock = summary_at(session)
+    if clock is None:
+        return False
+    start = at.replace(hour=int(clock[:2]), minute=int(clock[3:]), second=0, microsecond=0)
+    words = household_words(session)
+    said = words.get("on") == at.date().isoformat() and words.get("said")
+    return start <= at < start + HOUSEHOLD_WINDOW and not said
+
+
+def keep_household(session: Session, on: date, text: str, details: str, said: bool = False) -> dict:
+    words = {"on": on.isoformat(), "text": text, "details": details, "said": said}
+    row = session.get(Setting, HOUSEHOLD_WORDS) or Setting(key=HOUSEHOLD_WORDS, value="")
+    row.value, row.updated_at = json.dumps(words), utcnow()
+    session.add(row)
+    session.commit()
+    return words

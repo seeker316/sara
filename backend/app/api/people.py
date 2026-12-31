@@ -71,7 +71,8 @@ def create_person(body: PersonCreate, session: Session = Depends(get_session)):
 @router.patch("/{person_id}", response_model=PersonRead)
 def rename_person(person_id: int, body: PersonUpdate, session: Session = Depends(get_session)):
     """Rename someone (everything of theirs follows: it is stored by id, not by name), and/or set
-    when their morning summary is said: `morning_at` "07:30", or null to stop it."""
+    from when their morning summary is given (on their first talk after it): `morning_at`
+    "07:30", or null to stop it."""
     from app.planner.summary import UNTIL_HOUR
     person = _get(session, person_id)
     if body.name or body.first_name or body.last_name:

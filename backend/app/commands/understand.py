@@ -64,6 +64,8 @@ class ActionKind(str, Enum):
     forget_reminder = "forget_reminder"
     my_day = "my_day"
     set_morning = "set_morning"
+    snooze = "snooze"
+    change_reminder = "change_reminder"
     undo = "undo"
     confirm = "confirm"
     cancel = "cancel"
@@ -89,11 +91,11 @@ class Action(BaseModel):
     use_for: Optional[str] = None  # set_model: commands, listening or photos
     liking: Optional[int] = None  # like: -2 hate, -1 don't like, 1 like, 2 love
     enabled: Optional[bool] = None  # set_app: true use it, false stop using it; set_diet, want_quality: false removes
-    strict: Optional[bool] = None  # set_diet: an allergy (never risk it)
+    strict: Optional[bool] = None  # set_diet: an allergy (never risk it); remind: important (asked again)
     style: Optional[str] = None  # set_budget: cheapest, balanced or best
     better_than: Optional[str] = None  # like: what it is better than ("the old one", "Pepsodent")
     when: Optional[str] = None  # remind: local "2027-01-01T18:00" (or "18:00"); set_morning: "07:30"
-    repeat: Optional[str] = None  # remind: none, daily, weekdays or weekly
+    repeat: Optional[str] = None  # remind: none, daily, weekdays, weekly, monthly, yearly, or days "mon,thu"
 
     @field_validator("liking")
     @classmethod
@@ -122,8 +124,8 @@ class Action(BaseModel):
     @field_validator("repeat")
     @classmethod
     def _known_repeat(cls, value: Optional[str]) -> Optional[str]:
-        value = (value or "").strip().lower()
-        return value if value in ("none", "daily", "weekdays", "weekly") else None
+        from app.planner.reminders import valid_repeat
+        return valid_repeat(value)
 
     @field_validator("name", "brand", "unit", "pack_unit", "note", "person", "better_than", "when")
     @classmethod

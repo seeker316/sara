@@ -40,6 +40,9 @@ def _quota_left(exc: Exception) -> Optional[float]:
     return wait if wait is not None and wait > SHORT_WAIT else None
 
 
+DEFAULT_TIMEOUT = 120  # seconds; the others' HTTP clients have one too
+
+
 class GeminiProvider(Provider):
     accepts_audio = True  # Gemini hears WAV, MP3, AAC, OGG and FLAC
     searches_web = True  # grounding with Google Search
@@ -47,7 +50,9 @@ class GeminiProvider(Provider):
 
     def __init__(self, spec, api_key: Optional[str], http_client: Any = None):
         super().__init__(spec, api_key, http_client)
-        self.client = http_client or genai.Client(api_key=api_key)
+        seconds = float(self.options.get("timeout", DEFAULT_TIMEOUT))  # a call that never answers
+        self.client = http_client or genai.Client(api_key=api_key,
+                                                  http_options=types.HttpOptions(timeout=int(seconds * 1000)))
 
     def _call(self, contents: list[Any], config: dict[str, Any]) -> Any:
         retries = int(self.options.get("retries", 3))
@@ -68,7 +73,7 @@ class GeminiProvider(Provider):
                     raise ProviderError(f"Gemini error {exc.code}: {exc.message}") from exc
                 reason = f"error {exc.code}"  # 429 = too many requests (free tier: per-minute limits)
             except Exception as exc:  # network problems surface as httpx errors
-                if last:
+                if last or "Timeout" in type(exc).__name__:  # no answer in DEFAULT_TIMEOUT: don't wait again
                     raise ProviderError(f"Gemini request failed: {exc}") from exc
                 reason = type(exc).__name__
             log.warning("gemini %s: %s, retrying in %d s", self.spec.model, reason, 2 ** (attempt + 1))

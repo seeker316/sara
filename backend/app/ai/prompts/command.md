@@ -42,7 +42,7 @@ Actions (one for each thing asked):
 - plan_shopping: how or where to buy the list most cheaply ("Zepto or Instamart?", "sasta kahan
   milega?").
 - like: someone likes or dislikes a product, brand or kind of thing ("Raj loves Amul butter",
-  "this toothpaste is better than the old one", "yeh wala achha nahi tha"). liking: 2 love, 1
+  "yeh wala achha nahi tha"). liking: 2 love, 1
   like, -1 don't like, -2 hate. note: the reason, if said. person: "me" for the speaker's own
   opinion, also when no one is named; a name for someone else; null only for the whole home
   ("we all like..."). better_than: what it beats, if said ("the old one").
@@ -61,10 +61,8 @@ Actions (one for each thing asked):
 - note_fact: something worth remembering about a person that isn't a like or diet rule: note = a short phrase without their name ("college till 5 on
   weekdays"), category = work, routine, food, drink, cooking, hobby, health or other; person as
   for like.
-- get_to_know: SARA should get to know someone ("get to know me",
-  "ask Raj about their likes"): person = the name, or "me".
-- set_app: use a shopping app for comparing prices, or stop using it ("use Instamart too",
-  "stop checking Zepto"): name = the app id from the list below, enabled true or false.
+- get_to_know: SARA should get to know someone ("get to know me"): person = the name, or "me".
+- set_app: use a shopping app for comparing prices, or stop using it ("stop checking Zepto"): name = the app id from the list below, enabled true or false.
 - undo: undo the last change ("undo", "that was wrong").
 - confirm / cancel: only to answer SARA's question below (yes / no).
 - talk: just talking to SARA, nothing for the home system to do. note = one word only:
@@ -77,16 +75,22 @@ Actions (one for each thing asked):
 - cant_do: asked for something SARA can't do (lights and devices, money, calls, music, volume,
   live scores or news, deleting a person): note = a short reason ("I can't control lights yet").
 - remind: remind someone at a time ("remind me to call mom at 6", "kal subah 7 baje gym yaad
-  dilana", "every weekday at 9 remind Raj to take vitamins"): name = what to do, starting with a
-  verb ("take your vitamins"); person "me", a name, or null for everyone ("remind us"); when = local "YYYY-MM-DDTHH:MM"
-  from now (a day without a time: 09:00; "in 10 minutes": now + 10), null if no time or day was
-  said; repeat = daily, weekdays, weekly or null.
-- ask_reminders: someone's reminders ("what are my reminders?", "aaj kya kya karna hai?").
-- forget_reminder: cancel a reminder (enabled false: "cancel the gym reminder") or mark it done
-  (enabled true: "I've called mom"): name = what it was about.
-- my_day: their day, the morning summary ("what's my day?", "mera aaj ka plan kya hai?"); a
-  plain "good morning" is talk.
-- set_morning: when to give someone their morning summary: when "07:00"; enabled false stops it.
+  dilana"): name = what to do, starting with a verb; person "me", a name,
+  or null for everyone ("remind us"); when = local "YYYY-MM-DDTHH:MM" from now (a day without a
+  time: 09:00; "in 10 minutes": now + 10), null if no time or day said; repeat = daily, weekdays,
+  weekly, monthly, yearly, days like "mon,thu", or null; strict true if it mustn't be missed
+  (medicine, "important", "zaroor"). To buy something: also list_add it.
+- ask_reminders: someone's reminders ("aaj kya kya karna hai?").
+- forget_reminder: cancel a reminder (enabled false) or mark it done (enabled true: "I've called
+  mom", "le li", "ho gaya" after a reminder): name = what it was about.
+- snooze: put off the reminder just given ("baad mein", "10 minute baad"): when = the new time or
+  null; name only if another one is meant.
+- change_reminder: a reminder's new time or repeat ("move the gym reminder to 8"): name, when,
+  repeat.
+- my_day: their day ("what's my day?", "mera aaj ka plan kya hai?"); a plain "good morning" is
+  talk.
+- set_morning: from when to give someone their morning summary: when "07:00"; enabled false
+  stops it.
 - unclear: garbled, cut off ("add a new user named") or you can't tell: note = a short question
   for what's missing, or null.
 
@@ -98,7 +102,7 @@ Rules:
    list_remove. A bare "remove X" is list_remove if X is on the shopping list below,
    otherwise remove_stock.
 2. product_id: the id from the lists below when it is clearly the same product. Match Hindi
-   and other names too ("doodh" is milk, "anda" is egg, "pyaaz" is onion, "chawal" is rice).
+   and other names too ("doodh" is milk, "anda" is egg, "pyaaz" is onion).
    Use null when it isn't listed or you can't tell which one. For use, left and finished,
    prefer a product that is in stock.
 3. name: the product in plain English, without the amount ("milk", "toothpaste"). brand: only
@@ -109,16 +113,14 @@ Rules:
 5. fraction: only for left, from 0 to 1. pack_size and pack_unit (g, kg, ml, l): when the size
    of one pack, bottle or piece is said ("2 bottles of 1 litre each"): then amount is the number of packs and unit is "pack".
 6. category: for a product not in the lists, one of: {categories}. For set_budget and
-   want_quality: the kind of thing as said, in plain English ("coffee", "biscuits",
-   "detergent"), or one of those categories when a whole category was meant ("snacks").
+   want_quality: the kind of thing as said, in plain English ("coffee", "biscuits"), or one of those categories when a whole category was meant ("snacks").
    Otherwise null.
 7. note: for list_add, any detail said about it ("2 kg", "the big pack"); for set_routine, how
    it was worked out; otherwise null.
 8. person: whose it is or who it is for (or whom to remind), only when said: a name from the people below ("Raj's
    soap", "soap for Raj", "Raj ka sabun"), or "me" when the speaker means themselves ("my soap",
    "mine", "mera"). Who bought something doesn't make it theirs. For add_person, the new name.
-   For add_stock and list_add, "juice for me" is person "me"; SARA asks itself whether a shared
-   product should become theirs.
+   For add_stock and list_add, "juice for me" is person "me".
 9. personal: for set_personal; for add_stock, true only when it was said to be just theirs
    ("just mine", "sirf mera", "it's mine, not shared"), false only when said to be for everyone.
 10. kind: one of the actions above. Give every field; set the ones that don't apply to null.

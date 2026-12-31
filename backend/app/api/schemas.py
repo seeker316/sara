@@ -26,7 +26,7 @@ class PersonUpdate(PersonCreate):
     """A new name (any of the name fields), and/or when their morning summary is said."""
 
     morning_at: Optional[str] = Field(None, pattern=r"^\d{1,2}:\d{2}$", examples=["07:30"],
-                                      description="Local time of their morning summary, before 12; null = off")
+                                      description="Their morning summary is given from this local time, before 12; null = off")
 
 
 class PersonRead(_Read):
@@ -34,7 +34,7 @@ class PersonRead(_Read):
     name: str  # the full name
     first_name: str
     last_name: Optional[str] = None  # empty for people added before last names (SARA asks them)
-    morning_at: Optional[str] = None  # "08:00": when their morning summary is said; None = off
+    morning_at: Optional[str] = None  # "05:00": their morning summary is given from then (first talk); None = off
 
 
 class PersonDeleted(BaseModel):

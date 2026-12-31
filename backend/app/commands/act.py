@@ -1488,21 +1488,28 @@ def _remind(session: Session, action: Action, changes: Changes) -> Done:
     due = plan.parse_when(action.when, at)
     if due is None:
         raise NeedMore(f"When should I remind {_for_words(person, changes)} to {what}?")
-    if due <= at and at - due < timedelta(days=1):
+    if (due.hour, due.minute) == (at.hour, at.minute) and due.date() != at.date():
+        due = due.replace(hour=plan.DEFAULT_HOUR, minute=0)  # a day without a time: the model copied "now"
+    repeat = plan.valid_repeat(action.repeat) or "none"
+    anchor = due.day if repeat in ("monthly", "yearly") else None
+    if anchor is None and due <= at and at - due < timedelta(days=1):
         due += timedelta(days=1)  # "at 6" said at 7 pm: tomorrow at 6
+    while repeat != "none" and due <= at:  # "every month on the 5th", said on the 20th
+        due = plan.following(due, repeat, anchor)
     if due <= at:
         raise NeedMore(f"That time has passed. When should I remind {_for_words(person, changes)}?")
-    repeat = action.repeat if action.repeat in plan.REPEATS else "none"
     due = plan.on_a_repeat_day(due, repeat)
     reminder = Reminder(person_id=person.id if person else None, text=what[:200], due_at=as_utc(due),
-                        repeat=repeat, created_by=changes.speaker_id)
+                        repeat=repeat, anchor_day=anchor,
+                        important=bool(action.strict), created_by=changes.speaker_id)
     session.add(reminder)
     session.flush()
     changes.reminders_created.append(reminder.id)
-    when = plan.when_words(reminder.due_at, repeat, at)
+    when = plan.words_for(reminder, at)
     who = _for_words(person, changes)
-    return Done(action.kind.value, f"I'll remind {who} to {what} {when}.", True,
-                plan=f"remind {who} to {what} {when}")
+    keep = ", and keep asking until it's done" if reminder.important else ""
+    return Done(action.kind.value, f"I'll remind {who} to {what} {when}{keep}.", True,
+                plan=f"remind {who} to {what} {when}{keep}")
 
 
 def _reminders_of(session: Session, action: Action, changes: Changes) -> tuple[Optional[Person], list[Reminder]]:
@@ -1521,18 +1528,32 @@ def _ask_reminders(session: Session, action: Action, changes: Changes) -> Done:
     if not open_ones:
         return Done(action.kind.value, f"No reminders for {whose}." if person else "There are no reminders.")
     at = plan.now()
-    items = [f"{r.text} {plan.when_words(r.due_at, r.repeat, at)}{for_someone(session, r, person)}"
-             for r in open_ones]
+    items = [f"{r.text} {plan.words_for(r, at)}{for_someone(session, r, person)}"
+             + (" (not done yet)" if r.status == plan.SAID else "") for r in open_ones]
     head = ("Your reminders" if you else f"{whose}'s reminders") if person else "Reminders"
     return Done(action.kind.value, f"{head}: {_names(items)}.")
 
 
-def _forget_reminder(session: Session, action: Action, changes: Changes) -> Done:
-    from app.planner import reminders as plan
+def _remember_reminder(changes: Changes, reminder: Reminder) -> None:
+    changes.reminders_before.setdefault(str(reminder.id), {
+        "status": reminder.status, "due_at": _iso(reminder.due_at), "words": reminder.words, "text": reminder.text,
+        "repeat": reminder.repeat, "anchor_day": reminder.anchor_day, "nags": reminder.nags,
+        "nag_at": _iso(reminder.nag_at), "told_at": _iso(reminder.told_at)})
+
+
+def _find_reminder(session: Session, action: Action, changes: Changes, nothing: str,
+                   just_said: bool = False) -> Reminder:
+    """The reminder meant: matched by its words, or (with nothing said, `just_said`) the one SARA
+    just gave, or the only one."""
     _, open_ones = _reminders_of(session, action, changes)
-    said = _words(action.name or action.note or "")
+    said = _words(action.name or "")
+    last = _just_announced(session, changes.speaker_id) if just_said else None
+    if last is not None and not said:
+        return last
+    if last is not None and last not in open_ones:  # said already, so no longer open
+        open_ones = open_ones + [last]
     if not open_ones:
-        return Done(action.kind.value, "There are no reminders to cancel.")
+        raise NeedMore(nothing)
 
     def score(reminder: Reminder) -> float:
         words = _words(reminder.text)
@@ -1546,24 +1567,89 @@ def _forget_reminder(session: Session, action: Action, changes: Changes) -> Done
         raise NeedMore(f"Which reminder? {_cap(_names([r.text for r in open_ones]))}?")
     if len(found) > 1:
         raise NeedMore(f"Which one: {_and([r.text for r in found])}?")
-    reminder = found[0]
-    changes.reminders_before.setdefault(str(reminder.id), {
-        "status": reminder.status, "due_at": _iso(reminder.due_at), "words": reminder.words})
-    if action.enabled:  # "I've called mom": done (a repeating one comes back next time)
-        if reminder.repeat != "none":
-            plan.move_on(reminder, plan.local(reminder.due_at))
-            message = f"Done. I'll remind you again {plan.when_words(reminder.due_at, reminder.repeat)}."
-        else:
-            reminder.status = plan.DONE
-            message = f"Nice, {reminder.text} is done."
-        session.add(reminder)
+    return found[0]
+
+
+JUST_SAID_MINUTES = 30
+
+
+def _just_announced(session: Session, speaker_id: Optional[int] = None) -> Optional[Reminder]:
+    """The reminder SARA said on her own in the last half hour (app.api.announcements), if any:
+    the speaker's or everyone's, when the speaker is known."""
+    since = utcnow() - timedelta(minutes=JUST_SAID_MINUTES)
+    for row in session.exec(select(VoiceCommand).where(VoiceCommand.source == "announcement")
+                            .order_by(col(VoiceCommand.id).desc()).limit(5)).all():
+        if as_utc(row.created_at) < since:
+            break
+        note = next((a.get("note") for a in json.loads(row.actions or "[]")), "") or ""
+        if re.fullmatch(r"r\d+", note):
+            reminder = session.get(Reminder, int(note[1:]))
+            if reminder is not None and (speaker_id is None or reminder.person_id in (None, speaker_id)):
+                return reminder
+    return None
+
+
+def _forget_reminder(session: Session, action: Action, changes: Changes) -> Done:
+    from app.planner import reminders as plan
+    reminder = _find_reminder(session, action, changes, "There are no reminders to cancel.",
+                              just_said=bool(action.enabled))
+    _remember_reminder(changes, reminder)
+    if action.enabled:  # "I've called mom", "le li": done (a repeating one comes back next time)
+        plan.done(session, reminder)
         session.flush()
+        message = (f"Done. I'll remind you again {plan.words_for(reminder)}." if reminder.repeat != "none"
+                   else f"Nice, {reminder.text} is done.")
         return Done(action.kind.value, message, True, plan=f"mark \"{reminder.text}\" done", expected=True)
-    reminder.status = plan.CANCELLED
+    reminder.status, reminder.nag_at = plan.CANCELLED, None
     session.add(reminder)
     session.flush()
     return Done(action.kind.value, f"Cancelled the reminder to {reminder.text}.", True,
                 plan=f"cancel the reminder to {reminder.text}")
+
+
+def _snooze(session: Session, action: Action, changes: Changes) -> Done:
+    """"Baad mein", "10 minute baad": the reminder just given (or the one named) comes back later."""
+    from app.planner import reminders as plan
+    reminder = _find_reminder(session, action, changes, "Which reminder should I give you later?", just_said=True)
+    at = plan.now()
+    until = plan.parse_when(action.when, at) if action.when else None
+    if until is None or until <= at:
+        until = at + plan.SNOOZE
+    _remember_reminder(changes, reminder)
+    copy = plan.snooze(session, reminder, until)
+    session.flush()
+    if copy is not None:
+        changes.reminders_created.append(copy.id)
+    when = plan.when_words(as_utc(until), at=at)
+    return Done(action.kind.value, f"Okay, I'll remind you to {reminder.text} again {when}.", True,
+                plan=f"remind you to {reminder.text} again {when}", expected=True)
+
+
+def _change_reminder(session: Session, action: Action, changes: Changes) -> Done:
+    """"Move the gym reminder to 8", "make it every day": a new time and/or repeat."""
+    from app.planner import reminders as plan
+    reminder = _find_reminder(session, action, changes, "There are no reminders to change.")
+    repeat = plan.valid_repeat(action.repeat) if action.repeat else None
+    if not action.when and repeat is None:
+        raise NeedMore(f"What should I change the reminder to {reminder.text} to?")
+    at = plan.now()
+    _remember_reminder(changes, reminder)
+    if action.when:
+        due = plan.parse_when(action.when, at)
+        if due is None or due <= at:
+            raise NeedMore(f"When should the reminder to {reminder.text} be?")
+        reminder.due_at, reminder.anchor_day = as_utc(due), None
+    if repeat is not None:
+        reminder.repeat = repeat
+    due = plan.on_a_repeat_day(plan.local(reminder.due_at), reminder.repeat)
+    reminder.due_at = as_utc(due)
+    reminder.anchor_day = due.day if reminder.repeat in ("monthly", "yearly") else None
+    reminder.status, reminder.words, reminder.nags, reminder.nag_at = plan.OPEN, None, 0, None
+    session.add(reminder)
+    session.flush()
+    when = plan.words_for(reminder, at)
+    return Done(action.kind.value, f"The reminder to {reminder.text} is now {when}.", True,
+                plan=f"make the reminder to {reminder.text} {when}")
 
 
 def _my_day(session: Session, action: Action, changes: Changes) -> Done:
@@ -1578,9 +1664,9 @@ def _set_morning(session: Session, action: Action, changes: Changes) -> Done:
     from app.planner import reminders as plan
     from app.planner.summary import UNTIL_HOUR
     person = _whom(session, action, changes, "Whose morning summary? Say the name, for example \"Raj's "
-                                             "morning summary at 7\".")
+                                             "morning summary from 7\".")
     if person is None:
-        raise NeedMore("Whose morning summary? Say the name, for example \"Raj's morning summary at 7\".")
+        raise NeedMore("Whose morning summary? Say the name, for example \"Raj's morning summary from 7\".")
     who = _for_words(person, changes)
     whose = "your" if who == "you" else f"{who}'s"
     if action.enabled is False:
@@ -1589,11 +1675,12 @@ def _set_morning(session: Session, action: Action, changes: Changes) -> Done:
     else:
         value = plan.clock_of(action.when)
         if value is None:
-            raise NeedMore(f"What time should I give {whose} morning summary?")
+            raise NeedMore(f"From what time should I give {whose} morning summary?")
         if int(value[:2]) >= UNTIL_HOUR:
             raise NeedMore("The morning summary is for mornings: what time before 12?")
         at = plan.now().replace(hour=int(value[:2]), minute=int(value[3:]))
-        message = f"I'll give {who} {'your' if who == 'you' else 'their'} morning summary at {plan.time_words(at)}."
+        message = (f"I'll give {who} {'your' if who == 'you' else 'their'} morning summary the first time "
+                   f"{'you talk' if who == 'you' else 'they talk'} to me after {plan.time_words(at)}.")
         step = message.removeprefix("I'll ").rstrip(".")
     if person.morning_at == value:
         return Done(action.kind.value, "It's already set like that.")
@@ -1605,6 +1692,12 @@ def _set_morning(session: Session, action: Action, changes: Changes) -> Done:
 
 
 def _nothing_waiting(session: Session, action: Action, changes: Changes) -> Done:
+    """A yes or no with no question of hers waiting. Right after she asked whether an important
+    reminder is done ("Is it done?"), "haan le li" is a yes to that: it's done."""
+    from app.planner import reminders as plan
+    asked = _just_announced(session, changes.speaker_id) if action.kind == ActionKind.confirm else None
+    if asked is not None and asked.status == plan.SAID and asked.nag_at is not None:
+        return _forget_reminder(session, Action(kind=ActionKind.forget_reminder, enabled=True), changes)
     return Done(action.kind.value, "There's nothing waiting for a yes or no.")
 
 
@@ -1624,6 +1717,7 @@ _HANDLERS = {
     ActionKind.cant_do: _cant_do, ActionKind.unclear: _unclear, ActionKind.weather: _weather,
     ActionKind.look_up: _look_up, ActionKind.remind: _remind, ActionKind.ask_reminders: _ask_reminders,
     ActionKind.forget_reminder: _forget_reminder, ActionKind.my_day: _my_day, ActionKind.set_morning: _set_morning,
+    ActionKind.snooze: _snooze, ActionKind.change_reminder: _change_reminder,
 }
 
 
@@ -1677,6 +1771,22 @@ def _merge(actions: list[Action]) -> list[Action]:
     return kept
 
 
+_BUY = re.compile(r"^(?:buy|order|kharid\w*)\s+(?:some |more |the |a |an )?(.+)$", re.I)
+
+
+def _with_shopping(actions: list[Action]) -> list[Action]:
+    """"Remind me to buy milk at 6": milk goes on the shopping list too (the command model is told
+    so; this catches it when it doesn't)."""
+    if any(a.kind == ActionKind.list_add for a in actions):
+        return actions
+    extra = []
+    for action in actions:
+        found = _BUY.match((action.name or "").strip()) if action.kind == ActionKind.remind else None
+        if found:
+            extra.append(Action(kind=ActionKind.list_add, name=found.group(1).strip(" .")))
+    return actions + extra
+
+
 def _join(messages: list[str]) -> str:
     """The messages as one reply, each said once."""
     return " ".join(dict.fromkeys(m for m in messages if m))
@@ -1727,7 +1837,7 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
     `speaker_id`: who is speaking, when the device or request says; "my soap" is theirs."""
     changes = Changes(max_event_before=session.exec(select(func.max(StockEvent.id))).one() or 0,
                       speaker_id=speaker_id, registry=registry, shops=shops, chat_id=chat_id)
-    actions = _merge(actions)
+    actions = _with_shopping(_merge(actions))
     results = _run(session, actions, changes, questions_first=confirm)
     if any(d.talk is None for _, d in results):  # something was done: chat around it isn't a reply of its own
         results = [(a, d) for a, d in results if d.talk not in ("greeting", "chat", "question", "unclear")]
@@ -1880,7 +1990,8 @@ def recent_question(session: Session, max_age_seconds: float) -> Optional[tuple[
     what was said and the question, so the answer can finish it."""
     last = session.exec(select(VoiceCommand).order_by(col(VoiceCommand.id).desc())).first()
     if (last is None or last.status != DONE or last.changed or not last.reply.rstrip().endswith("?")
-            or last.source == "chat"  # a getting-to-know question: app.profile.chat takes the answer
+            or last.source in ("chat", "announcement")  # a getting-to-know question (app.profile.chat), or
+            # something SARA said on her own (its answer comes through the recent exchanges)
             or last.reply in NAME_ANSWERS  # "Haan, bolo?" after only her name: not a question to finish
             or _just_talk(last)  # her chat questions are followed up through the recent exchanges
             or as_utc(last.created_at) < utcnow() - timedelta(seconds=max_age_seconds)):
@@ -2059,6 +2170,9 @@ def undo_last(session: Session) -> str:
         if reminder is not None:
             reminder.status, reminder.words = before["status"], before.get("words")
             reminder.due_at = _time(before["due_at"]) or reminder.due_at
+            reminder.text, reminder.repeat = before.get("text", reminder.text), before.get("repeat", reminder.repeat)
+            reminder.anchor_day, reminder.nags = before.get("anchor_day"), before.get("nags", 0)
+            reminder.nag_at, reminder.told_at = _time(before.get("nag_at")), _time(before.get("told_at"))
             session.add(reminder)
     for person_id, before in changes.get("people_before", {}).items():
         person = session.get(Person, int(person_id))
