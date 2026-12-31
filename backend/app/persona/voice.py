@@ -9,6 +9,7 @@ reply, so a command never fails because of her personality.
 
 import json
 import logging
+import random
 import re
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,15 @@ LONG_PLAIN_WORDS = 35  # a longer plain reply (a list) is kept word for word; sh
 MAX_WORDS = 30  # spoken aloud: short; the guard allows 10 more
 TALK_WORDS = 60  # chat and answers to questions; a fuller answer goes on the screen (`more`)
 TALK_HISTORY = 5  # exchanges she sees when it is a conversation
+FACT_CHANCE = 0.08  # an everyday reply: how often she may bring up one thing she knows about them
+TALK_FACT_CHANCE = 0.2  # chat and greetings: a little more often
+RECENT_REPLIES = 10  # something named in her last replies to them isn't brought up again on its own
+# words that don't make a topic ("likes playing poker" is about poker)
+_COMMON = {"likes", "like", "loves", "love", "enjoys", "playing", "plays", "play", "really", "very", "their",
+           "they", "them", "with", "from", "about", "have", "has", "every", "favourite", "favorite", "wants",
+           "prefers", "hates", "doesn't", "does", "works", "lives", "when", "what", "this", "that", "into",
+           "some", "most", "also", "often", "usually", "always", "never", "good", "well", "much", "more",
+           "lot", "lots", "friends", "time", "weekends", "evenings", "sara", "home"}
 SUMMARY_MORE_SECONDS = 4  # the day is a longer answer: waited for a little longer
 SPEAK_UP_SECONDS = 15  # said on her own (GET /announcements): nobody is waiting on it
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="persona")
@@ -102,12 +112,35 @@ def _history(session: Session, person_id: Optional[int], skip: Optional[int], co
     return "\n".join(lines) or "(nothing yet)"
 
 
-def _facts(session: Session, person_id: Optional[int]) -> str:
+def _topics(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z']+", (text or "").lower()) if len(w) > 3 and w not in _COMMON}
+
+
+def _facts(session: Session, person_id: Optional[int], said: str = "", talk: Optional[str] = None,
+           rng=None) -> str:
+    """What she knows about them, as background, and whether she may bring any of it up now. She
+    may when they touch the topic themselves; otherwise only now and then (FACT_CHANCE), one thing,
+    and not one she has named in her last replies to them (no poker in every reply)."""
     if person_id is None:
         return "nothing"
     rows = session.exec(select(PersonFact).where(PersonFact.person_id == person_id)
                         .order_by(col(PersonFact.id).desc()).limit(6)).all()
-    return "; ".join(r.fact for r in rows) or "nothing yet"
+    if not rows:
+        return "nothing yet"
+    background = "; ".join(r.fact for r in rows)
+    asked = [r.fact for r in rows if _topics(r.fact) & _topics(said)]
+    if asked:
+        return f"{background}\n(They brought up something you know: {'; '.join(asked)}. Use it if it helps.)"
+    replies = session.exec(select(VoiceCommand.reply).where(VoiceCommand.person_id == person_id)
+                           .order_by(col(VoiceCommand.id).desc()).limit(RECENT_REPLIES)).all()
+    used = _topics(" ".join(r or "" for r in replies))
+    fresh = [r.fact for r in rows if not (_topics(r.fact) & used)]
+    chance = TALK_FACT_CHANCE if talk in ("chat", "greeting") else FACT_CHANCE
+    rng = rng or random
+    if fresh and rng.random() < chance:
+        return f"{background}\n(This time you may bring up one of these, only if it fits naturally: {rng.choice(fresh)}.)"
+    return (f"{background}\n(Background only: don't mention any of it this time, unless they ask about "
+            "themselves.)")
 
 
 # Told once, when someone who deleted their profile turns out to be back (app.people.reconnect).
@@ -154,10 +187,22 @@ LOOKED_UP_NOTHING = ("(they asked about something real, but looking it up found 
                      "add what you know only if you are sure of it.")
 
 
+def _reply_language(language: Optional[str]) -> str:
+    """The language rule for her reply: English answers English, Hindi and Hinglish get Hinglish."""
+    spoken = (language or "").strip().lower().replace("_", "-").split("-")[0]
+    if spoken == "en":
+        return "in English, because they spoke English just now (whatever was spoken earlier)"
+    if spoken == "hi":
+        return "in Hinglish (Hindi in Latin letters), because they spoke Hindi or Hinglish just now"
+    return "in English or Hinglish"
+
+
 def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tuple[str, float], said: str,
                  tone: Optional[str], plain: str, asks: bool, plays_along: bool, spoken_in: Optional[str],
                  command_id: Optional[int] = None, talk: Optional[str] = None, facts: Optional[str] = None,
-                 now: Optional[datetime] = None) -> str:
+                 now: Optional[datetime] = None, language: Optional[str] = None, rng=None) -> str:
+    """`language`: what they spoke just now (en, hi, hi-en...); her reply follows it, not the
+    language of earlier talk."""
     long = _words(plain) > LONG_PLAIN_WORDS
     rules = []
     if talk in TALK or talk == "look_up":
@@ -183,7 +228,7 @@ def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tupl
         "bond": bonds.describe(bond),
         "stance": bond.stance or "not decided yet",
         "style": bond.style or "not known yet",
-        "facts": _facts(session, person.id if person else None),
+        "facts": _facts(session, person.id if person else None, said, talk, rng),
         "away": (BACK if bond.returned_at else f"\nThey haven't talked to you for {away} days." if away else ""),
         "history": _history(session, person.id if person else None, command_id,
                             max(get_settings().personality_history, TALK_HISTORY) if talk
@@ -191,6 +236,7 @@ def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tupl
         "said": said,
         "tone": f" (their voice sounded {tone})" if tone and tone != "unclear" else "",
         "plain": plain,
+        "language": _reply_language(language),
         "rules": " ".join(rules),
         "now": f"{(now or _now()).strftime('%A %d %B %Y, %I:%M %p')} at home in "
                f"{_home(session)}",
@@ -293,8 +339,9 @@ def _keep(session: Session, person: Optional[Person], bond, said: Said) -> None:
     bonds.set_mood(session, said.mood, said.mood_strength)
     if person is not None and said.remember and said.remember.strip():
         fact = said.remember.strip()[:200]
-        known = {f.fact.lower() for f in session.exec(select(PersonFact).where(PersonFact.person_id == person.id))}
-        if fact.lower() not in known:
+        known = [f.fact for f in session.exec(select(PersonFact).where(PersonFact.person_id == person.id))]
+        # nothing she knows already, in other words ("plays poker" when "likes poker" is kept)
+        if fact.lower() not in {k.lower() for k in known} and not any(_topics(fact) & _topics(k) for k in known):
             session.add(PersonFact(person_id=person.id, topic="other", fact=fact, source="sara"))
 
 
@@ -314,7 +361,8 @@ def say_it_her_way(session: Session, registry, outcome, said: str, person: Optio
     asks = bool(outcome.pending or (plain.rstrip().endswith("?") and talk in (None, "unclear", "weather")))
     prompt = build_prompt(session, person=person, bond=bond, mood=mood, said=said, tone=tone, plain=plain,
                           asks=asks, plays_along=bonds.plays_along(bond, mood[0], rng), spoken_in=spoken_in,
-                          command_id=outcome.command.id, talk=talk, facts=facts)
+                          command_id=outcome.command.id, talk=talk, facts=facts,
+                          language=getattr(outcome, "language", None), rng=rng)
     timeout = settings.personality_talk_timeout if talk else settings.personality_timeout
     if talk in ("summary", "morning"):
         timeout += SUMMARY_MORE_SECONDS

@@ -291,3 +291,41 @@ def test_she_holds_a_grudge_against_someone_rude():
     assert bonds.heat(Bond()) == ""
     assert "still annoyed" in bonds.heat(Bond(annoyed=20))
     assert "fed up" in bonds.heat(Bond(annoyed=45)) and "fed up" in bonds.heat(Bond(warmth=-50))
+
+
+def test_she_answers_in_the_language_spoken_just_now(client, ai):
+    """English gets English even after Hinglish talk; Hindi or Hinglish gets Hinglish."""
+    ai.command = {"actions": [act("ask_list")], "language": "hi-en"}
+    client.post("/voice/text", json={"text": "list mein kya hai"})
+    assert "in Hinglish (Hindi in Latin letters), because they spoke Hindi or Hinglish just now" in \
+        ai.persona_prompts[-1]
+    say(client, ai, "what's on the list?")
+    assert "in English, because they spoke English just now (whatever was spoken earlier)" in ai.persona_prompts[-1]
+    ai.command = {"actions": [act("ask_list")]}  # not known
+    client.post("/voice/text", json={"text": "list"})
+    assert "your way, in English or Hinglish." in ai.persona_prompts[-1]
+
+
+def test_she_brings_up_what_she_knows_only_now_and_then(client, ai, monkeypatch):
+    """Facts are background: brought up when they touch the topic, else rarely, and not again
+    soon after (no poker in every reply)."""
+    from app.persona import voice
+    raj = person(client, "Raj")
+    client.post(f"/people/{raj}/about", json={"fact": "likes playing poker", "topic": "hobby"})
+    monkeypatch.setattr(voice, "FACT_CHANCE", 0)
+    say(client, ai, "list?", person="Raj")
+    assert "likes playing poker\n(Background only: don't mention any of it this time" in ai.persona_prompts[-1]
+    say(client, ai, "poker tonight, what's on the list?", person="Raj")
+    assert "(They brought up something you know: likes playing poker." in ai.persona_prompts[-1]
+    # the rare turn she may: one thing...
+    monkeypatch.setattr(voice, "FACT_CHANCE", 1)
+    ai.persona = persona_answer("Empty list, Raj. Poker night instead?")
+    say(client, ai, "list?", person="Raj")
+    assert "you may bring up one of these, only if it fits naturally: likes playing poker." in ai.persona_prompts[-1]
+    # ...but not what she has just talked about
+    say(client, ai, "list?", person="Raj")
+    assert "(Background only:" in ai.persona_prompts[-1]
+    # and the same thing in other words isn't kept twice
+    ai.persona = persona_answer("Still empty.", remember="plays poker on Fridays")
+    say(client, ai, "list?", person="Raj")
+    assert [f["fact"] for f in client.get(f"/people/{raj}/about").json()] == ["likes playing poker"]
