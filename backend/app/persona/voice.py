@@ -45,7 +45,8 @@ _COMMON = {"likes", "like", "loves", "love", "enjoys", "playing", "plays", "play
            "prefers", "hates", "doesn't", "does", "works", "lives", "when", "what", "this", "that", "into",
            "some", "most", "also", "often", "usually", "always", "never", "good", "well", "much", "more",
            "lot", "lots", "friends", "time", "weekends", "evenings", "sara", "home", "night", "nights", "whole",
-           "spend", "spends", "tonight", "today", "tomorrow", "morning", "evening", "week", "weekend", "games"}
+           "spend", "spends", "tonight", "today", "tomorrow", "morning", "evening", "week", "weekend", "games",
+           "three", "four", "five", "during", "days"}
 # they ask what she knows about them: then she may use all of it
 _ABOUT_ME = re.compile(r"\babout me\b|\bmy (hobb|interest|like|favou?rite)|\bdo i (like|love|enjoy)|"
                        r"\bwhat (do )?i (like|love|enjoy)|\bmere (baare|hobb|shauk)", re.I)
@@ -121,7 +122,9 @@ def _history(session: Session, person_id: Optional[int], skip: Optional[int], co
 
 
 def _topics(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z']+", (text or "").lower()) if len(w) > 3 and w not in _COMMON}
+    """The words that make a topic, plurals as one ("cards" is "card")."""
+    words = {w for w in re.findall(r"[a-z']+", (text or "").lower()) if len(w) > 3 and w not in _COMMON}
+    return {w[:-1] if w.endswith("s") and len(w) > 4 else w for w in words}
 
 
 def _facts(session: Session, person_id: Optional[int], said: str = "", talk: Optional[str] = None,
@@ -152,10 +155,11 @@ def _facts(session: Session, person_id: Optional[int], said: str = "", talk: Opt
     hide = frozenset().union(*(_topics(f) for f in stale)) if stale else frozenset()
     if fresh and rng.random() < chance:
         return f"{rng.choice(fresh)} (you may bring this up once, only if it fits naturally)", hide
+    # what she's to leave alone isn't named: naming it put it in front of her again
     note = "nothing to bring up this time"
     if stale:
-        note += (f". You've talked about this lately, so leave it and anything to do with it alone (no jokes "
-                 f"about it either) unless they bring it up: {'; '.join(stale)}")
+        note += ("; leave their hobbies and habits alone, and drop any joke you've made about them lately, "
+                 "unless they bring it up")
     return note, hide
 
 
