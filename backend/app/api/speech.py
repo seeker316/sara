@@ -129,10 +129,11 @@ def speech_url(session: Session, registry: ModelRegistry, text: Optional[str],
         target = target_of(registry, voice_id, language)
     except UnknownVoiceError:
         return None
-    if spoken and target:
-        text, target = spoken, None
+    # her words already in that language are said as they are; the English stays for a fallback
+    # voice that can't speak it (a local English voice never reads Hindi)
     key = get_speaker().prepare(registry, voice_id, text, ahead=get_settings().speak_ahead, target=target,
-                                model_id=choices.chosen(session, choices.COMMAND_MODEL))
+                                model_id=choices.chosen(session, choices.COMMAND_MODEL),
+                                said=spoken if target else None)
     return f"/speech/{key}" if key else None
 
 
@@ -149,10 +150,15 @@ async def command_speech(command_id: int, voice: Optional[str] = Query(None, des
 
 
 @router.get("/voices", response_model=list[VoiceInfo])
-def list_voices(session: Session = Depends(get_session), registry: ModelRegistry = Depends(get_registry)):
-    in_use = choices.resolved(session, registry, choices.VOICE)
+def list_voices(all: bool = Query(False, description="Also the voices SARA picks on her own (menu: false), "
+                                                     "e.g. the Hindi one"),
+                session: Session = Depends(get_session), registry: ModelRegistry = Depends(get_registry)):
+    """The voice menu. Each voice answers in the language spoken: the local one hands spoken Hindi
+    to the local Hindi voice, a Gemini voice speaks both itself."""
+    chosen = choices.resolved(session, registry, choices.VOICE)
+    in_use = chosen if all else registry.menu_voice(chosen)
     voices = []
-    for spec in registry.voice_specs():
+    for spec in registry.voice_specs() if all else registry.menu_voices():
         problem = registry.speech_engine(spec.id).problem()
         voices.append(VoiceInfo(id=spec.id, engine=spec.engine, voice=spec.voice, language=spec.language,
                                 description=spec.description, default=spec.id == registry.default_voice_id,
@@ -163,7 +169,7 @@ def list_voices(session: Session = Depends(get_session), registry: ModelRegistry
 def settings_read(session: Session, registry: ModelRegistry) -> dict[str, SettingInfo]:
     result = {}
     for key in choices.KEYS:
-        options = [v.id for v in registry.voice_specs()] if key == choices.VOICE else [m.id for m in registry.specs()]
+        options = [v.id for v in registry.menu_voices()] if key == choices.VOICE else [m.id for m in registry.specs()]
         source = "set" if choices.stored(session, key) else ("env" if getattr(get_settings(), key) else "default")
         result[key] = SettingInfo(value=choices.resolved(session, registry, key), source=source, options=options)
     return result

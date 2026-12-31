@@ -38,14 +38,18 @@ def _speaks(spec, language: Optional[str]) -> bool:
 
 def voice_for(session: Session, registry: ModelRegistry, language: Optional[str]) -> str:
     """The voice to answer in: the one chosen, unless something else was spoken that it can't
-    speak and there is a ready voice for that language (spoken Hindi gets the Hindi voice)."""
-    chosen = choices.resolved(session, registry, choices.VOICE)
+    speak and there is a ready voice for that language (spoken Hindi gets the Hindi voice, of
+    the same engine when there is one: Piper's English voice hands over to Piper's Hindi one).
+    A voice chosen that isn't in the menu (`menu: false`) stands for its menu voice."""
+    chosen = registry.menu_voice(choices.resolved(session, registry, choices.VOICE))
     wanted = base(language)
-    if wanted in (None, "en") or _speaks(registry.voice_spec(chosen), wanted):
+    spec = registry.voice_spec(chosen)
+    if wanted in (None, "en") or _speaks(spec, wanted):
         return chosen
-    for spec in registry.voice_specs():
-        if base(spec.language) == wanted and registry.speech_engine(spec.id).problem() is None:
-            return spec.id
+    others = [v for v in registry.voice_specs() if base(v.language) == wanted]
+    for other in sorted(others, key=lambda v: v.engine != spec.engine):
+        if registry.speech_engine(other.id).problem() is None:
+            return other.id
     return chosen
 
 

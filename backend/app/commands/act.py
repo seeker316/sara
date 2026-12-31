@@ -1011,7 +1011,8 @@ _USES = {"commands": choices.COMMAND_MODEL, "listening": choices.SPEECH_MODEL, "
 
 
 def _switch(session: Session, changes: Changes, key: str, value: str, plan: str, message: str) -> Done:
-    if choices.resolved(session, changes.registry, key) == value:
+    now = choices.resolved(session, changes.registry, key)
+    if (changes.registry.menu_voice(now) if key == choices.VOICE else now) == value:
         return Done(ActionKind.set_voice.value if key == choices.VOICE else ActionKind.set_model.value,
                     f"Already using {value} for that." if key != choices.VOICE else f"I'm already using the {value} voice.")
     changes.settings_before.setdefault(key, choices.stored(session, key))
@@ -1022,9 +1023,13 @@ def _switch(session: Session, changes: Changes, key: str, value: str, plan: str,
 
 def _set_voice(session: Session, action: Action, changes: Changes) -> Done:
     registry = changes.registry
-    ids = [v.id for v in registry.voice_specs()] if registry else []
+    ids = [v.id for v in registry.menu_voices()] if registry else []
     if not action.name:
         raise NeedMore("Which voice? I have " + _and(ids) + ".") if ids else NeedMore("Which voice?")
+    if action.name not in ids and action.name in {v.id for v in registry.voice_specs()}:
+        # a voice she picks on her own (the Hindi one): it speaks whenever that language is spoken
+        return Done(action.kind.value, f"No need: I answer in the language you speak, so the {action.name} "
+                                       "voice speaks whenever you talk to me in it.")
     if action.name not in ids:
         return Done(action.kind.value, f"I don't have a voice called {action.name}. I have " + _and(ids) + ".")
     problem = registry.speech_engine(action.name).problem()

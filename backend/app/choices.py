@@ -65,9 +65,9 @@ def put_back(session: Session, key: str, value: Optional[str]) -> None:
 
 def describe(session: Session, registry: ModelRegistry) -> str:
     """The voices and models that can be chosen, for the command prompt."""
-    voice = resolved(session, registry, VOICE)
+    voice = registry.menu_voice(resolved(session, registry, VOICE))
     lines = ["Voices:"]
-    for spec in registry.voice_specs():
+    for spec in registry.menu_voices():
         lines.append(f"- {spec.id}: {spec.description or spec.engine}" + (" (speaking now)" if spec.id == voice else ""))
     used = {key: resolved(session, registry, key) for key in (COMMAND_MODEL, SPEECH_MODEL, PHOTO_MODEL)}
     names = {COMMAND_MODEL: "commands", SPEECH_MODEL: "listening", PHOTO_MODEL: "photos"}

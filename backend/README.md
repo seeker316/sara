@@ -174,6 +174,12 @@ the Jetson as soon as the reply is ready, so it is usually waiting by the time t
   `sara` (Piper, en_US-lessac-medium). Piper voice files go in `data/voices` (on the Jetson,
   `/srv/sara/config/voices`): `python -m piper_tts.download_voices --download-dir <folder>
   en_US-lessac-medium hi_IN-priyamvada-medium`.
+- **The voice menu** (`GET /voices`) has one voice per kind: `sara` (local) and
+  `sara-gemini-lite` (Gemini). Each answers in the language spoken. The local one hands spoken
+  Hindi to the local Hindi voice (`sara-hindi`). Gemini speaks both itself, and when it can't, the
+  local voice of that language speaks: English Piper never reads Hindi. Voices marked
+  `menu: false` (`sara-hindi`, `sara-gemini`, `sara-gemini-2.5`) aren't offered; a stored choice
+  of one stands for its menu voice of the same engine. `GET /voices?all=true` lists them all.
 - **Gemini voices** (`gemini_speech`: `sara-gemini-lite`, `sara-gemini`, `sara-gemini-2.5` in
   `models.example.yaml`) sound natural and keep one voice (Kore) for English and Hindi
   (`languages: [hi]`: spoken Hindi gets the reply in Hindi from the same voice). Leave out
@@ -187,9 +193,9 @@ the Jetson as soon as the reply is ready, so it is usually waiting by the time t
   again with `PUT /settings` tries it at once.
 - **Switching.** The voice and the models for commands, listening and photos can be changed
   while SARA runs: `GET /settings` shows each choice, where it comes from (`set`, `env` or
-  `default`) and the options; `PUT /settings` with `{"voice": "sara-hindi"}` or
+  `default`) and the options; `PUT /settings` with `{"voice": "sara-gemini-lite"}` or
   `{"command_model": null}` (back to the .env choice) changes them. By voice: "switch to the
-  Hindi voice", "use the fast model for photos". Undo works for both.
+  Gemini voice", "use the fast model for photos". Undo works for both.
 - **Used-up quotas.** When a model's quota runs out (Gemini's free tier: a daily limit per
   model), SARA doesn't retry or wait: that model rests until the time the provider gives, and its
   `fallback` in models.yaml is used meanwhile (each Gemini model has its own free quota). With no

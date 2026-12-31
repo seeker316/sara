@@ -34,7 +34,7 @@ Actions (one for each thing asked):
 - ask_people: who lives here ("who all are there?").
 - ask_low: what is running low ("what's running out?", "kya khatam hone wala hai?"). "When will
   the rice run out?" is ask_stock.
-- set_voice: switch SARA's voice ("switch to the Hindi voice"): name = the voice id below. Only
+- set_voice: switch SARA's voice ("switch to the Gemini voice"): name = the voice id below. Only
   when a change is asked: "SARA" alone is her name (talk), never a voice.
 - set_model: switch the AI model ("use Claude for commands"): name = the model id below;
   use_for = commands (default), listening or photos. Only when switching is asked: "can you

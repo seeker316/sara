@@ -21,6 +21,8 @@ default: gemini-flash-lite
 #                 voices folder: python -m piper_tts.download_voices --download-dir data/voices <voice>
 #   languages     other languages it speaks itself (a Gemini voice speaks Hindi too: one voice)
 #   fallback      the voice that speaks when this one can't (no internet, no quota, too slow)
+#   menu          false: not in the voice menu (GET /voices); SARA uses it on her own, e.g. the
+#                 Hindi voice whenever Hindi is spoken. The menu has one voice per kind: local, Gemini
 #   options       engine settings, see app/speech/engines/<engine>.py
 # Switch by voice ("switch to the Gemini voice") or PUT /settings {"voice": "sara-gemini-lite"}.
 default_voice: sara
@@ -30,13 +32,14 @@ voices:
     engine: piper
     voice: en_US-lessac-medium
     language: en
-    description: English, female, local (Piper)
+    description: SARA, local (Piper); English, and Hindi when you speak Hindi
 
   - id: sara-hindi
     engine: piper
     voice: hi_IN-priyamvada-medium
     language: hi
-    description: Hindi, female, local (Piper); best for replies in Hindi
+    menu: false   # part of sara: speaks the replies to spoken Hindi
+    description: Hindi, female, local (Piper)
 
   # Gemini voices: natural, the same voice in English and Hindi; Piper speaks when they can't.
   # The free quota runs out after a few replies a day; daily use needs billing on the key.
@@ -48,7 +51,7 @@ voices:
     languages: [hi]
     fallback: sara
     api_key_env: GEMINI_API_KEY
-    description: English and Hindi, female, natural (Gemini 3.8 Flash Lite, about 3 s a reply)
+    description: SARA, Gemini; natural English and Hindi (3.8 Flash Lite, about 3 s); local when it can't
     options:
       timeout: 10   # no `style`: the 3.8 models read it aloud (tested 2026-12-30); Kore is warm as it is
 
@@ -60,6 +63,7 @@ voices:
     languages: [hi]
     fallback: sara
     api_key_env: GEMINI_API_KEY
+    menu: false   # kept for tests; the menu's Gemini voice is sara-gemini-lite
     description: English and Hindi, female, natural (Gemini 3.8 Flash, about 4 s a reply)
     options:
       timeout: 10
@@ -72,6 +76,7 @@ voices:
     languages: [hi]
     fallback: sara
     api_key_env: GEMINI_API_KEY
+    menu: false
     description: English and Hindi, female, natural (Gemini 2.5 Flash preview; slow, 12-30 s)
     options:
       timeout: 30

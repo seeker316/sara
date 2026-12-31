@@ -43,6 +43,8 @@ class VoiceSpec(BaseModel):
     fallback: Optional[str] = Field(default=None, description="The voice used when this one can't speak "
                                                               "(no internet, no quota, too slow)")
     description: Optional[str] = None
+    menu: bool = Field(default=True, description="Shown in the voice menu; false for a voice SARA uses on her "
+                                                 "own (the Hindi one, for spoken Hindi) or keeps for tests")
     api_key_env: Optional[str] = None
     base_url: Optional[str] = None
     options: dict[str, Any] = Field(default_factory=dict)

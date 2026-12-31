@@ -230,3 +230,43 @@ def test_piper_speaks(client, monkeypatch):
     with wave.open(io.BytesIO(audio.content)) as w:
         assert w.getframerate() == 22050 and w.getnchannels() == 1
     get_registry.cache_clear()
+
+
+def test_the_menu_has_one_voice_per_kind(client, fake_ai):
+    """Voices with `menu: false` (the Hindi one) aren't offered: SARA picks them herself when that
+    language is spoken. One chosen earlier stands for its menu voice."""
+    from app.speech.base import VoiceSpec
+    from helpers import FAKE_VOICES
+    fake_ai.registry.config.voices = [FAKE_VOICES[0], FAKE_VOICES[1].model_copy(update={"menu": False}),
+                                      VoiceSpec(id="cloud", engine="cloud", language="en", languages=["hi"]),
+                                      VoiceSpec(id="cloud-big", engine="cloud", language="en", menu=False)]
+    fake_ai.registry._engines["cloud"] = fake_ai.registry._engines["fake"]
+    assert [v["id"] for v in client.get("/voices").json()] == ["sara", "cloud"]
+    assert len(client.get("/voices?all=true").json()) == 4
+    assert client.get("/settings").json()["voice"]["options"] == ["sara", "cloud"]
+
+    # chosen before the menu: sara-hindi stands for sara, so English is answered in English
+    assert client.put("/settings", json={"voice": "sara-hindi"}).status_code == 200
+    assert [v["id"] for v in client.get("/voices").json() if v["in_use"]] == ["sara"]
+    fake_ai.command = {"actions": [act("ask_list")], "language": "en"}
+    client.get(client.post("/voice/text", json={"text": "list"}).json()["speech_url"])
+    assert FakeSpeech.said[-1] == ("sara", "The shopping list is empty.")
+    # and spoken Hindi still gets the Hindi voice
+    fake_ai.command = {"actions": [act("ask_list")], "language": "hi"}
+    fake_ai.said_in = {"spoken": "शॉपिंग लिस्ट खाली है।"}
+    client.get(client.post("/voice/text", json={"text": "list batao"}).json()["speech_url"])
+    assert FakeSpeech.said[-1] == ("sara-hindi", "शॉपिंग लिस्ट खाली है।")
+    # cloud-big stands for cloud
+    client.put("/settings", json={"voice": "cloud-big"})
+    assert [v["id"] for v in client.get("/voices").json() if v["in_use"]] == ["cloud"]
+
+    # by voice: only the menu is offered; asking for the Hindi one explains why it isn't needed
+    client.put("/settings", json={"voice": None})
+    fake_ai.prompts.clear()
+    fake_ai.command = {"actions": [act("set_voice", name="sara-hindi")], "language": "en"}
+    body = client.post("/voice/text", json={"text": "switch to the Hindi voice"}).json()
+    assert body["reply"].startswith("No need: I answer in the language you speak")
+    assert "- sara-hindi" not in fake_ai.prompts[0] and "- cloud: " in fake_ai.prompts[0]
+    fake_ai.command = {"actions": [act("set_voice", name="robot")]}
+    assert client.post("/voice/text", json={"text": "x"}).json()["reply"] == \
+        "I don't have a voice called robot. I have sara and cloud."

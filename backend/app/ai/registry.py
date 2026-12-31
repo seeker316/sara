@@ -224,6 +224,19 @@ class ModelRegistry:
                 return spec
         raise UnknownVoiceError(f"No voice '{wanted}' in models.yaml")
 
+    def menu_voices(self) -> list[VoiceSpec]:
+        """The voices to choose from (`menu`); the others speak only when SARA picks them."""
+        return [spec for spec in self.voice_specs() if spec.menu] or self.voice_specs()
+
+    def menu_voice(self, voice_id: str) -> str:
+        """The menu voice that stands for this one: itself when it is in the menu, else the first
+        menu voice of the same engine (sara-hindi is part of sara), else the first menu voice."""
+        spec = self.voice_spec(voice_id)
+        if spec.menu:
+            return spec.id
+        menu = self.menu_voices()
+        return next((v.id for v in menu if v.engine == spec.engine), menu[0].id)
+
     def speech_engine(self, voice_id: Optional[str] = None, http_client: Any = None) -> SpeechEngine:
         spec = self.voice_spec(voice_id)
         engine_cls = self._engines.get(spec.engine)

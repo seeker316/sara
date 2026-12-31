@@ -183,3 +183,27 @@ def test_a_used_up_quota_rests_the_voice_until_it_resets(client, cloud, caplog):
     assert "cloud" not in get_speaker()._resting
     reply(client, cloud, "what expires?", kind="ask_expiring")
     assert len(Cloud.said) == 2
+
+
+def test_her_hindi_words_go_to_the_hindi_voice_when_the_cloud_cant(client, cloud, monkeypatch):
+    """Her reply already in Hindi (app.persona) while the cloud voice can't speak: the local Hindi
+    voice says those words; the English voice never reads Hindi."""
+    from helpers import persona_answer
+    from app.config import get_settings
+    monkeypatch.setenv("SARA_PERSONALITY", "true")
+    get_settings.cache_clear()
+    Cloud.failing = True
+    cloud.persona = persona_answer("List khaali hai, yaar.", spoken="लिस्ट खाली है, यार।")
+    audio = reply(client, cloud, "list mein kya hai", language="hi")
+    assert audio.status_code == 200
+    assert Cloud.said == ["लिस्ट खाली है, यार।"] and FakeSpeech.said == [("sara-hindi", "लिस्ट खाली है, यार।")]
+    assert cloud.said_in_prompts == []  # said as she wrote it, not put in Hindi again
+    # no local Hindi voice ready: the English voice says the English, not the Hindi words
+    from app.main import app
+    from app.ai.registry import get_registry
+    registry = app.dependency_overrides[get_registry]()
+    registry.config.voices[1] = VoiceSpec(id="sara-hindi", engine="fake", language="hi",
+                                          options={"problem": "voice file missing"})
+    cloud.persona = persona_answer("Kuch khatam nahi ho raha.", spoken="कुछ खत्म नहीं हो रहा।")
+    reply(client, cloud, "kya khatam ho raha hai", language="hi", kind="ask_low")
+    assert FakeSpeech.said[-1][0] == "sara" and "खत्म" not in FakeSpeech.said[-1][1]

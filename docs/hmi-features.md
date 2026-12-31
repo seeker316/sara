@@ -35,6 +35,7 @@ Status: ✅ done, ◐ partly, ✗ not yet.
 11. **Playing music:** send `X-Sara-Music: 1` and act on the `music` field (section 12).
 12. **Cooking:** the "What can I cook?" button, dish cards, the recipe view, "We made this" and the
    week's meal plan (section 13).
+13. **The voice menu:** build it from `GET /voices`, which now has two voices (section 14).
 
 ## 1. Voice
 
@@ -157,7 +158,7 @@ someone (or from a "Get to know" button on their card), call `POST /people/{id}/
 |---|---|---|---|
 | Wi-Fi, speaker and mic, connecting a phone, "Hey Sara" on and off | on the Pi | | ✅ |
 | Spending: week, month, last month, year | `GET /spending?period=` | | ✅ on the phone |
-| SARA's voice and AI models | `GET /models` (switching is by voice for now) | `README.md` | ✗ can wait |
+| SARA's voice and AI models | `GET /voices` (section 14), `GET /models`, `PUT /settings` | `README.md` | ✗ can wait |
 | AI use this week: calls and tokens | `GET /ai/usage?days=7` | `README.md` | ✗ can wait |
 | Restore defaults | `GET /reset`, `POST /reset/start`, `POST /reset/{id}/confirm` | below, `README.md` | ✗ new |
 
@@ -268,6 +269,15 @@ for dinner tonight?", "skip Friday"). On the screen:
 
 Nothing to do for the morning summary: today's planned meals, or a dinner idea for food about to
 expire, are in it already.
+
+## 14. The voice menu (two voices)
+
+The voice menu: `GET /voices` now returns two voices, `sara` (local) and `sara-gemini-lite`
+(Gemini). Build the menu from that list, don't hard-code the names: show each `description`, mark
+the one with `in_use`, and grey out one that isn't `ready` (show its `problem`). Choosing one is
+`PUT /settings {"voice": "<id>"}`. Both answer in the language spoken, so no language switch is
+needed on screen. Spoken Hindi gets a Hindi reply, and English gets English. When Gemini can't
+speak (no internet, quota used up), the local voice speaks in the same language.
 
 ## Coming later (nothing to build yet)
 

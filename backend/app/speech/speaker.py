@@ -9,7 +9,9 @@
 - **By key.** Each answer names its recording (`speech_url`: /speech/<key>); the words and
   voice are kept beside it, so it can be made again if it was dropped from the cache.
 - **In the language spoken.** A Hindi voice gets the reply put in Hindi first (`target`, by
-  the command model; app.speech.language). If that fails, the reply is said in English.
+  the command model; app.speech.language). If that fails, the reply is said in English. When
+  SARA's own words are in Hindi already (`said`, from app.persona), they are said as they are,
+  and the English is kept for a voice that can't speak Hindi.
 - **A fallback voice.** A cloud voice (Gemini) names a local one (`fallback`, Piper) that speaks
   when it can't: no internet, no quota, too slow, no key. That recording isn't kept, so the
   next time tries the cloud voice again; after a failure the fallback speaks straight away for
@@ -90,9 +92,10 @@ class Speaker:
         return folder
 
     @staticmethod
-    def _key(registry: ModelRegistry, voice_id: str, words: str, target: Optional[str] = None) -> str:
+    def _key(registry: ModelRegistry, voice_id: str, words: str, target: Optional[str] = None,
+             said: Optional[str] = None) -> str:
         spec = registry.voice_spec(voice_id)
-        parts = [spec.model_dump(mode="json"), words] + ([target] if target else [])
+        parts = [spec.model_dump(mode="json"), words] + ([target] if target else []) + ([{"said": said}] if said else [])
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
 
     def _file(self, key: str) -> Path:
@@ -112,7 +115,7 @@ class Speaker:
         return spec.fallback if registry.speech_engine(spec.fallback).problem() is None else None
 
     def _make(self, registry: ModelRegistry, voice_id: str, words: str, key: str,
-              target: Optional[str] = None, model_id: Optional[str] = None) -> bytes:
+              target: Optional[str] = None, model_id: Optional[str] = None, said: Optional[str] = None) -> bytes:
         started = time.perf_counter()
         english = words
         engine = registry.speech_engine(voice_id)
@@ -122,7 +125,9 @@ class Speaker:
         if problem and backup is None:
             raise SpeechError(problem)
         keep = True
-        if target:
+        if target and said:
+            words = said
+        elif target:
             try:
                 words = say_in(registry.provider(model_id), words, target)
             except (ProviderError, ExtractionFailedError, KeyError, ValueError) as exc:
@@ -184,17 +189,17 @@ class Speaker:
                 note.unlink(missing_ok=True)
 
     def _job(self, registry: ModelRegistry, voice_id: str, words: str, target: Optional[str] = None,
-             model_id: Optional[str] = None) -> tuple[str, Optional[Future], bool]:
+             model_id: Optional[str] = None, said: Optional[str] = None) -> tuple[str, Optional[Future], bool]:
         """The cache key, the job making it (None when it's already in the cache), and whether
         that job was already under way."""
-        key = self._key(registry, voice_id, words, target)
+        key = self._key(registry, voice_id, words, target, said)
         with self._lock:
             if self._file(key).is_file() or self._spared(key) is not None:
                 return key, None, False
             job = self._jobs.get(key)
             if job is not None:
                 return key, job, True
-            job = self._pool.submit(self._make, registry, voice_id, words, key, target, model_id)
+            job = self._pool.submit(self._make, registry, voice_id, words, key, target, model_id, said)
             self._jobs[key] = job
             job.add_done_callback(lambda _f: self._forget(key))
             return key, job, False
@@ -227,11 +232,13 @@ class Speaker:
         return words
 
     def speak(self, registry: ModelRegistry, voice_id: str, text: str, target: Optional[str] = None,
-              model_id: Optional[str] = None) -> Speech:
-        """`target`: put the (English) words in this language first, with `model_id`."""
+              model_id: Optional[str] = None, said: Optional[str] = None) -> Speech:
+        """`target`: put the (English) words in this language first, with `model_id`; or say
+        `said`, the words already in that language."""
         started = time.perf_counter()
         words = self._words(text)
-        key, job, ahead = self._job(registry, voice_id, words, target, model_id)
+        said = self._said(said) if target else None
+        key, job, ahead = self._job(registry, voice_id, words, target, model_id, said)
         spare = self._spared(key) if job is None else None
         if spare is not None:
             wav, cached = spare, True
@@ -247,19 +254,23 @@ class Speaker:
                       latency_ms=int((time.perf_counter() - started) * 1000))
 
     def prepare(self, registry: ModelRegistry, voice_id: str, text: str, ahead: bool = True,
-                target: Optional[str] = None, model_id: Optional[str] = None) -> Optional[str]:
+                target: Optional[str] = None, model_id: Optional[str] = None,
+                said: Optional[str] = None) -> Optional[str]:
         """A key for these words in this voice (for /speech/<key>), started now when `ahead`.
-        None when it can't be said; problems are logged, and reported when it's asked for."""
+        `said`: the words already in `target`'s language. None when it can't be said; problems
+        are logged, and reported when it's asked for."""
         try:
             words = self._words(text)
-            key = self._key(registry, voice_id, words, target)
+            said = self._said(said) if target else None
+            key = self._key(registry, voice_id, words, target, said)
         except (SpeechError, KeyError) as exc:
             log.info("nothing to speak: %s", exc)
             return None
         note = self._file(key).with_suffix(".json")
-        note.write_text(json.dumps({"voice": voice_id, "words": words, "target": target, "model": model_id}))
+        note.write_text(json.dumps({"voice": voice_id, "words": words, "target": target, "model": model_id,
+                                     "said": said}, ensure_ascii=False))
         if ahead and (registry.speech_engine(voice_id).problem() is None or registry.voice_spec(voice_id).fallback):
-            _key, job, _ahead = self._job(registry, voice_id, words, target, model_id)
+            _key, job, _ahead = self._job(registry, voice_id, words, target, model_id, said)
             if job is not None:
                 job.add_done_callback(lambda f: f.exception() and log.warning("speaking ahead failed: %s",
                                                                               f.exception()))
@@ -287,9 +298,19 @@ class Speaker:
             if not note.is_file():
                 raise KeyError(key)
             meta = json.loads(note.read_text())
-            return self.speak(registry, meta["voice"], meta["words"], meta.get("target"), meta.get("model"))
+            return self.speak(registry, meta["voice"], meta["words"], meta.get("target"), meta.get("model"),
+                              meta.get("said"))
         return Speech(wav=wav, voice_id=voice_id, seconds=wav_seconds(wav), cached=cached,
                       latency_ms=int((time.perf_counter() - started) * 1000))
+
+    def _said(self, said: Optional[str]) -> Optional[str]:
+        """Words already in the reply's language, ready to say (None when there are none)."""
+        if not said:
+            return None
+        try:
+            return self._words(said)
+        except SpeechError:
+            return None
 
     def _voice_of(self, key: str) -> str:
         note = self._file(key).with_suffix(".json")
