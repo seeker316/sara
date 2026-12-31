@@ -108,15 +108,15 @@ def _norm(text: str) -> str:
 
 def _history(session: Session, person_id: Optional[int], skip: Optional[int], count: int,
              hide: frozenset = frozenset()) -> str:
-    """Their last exchanges with her. Her replies riffing on a topic she is to leave alone now
-    (`hide`, from _facts) are left out, unless they raised it: else she keeps the running joke."""
+    """Their last exchanges with her. Exchanges about a topic she is to leave alone now (`hide`,
+    from _facts) are left out, whoever raised it then: else she keeps the running joke going."""
     query = select(VoiceCommand).where(VoiceCommand.person_id == person_id if person_id is not None
                                        else col(VoiceCommand.person_id).is_(None))
     if skip is not None:
         query = query.where(VoiceCommand.id != skip)
     rows = list(session.exec(query.order_by(col(VoiceCommand.id).desc()).limit(count)).all())
     lines = [f'They: "{r.text}" / You: "{r.reply}"' for r in reversed(rows)
-             if r.reply and not (hide and _topics(r.reply) & hide and not _topics(r.text) & hide)]
+             if r.reply and not (hide and _topics(f"{r.text} {r.reply}") & hide)]
     return "\n".join(lines) or "(nothing yet)"
 
 
