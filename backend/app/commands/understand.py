@@ -59,6 +59,8 @@ class ActionKind(str, Enum):
     weather = "weather"
     look_up = "look_up"
     cant_do = "cant_do"
+    play_music = "play_music"
+    control_music = "control_music"
     remind = "remind"
     ask_reminders = "ask_reminders"
     forget_reminder = "forget_reminder"
@@ -256,11 +258,12 @@ def build_command_prompt(text: str, english: Optional[str], household: dict[str,
                          today: Optional[date | datetime] = None, waiting: Optional[str] = None,
                          speaker: Optional[str] = None, earlier: Optional[tuple[str, str]] = None,
                          switchable: str = "(none)", asked: Optional[str] = None,
-                         recent: Optional[str] = None) -> str:
+                         recent: Optional[str] = None, music: bool = False) -> str:
     """`waiting`: the question SARA asked and is waiting on ("Add 2 L of Milk? Say yes or no.").
     `earlier`: a request that SARA had to ask back about, and its question ("bought soap",
     "Whose Dove Soap is it?"), so "Raj's" can finish it. `asked`: a product SARA just asked
-    "How did you like it?" about. `recent`: the last few exchanges, for follow-ups ("aur kal?")."""
+    "How did you like it?" about. `recent`: the last few exchanges, for follow-ups ("aur kal?").
+    `music`: the device that asked can play music, so the actions for that are offered too."""
     english_line = f'\nIn English: "{english}"' if english and english != text else ""
     waiting_line = (f'\nSARA just asked: "{waiting}" If what was said answers that, use confirm (yes) or '
                     "cancel (no); if it is a new request instead, ignore the question.\n" if waiting else "")
@@ -276,16 +279,18 @@ def build_command_prompt(text: str, english: Optional[str], household: dict[str,
         today=_today(today), text=text, english=english_line,
         waiting=waiting_line, recent=f"\nJust before (oldest first):\n{recent}\n" if recent else "",
         categories=", ".join(CATEGORIES), speaker=speaker or "not known", switchable=switchable,
+        music=prompt_template("command_music.md") if music else "", no_music="" if music else ", music, volume",
         schema=PROMPT_SCHEMA, **household)
 
 
 def understand(provider: Provider, session: Session, text: str, english: Optional[str] = None,
                waiting: Optional[str] = None, speaker: Optional[str] = None,
                earlier: Optional[tuple[str, str]] = None, switchable: str = "(none)",
-               asked: Optional[str] = None, recent: Optional[str] = None) -> tuple[Understood, ModelCall]:
+               asked: Optional[str] = None, recent: Optional[str] = None,
+               music: bool = False) -> tuple[Understood, ModelCall]:
     """The actions a command asks for, and its language (text only, no audio). `switchable`: the
     voices and models that can be chosen, as text for the prompt."""
     prompt = build_command_prompt(text, english, describe_household(session), waiting=waiting, speaker=speaker,
-                                  earlier=earlier, switchable=switchable, asked=asked, recent=recent)
+                                  earlier=earlier, switchable=switchable, asked=asked, recent=recent, music=music)
     result, call = run_structured(provider, [], prompt, ACTIONS_SCHEMA, Understood)
     return result, call
