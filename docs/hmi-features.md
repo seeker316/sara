@@ -32,6 +32,7 @@ Status: ✅ done, ◐ partly, ✗ not yet.
    left open after reminders, and turn the music down while SARA speaks (section 10).
 10. **Knowing voices:** show `speaker`, the name buttons for "Prateek or Raj?", and the "Learn my
    voice" card (section 11).
+11. **Playing music:** send `X-Sara-Music: 1` and act on the `music` field (section 12).
 
 ## 1. Voice
 
@@ -234,6 +235,19 @@ New in the backend. The voice is compared on the Jetson only; nothing is sent an
 | "Learn my voice" on each person's card | `GET /people/{id}/voice` gives `enabled` (false: no speaker model on the box, hide the card), `prints`, `enough` and 5 `sentences`. Show one sentence at a time with a record button; send each recording as the body of `POST /people/{id}/voice` (WAV). The answer has the new `prints` / `enough`, `kept` (false: too short or quiet, "try again") and `sounds_like` (it sounded like someone else: "That sounded like Raj. Is Prateek reading?"). At `enough`, show "SARA knows your voice". It's optional: she also learns from the getting-to-know chats and from commands she's sure about. | ✗ new |
 
 **No "forget my voice" button yet.** That waits for authentication, like rename and delete.
+
+## 12. Playing music (the screen has the player)
+
+New in the backend. SARA only works out what was asked for; the screen finds and plays it.
+
+| What | How | Status |
+|---|---|---|
+| Say the screen can play music | Send the header `X-Sara-Music: 1` with `POST /voice` and `POST /voice/text` once the player works. Without it, SARA says she can't play music. | ✗ new |
+| Act on `music` | The answer has `music`, or null when no music was asked for. Act on it after her reply has been spoken. `do` is: `play` (search for `name`, using `artist` and `kind` (song, artist, album or playlist) when given; `mine: true` means the speaker's own playlist, such as "my gym playlist", and `speaker` says who that is); `resume` (also "play some music" with nothing named); `pause`, `next`, `previous`, `louder`, `quieter`; or `volume` with `level` from 0 to 100. | ✗ new |
+| Nothing found | Her reply ("Okay, Kesariya.") doesn't promise the music was found. If the search finds nothing, the screen says so. | ✗ new |
+
+By voice: "Kesariya by Arijit Singh bajao", "play my gym playlist", "agla gaana", "gaana band
+karo", "volume 40".
 
 ## Coming later (nothing to build yet)
 
