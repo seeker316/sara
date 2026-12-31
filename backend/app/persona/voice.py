@@ -106,13 +106,17 @@ def _norm(text: str) -> str:
     return " ".join(text.lower().split())
 
 
-def _history(session: Session, person_id: Optional[int], skip: Optional[int], count: int) -> str:
+def _history(session: Session, person_id: Optional[int], skip: Optional[int], count: int,
+             hide: frozenset = frozenset()) -> str:
+    """Their last exchanges with her. Her replies riffing on a topic she is to leave alone now
+    (`hide`, from _facts) are left out, unless they raised it: else she keeps the running joke."""
     query = select(VoiceCommand).where(VoiceCommand.person_id == person_id if person_id is not None
                                        else col(VoiceCommand.person_id).is_(None))
     if skip is not None:
         query = query.where(VoiceCommand.id != skip)
     rows = list(session.exec(query.order_by(col(VoiceCommand.id).desc()).limit(count)).all())
-    lines = [f'They: "{r.text}" / You: "{r.reply}"' for r in reversed(rows) if r.reply]
+    lines = [f'They: "{r.text}" / You: "{r.reply}"' for r in reversed(rows)
+             if r.reply and not (hide and _topics(r.reply) & hide and not _topics(r.text) & hide)]
     return "\n".join(lines) or "(nothing yet)"
 
 
@@ -121,23 +125,23 @@ def _topics(text: str) -> set[str]:
 
 
 def _facts(session: Session, person_id: Optional[int], said: str = "", talk: Optional[str] = None,
-           rng=None) -> str:
+           rng=None) -> tuple[str, frozenset]:
     """What she may bring up about them now. All of it when they ask about themselves, or what
     touches the topic they raised; otherwise, now and then (FACT_CHANCE), one thing she hasn't
     named in her last replies to them, and most of the time nothing, with what she has talked
     about lately named, to be left alone (no poker in every reply). Shown the facts as
     "background", the model still brought them up."""
     if person_id is None:
-        return "nothing"
+        return "nothing", frozenset()
     rows = session.exec(select(PersonFact).where(PersonFact.person_id == person_id)
                         .order_by(col(PersonFact.id).desc()).limit(6)).all()
     if not rows:
-        return "nothing yet"
+        return "nothing yet", frozenset()
     if _ABOUT_ME.search(said or ""):
-        return "; ".join(r.fact for r in rows) + " (they asked about themselves: answer from this)"
+        return "; ".join(r.fact for r in rows) + " (they asked about themselves: answer from this)", frozenset()
     asked = [r.fact for r in rows if _topics(r.fact) & _topics(said)]
     if asked:
-        return "; ".join(asked) + " (they brought this up: use it if it helps)"
+        return "; ".join(asked) + " (they brought this up: use it if it helps)", frozenset()
     replies = session.exec(select(VoiceCommand.reply).where(VoiceCommand.person_id == person_id)
                            .order_by(col(VoiceCommand.id).desc()).limit(RECENT_REPLIES)).all()
     used = _topics(" ".join(r or "" for r in replies))
@@ -145,13 +149,14 @@ def _facts(session: Session, person_id: Optional[int], said: str = "", talk: Opt
     fresh = [r.fact for r in rows if r.fact not in stale]
     chance = TALK_FACT_CHANCE if talk in ("chat", "greeting") else FACT_CHANCE
     rng = rng or random
+    hide = frozenset().union(*(_topics(f) for f in stale)) if stale else frozenset()
     if fresh and rng.random() < chance:
-        return f"{rng.choice(fresh)} (you may bring this up once, only if it fits naturally)"
+        return f"{rng.choice(fresh)} (you may bring this up once, only if it fits naturally)", hide
     note = "nothing to bring up this time"
     if stale:
-        note += (f". You've talked about this lately, so leave it alone unless they bring it up: "
-                 f"{'; '.join(stale)}")
-    return note
+        note += (f". You've talked about this lately, so leave it and anything to do with it alone (no jokes "
+                 f"about it either) unless they bring it up: {'; '.join(stale)}")
+    return note, hide
 
 
 # Told once, when someone who deleted their profile turns out to be back (app.people.reconnect).
@@ -231,6 +236,7 @@ def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tupl
         rules.append("It asks a question: yours must still ask it, ending with a question mark, and say "
                      "they can answer yes or no if the plain one does.")
     away = bonds.away_days(bond)
+    facts_line, hide = _facts(session, person.id if person else None, said, talk, rng)
     values = {
         "flirt": "play along, in your own way" if plays_along else "dodge it playfully (a joke, a tease, a change of subject)",
         "mood": bonds.mood_words(*mood),
@@ -239,11 +245,11 @@ def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tupl
         "bond": bonds.describe(bond),
         "stance": bond.stance or "not decided yet",
         "style": bond.style or "not known yet",
-        "facts": _facts(session, person.id if person else None, said, talk, rng),
+        "facts": facts_line,
         "away": (BACK if bond.returned_at else f"\nThey haven't talked to you for {away} days." if away else ""),
         "history": _history(session, person.id if person else None, command_id,
                             max(get_settings().personality_history, TALK_HISTORY) if talk
-                            else get_settings().personality_history),
+                            else get_settings().personality_history, hide),
         "said": said,
         "tone": f" (their voice sounded {tone})" if tone and tone != "unclear" else "",
         "plain": plain,
@@ -257,7 +263,8 @@ def build_prompt(session: Session, *, person: Optional[Person], bond, mood: tupl
         "spoken": (f"your reply in {spoken_in}, as it should be said aloud (the same meaning, natural "
                    f"{spoken_in}, in its usual script)." if spoken_in else "null."),
         "stance_rule": ("in a sentence or two, how you want to be with this person from now on, from "
-                        "everything so far (at most 300 characters)." if bonds.wants_stance(bond) else "null."),
+                        "everything so far: your tone with them (how warm, teasing or sharp), never topics, "
+                        "hobbies or jokes to keep bringing up (at most 300 characters)." if bonds.wants_stance(bond) else "null."),
         "schema": json.dumps(SCHEMA, separators=(",", ":")),
     }
     prompt = prompt_template("persona.md")

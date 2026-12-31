@@ -336,8 +336,11 @@ def test_she_brings_up_what_she_knows_only_now_and_then(client, ai, monkeypatch)
     assert "What you know about them: works as a nurse (you may" in ai.persona_prompts[-1]
     monkeypatch.setattr(voice, "FACT_CHANCE", 0)
     say(client, ai, "list?", person="Raj")
-    assert ("nothing to bring up this time. You've talked about this lately, so leave it alone unless they "
-            "bring it up: likes playing poker") in ai.persona_prompts[-1]
+    prompt = ai.persona_prompts[-1]
+    assert ("nothing to bring up this time. You've talked about this lately, so leave it and anything to do "
+            "with it alone (no jokes about it either) unless they bring it up: likes playing poker") in prompt
+    # her poker joke is left out of the earlier talk she sees; the others stay
+    assert "Poker night instead?" not in prompt and 'You: "Still empty."' in prompt
     # and the same thing in other words isn't kept twice
     ai.persona = persona_answer("Still empty.", remember="plays poker on Fridays")
     say(client, ai, "list?", person="Raj")
