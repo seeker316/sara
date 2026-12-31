@@ -23,7 +23,7 @@ from app.api.schemas import (BondRead, ChatAnswer, ChatTurnRead, FactCreate, Fac
 from app.api.speech import speech_url
 from app.commands.act import FACT_TOPICS, PENDING
 from app.config import get_settings
-from app.db.models import (CategoryStyle, DietRule, Person, PersonFact, Preference, ProfileChat, QualityWant, Reminder,
+from app.db.models import (CategoryStyle, DietRule, MealPlan, Person, PersonFact, Preference, ProfileChat, QualityWant, Reminder,
                            Routine, ShoppingItem, StockLot, TasteQuestion, TasteSignal, VoiceCommand, Voiceprint,
                            VoiceSample)
 from app.db.session import get_session
@@ -132,7 +132,8 @@ def delete_person(person_id: int, give_to: Optional[int] = Query(None, descripti
             session.add(question)
     session.flush()
     reminders = session.exec(select(Reminder).where(Reminder.person_id == person.id)).all()
-    for row in [*routines, *tastes, *preferences, *reminders]:
+    meals = session.exec(select(MealPlan).where(MealPlan.person_id == person.id)).all()  # just theirs
+    for row in [*routines, *tastes, *preferences, *reminders, *meals]:
         session.delete(row)
     facts = session.exec(select(func.count()).select_from(PersonFact).where(PersonFact.person_id == person.id)).one()
     samples = session.exec(select(func.count()).select_from(VoiceSample).where(

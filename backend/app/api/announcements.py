@@ -68,7 +68,7 @@ def _reminder(session: Session, registry: ModelRegistry, reminder: Reminder) -> 
 def _summary(session: Session, registry: ModelRegistry, person: Person, on: date) -> Announcement:
     words = summary.cached(person, on)
     if words is None:
-        lines = summary.facts(session, person)
+        lines = summary.facts(session, person, registry=registry)
         details = "\n".join(lines)
         text = persona.speak_up(session, registry, summary.plain(person, lines), person, "summary", details)
         words = summary.keep(session, person, on, text, details)
@@ -80,7 +80,7 @@ def _summary(session: Session, registry: ModelRegistry, person: Person, on: date
 def _household(session: Session, registry: ModelRegistry, on: date) -> Announcement:
     words = summary.household_words(session)
     if words.get("on") != on.isoformat():
-        lines = summary.facts(session, None)
+        lines = summary.facts(session, None, registry=registry)
         details = "\n".join(lines)
         text = persona.speak_up(session, registry, summary.plain(None, lines), None, "household", details)
         words = summary.keep_household(session, on, text, details)

@@ -19,6 +19,9 @@ from app.predict.service import OUT, days_text, forecast, needs_attention
 ROUTINE_TOPICS = ("work", "routine", "health")
 HOME_LOW = 3  # the household's things running low, most urgent first
 UNTIL_HOUR = 12  # a morning summary not said by noon is skipped (they can still ask "what's my day?")
+MEAL_TIP = "meal_tip"  # Setting: today's dinner idea for food about to expire, made once a day
+TIP_DAYS = 2  # food expiring within this many days gets a dinner idea
+TIP_SECONDS = 15  # the summary doesn't wait longer than this for one
 
 
 def _weather(session: Session) -> Optional[str]:
@@ -41,9 +44,11 @@ def _names(items: list[str]) -> str:
     return ", ".join(items[:-1]) + " and " + items[-1] if len(items) > 1 else items[0]
 
 
-def facts(session: Session, person: Optional[Person], at: Optional[datetime] = None) -> list[str]:
+def facts(session: Session, person: Optional[Person], at: Optional[datetime] = None,
+          registry=None) -> list[str]:
     """Their day as plain lines; for nobody in particular, the household's (nothing personal:
-    only reminders for everyone, and shared things)."""
+    only reminders for everyone, and shared things). `registry`: the models, for a dinner idea
+    when food is about to expire (made once a day; left out when it can't be had in time)."""
     at = at or reminders.now()
     lines = []
     sky = _weather(session)
@@ -82,9 +87,57 @@ def facts(session: Session, person: Optional[Person], at: Optional[datetime] = N
         soon.append(f"{display_name(product)} ({when})")
     if soon:
         lines.append(f"Expiring: {_names(soon)}.")
+    lines += _meals(session, person, at, registry)
     if len(lines) <= 1:
         lines.append("Nothing else planned today.")
     return lines
+
+
+def _meals(session: Session, person: Optional[Person], at: datetime, registry) -> list[str]:
+    """Today's planned meals and whether everything's there; with nothing planned, a dinner idea
+    for what's about to expire."""
+    from app import meals
+    from app.meals import plan
+    planned = plan.rows(session, at.date(), 1, person.id if person else None)
+    if planned:
+        parts = []
+        for row in planned:
+            checked = plan.checked(session, row)
+            buy = [meals._lower(n.name) for n in checked.to_buy()] if checked else []
+            parts.append(f"{row.meal}: {row.dish}" + (f" (you'll need {_names(buy)})" if buy else
+                                                      " (everything's there)" if checked else ""))
+        return [f"Meals today: {'; '.join(parts)}."]
+    tip = _meal_tip(session, at, registry)
+    return [tip] if tip else []
+
+
+def _meal_tip(session: Session, at: datetime, registry) -> Optional[str]:
+    from app import meals
+    from app.prefs.traits import NON_FOOD
+    row = session.get(Setting, MEAL_TIP)
+    try:
+        kept = json.loads(row.value) if row is not None else {}
+    except ValueError:
+        kept = {}
+    if isinstance(kept, dict) and kept.get("on") == at.date().isoformat():
+        return kept.get("text") or None
+    soon = list(dict.fromkeys(
+        display_name(product) for lot, product in expiring_lots(session, TIP_DAYS, today=at.date())
+        if lot.owner_id is None and lot.expires_on >= at.date() and (product.category or "").lower() not in NON_FOOD))
+    if not soon or registry is None:
+        return None
+    names = _names([n.lower() for n in soon[:3]])
+    try:
+        found = meals.ideas(session, registry, meals.eaters(session, None), "dinner",
+                            wish=f"something that uses the {names} before it goes off", count=1, timeout=TIP_SECONDS)
+        text = f"Dinner idea: {found[0].name}, to use up the {names}." if found else ""
+    except meals.Unavailable:
+        text = ""
+    row = session.get(Setting, MEAL_TIP) or Setting(key=MEAL_TIP, value="")
+    row.value, row.updated_at = json.dumps({"on": at.date().isoformat(), "text": text}), utcnow()
+    session.add(row)
+    session.commit()
+    return text or None
 
 
 def for_someone(session: Session, reminder, person: Optional[Person]) -> str:

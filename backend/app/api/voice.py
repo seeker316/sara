@@ -221,7 +221,7 @@ def act_on(session: Session, registry: ModelRegistry, text: str, english: Option
         person = session.get(Person, outcome.chat_person_id) or person
     elif person is None:
         outcome = asking.ask(session, outcome, unsure)
-    outcome = good_morning(session, outcome, person)
+    outcome = good_morning(session, outcome, person, registry)
     return tell_missed(session, her_way(session, registry, outcome, text, person, tone), person), latency
 
 
@@ -272,7 +272,7 @@ def run_as(session: Session, registry: ModelRegistry, row: VoiceCommand, person:
                         source=source, speaker_id=person.id, registry=registry, language=row.language, shops=shops)
     outcome.language = row.language or outcome.language
     outcome = profile_chat.follow_up(session, outcome)
-    outcome = good_morning(session, outcome, person)
+    outcome = good_morning(session, outcome, person, registry)
     return tell_missed(session, her_way(session, registry, outcome, row.text, person, tone), person)
 
 
@@ -312,7 +312,8 @@ def _speaker_info(person: Optional[Person], how: Optional[str], voice: Optional[
                        sure=round(max(0.0, min(1.0, sure)), 2) if sure is not None else None)
 
 
-def good_morning(session: Session, outcome: Optional[Outcome], person: Optional[Person]) -> Optional[Outcome]:
+def good_morning(session: Session, outcome: Optional[Outcome], person: Optional[Person],
+                 registry=None) -> Optional[Outcome]:
     """Their first talk of the morning (after their morning_at, before noon, once a day) brings
     their summary: a greeting is answered with it, "what's my day?" is it; after anything else
     it waits in GET /announcements, to be played right after the reply."""
@@ -322,7 +323,7 @@ def good_morning(session: Session, outcome: Optional[Outcome], person: Optional[
         return outcome
     today = reminders.now().date()
     if outcome.talk == "greeting":
-        lines = summary.facts(session, person)
+        lines = summary.facts(session, person, registry=registry)
         outcome.facts = outcome.details = "\n".join(lines)
         outcome.reply = outcome.command.reply = summary.plain(person, lines)
         outcome.talk = "morning"
@@ -367,7 +368,8 @@ def _person_of(session: Session, command: VoiceCommand) -> Optional[Person]:
 
 
 _JUST_TALK = {ActionKind.talk, ActionKind.weather, ActionKind.look_up, ActionKind.cant_do, ActionKind.my_day,
-              ActionKind.ask_reminders, ActionKind.snooze, ActionKind.play_music, ActionKind.control_music}
+              ActionKind.ask_reminders, ActionKind.snooze, ActionKind.play_music, ActionKind.control_music,
+              ActionKind.meal_ideas, ActionKind.recipe, ActionKind.ask_meal_plan}
 
 
 def _act_on(session: Session, registry: ModelRegistry, text: str, english: Optional[str], source: str,

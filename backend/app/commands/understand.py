@@ -68,10 +68,21 @@ class ActionKind(str, Enum):
     set_morning = "set_morning"
     snooze = "snooze"
     change_reminder = "change_reminder"
+    meal_ideas = "meal_ideas"
+    meal_check = "meal_check"
+    recipe = "recipe"
+    cooked = "cooked"
+    plan_meals = "plan_meals"
+    ask_meal_plan = "ask_meal_plan"
+    change_meal = "change_meal"
+    meal_done = "meal_done"  # SARA's own: a planned meal was cooked (after "we made rajma"); never the model's
     undo = "undo"
     confirm = "confirm"
     cancel = "cancel"
     unclear = "unclear"
+
+
+OWN_KINDS = {ActionKind.meal_done}  # made by SARA herself, never offered to the model
 
 
 class Action(BaseModel):
@@ -150,7 +161,7 @@ ACTIONS_SCHEMA: dict = {
     "properties": {"actions": {"type": "array", "items": {
         "type": "object",
         "properties": {
-            "kind": {"type": "string", "enum": [k.value for k in ActionKind]},
+            "kind": {"type": "string", "enum": [k.value for k in ActionKind if k not in OWN_KINDS]},
             "product_id": _nullable("integer"),
             "name": _nullable("string"),
             "brand": _nullable("string"),
@@ -184,16 +195,19 @@ ACTIONS_SCHEMA: dict = {
 }
 
 
-def _without_required(schema):
-    """The schema as shown in the prompt. The model gets the full one too, so what the text says
-    already is left out: the required fields (every field, rule 10) and the action kinds (listed)."""
-    if isinstance(schema, dict):
-        return {k: _without_required(v) for k, v in schema.items()
-                if k not in ("required", "additionalProperties", "enum")}
-    return schema
+def _brief(schema) -> str:
+    """The schema as shown in the prompt, short: {"actions":[{"kind":string,"product_id":integer|null,...}],...}.
+    The model gets the full one too, so what the text says already is left out: the required fields
+    (every field, rule 10) and the action kinds (listed)."""
+    kind = schema.get("type")
+    if kind == "object":
+        return "{" + ",".join(f'"{k}":{_brief(v)}' for k, v in schema["properties"].items()) + "}"
+    if kind == "array":
+        return f"[{_brief(schema['items'])}]"
+    return "|".join(kind) if isinstance(kind, list) else str(kind)
 
 
-PROMPT_SCHEMA = json.dumps(_without_required(ACTIONS_SCHEMA), separators=(",", ":"))
+PROMPT_SCHEMA = _brief(ACTIONS_SCHEMA)
 
 
 def display_name(product: Product) -> str:

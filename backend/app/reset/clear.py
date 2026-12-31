@@ -27,7 +27,7 @@ log = logging.getLogger("sara.reset")
 
 CLEARED = ("person", "formerperson", "personfact", "voicesample", "voiceprint", "bond", "profilechat", "preference", "dietrule",
            "qualitywant", "categorystyle", "tastesignal", "tastequestion", "shopchoice", "routine", "stocklot",
-           "stockevent", "shoppingitem", "reminder", "setting")
+           "stockevent", "shoppingitem", "reminder", "mealplan", "recipe", "setting")
 BARRIER = "reset_after_command"  # Setting: undo never reaches commands from before the last reset
 
 

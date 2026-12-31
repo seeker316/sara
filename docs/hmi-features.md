@@ -33,6 +33,8 @@ Status: ✅ done, ◐ partly, ✗ not yet.
 10. **Knowing voices:** show `speaker`, the name buttons for "Prateek or Raj?", and the "Learn my
    voice" card (section 11).
 11. **Playing music:** send `X-Sara-Music: 1` and act on the `music` field (section 12).
+12. **Cooking:** the "What can I cook?" button, dish cards, the recipe view, "We made this" and the
+   week's meal plan (section 13).
 
 ## 1. Voice
 
@@ -249,8 +251,26 @@ New in the backend. SARA only works out what was asked for; the screen finds and
 By voice: "Kesariya by Arijit Singh bajao", "play my gym playlist", "agla gaana", "gaana band
 karo", "volume 40".
 
+## 13. Cooking from what's at home
+
+New in the backend. By voice it all works already ("what can I make for dinner?", "I want to make
+paneer butter masala", "how do I make it?", "we made rajma", "plan this week's dinners", "what's
+for dinner tonight?", "skip Friday"). On the screen:
+
+| What | How | Status |
+|---|---|---|
+| "What can I cook?" button | `GET /meals/ideas?meal=dinner` (`meal` empty: the next one by the time; `servings`, `person` for "just me", `wish` such as "something quick"). Up to 3 `dishes`, best first. It takes a few seconds (a model call): show a spinner. A 503 means the model can't be reached: show its `detail`. | ✗ new |
+| A dish card | Each dish has `name`, `minutes`, `why`, `can` (`yes`: everything's there; `make_do`: it can be made, not quite the same; `no`: something it can't do without is missing), `have`, `short` (`name`, `have`, `need`), `missing` (`name`, `amount`, `must`, `instead`, `note`) and `line`, a ready summary. Mark `must` ones clearly; show `instead` as "use Amul Milk instead". Buttons: "Recipe", "We made this", and "Add missing to the list" (each with `POST /shopping`). | ✗ new |
+| Checking a dish they name | A text box: `POST /meals/check {"dish": "paneer butter masala", "servings": 2}` gives one dish card. | ✗ new |
+| The recipe | `GET /meals/recipe?dish=...&servings=2`: `ingredients`, `steps` and `text` (ready to show: what's at home is marked). By voice, the steps come in `details`. | ✗ new |
+| "We made this" | `POST /meals/cooked {"dish": ..., "servings": ...}` first shows `uses` (what comes out of the stock) and `reply`; "Yes" sends it again with `"confirm": true`. Its `command_id` works with the Undo button. | ✗ new |
+| The week's meals | `GET /meals/plan?from=YYYY-MM-DD&days=7`: one row per day and meal (`dish`, `status` planned / cooked / skipped, and `check`, the dish card against today's stock). "Plan the week": `POST /meals/plan {"days": 7, "meals": ["dinner"]}` (a few seconds) gives the plan and `to_buy`; "Add to the list" is `POST /meals/plan/shopping {"days": 7}`. Change a meal: `PATCH /meals/plan/{id} {"dish": "rajma"}` or `{"status": "skipped"}`; `DELETE` removes it. | ✗ new |
+
+Nothing to do for the morning summary: today's planned meals, or a dinner idea for food about to
+expire, are in it already.
+
 ## Coming later (nothing to build yet)
 
-- **Routine and meal planning.** Reminders and the morning summary are done (section 10); meal
-  suggestions come later and will need new screens: a day view and meal options.
+- **Routine planning beyond meals.** Reminders, the morning summary and meals are done (sections
+  10 and 13).
 - **Ordering from the apps.** This stays off until the system is secured.

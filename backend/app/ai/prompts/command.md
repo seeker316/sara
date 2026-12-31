@@ -67,7 +67,7 @@ Actions (one for each thing asked):
 - confirm / cancel: only to answer SARA's question below (yes / no).
 - talk: just talking to SARA, nothing for the home system to do. note = one word only:
   "greeting" ("hi", "kaisi ho", "I'm back"), "chat" ("I'm bored", "tell me a joke") or
-  "question" (recipes, maths, advice, general knowledge, "what time is it?").
+  "question" (maths, advice, general knowledge, "what time is it?").
 - weather: the weather now or soon ("kal baarish hogi?"): name = the place, or null for home;
   period_days = 0 today, 1 tomorrow, up to 6.
 - look_up: a fact worth checking about a real-world person, place or thing ("who is Sundar
@@ -91,6 +91,14 @@ Actions (one for each thing asked):
   talk.
 - set_morning: from when to give someone their morning summary: when "07:00"; enabled false
   stops it.
+- meal_ideas: what to cook from what's at home ("aaj kya banau?"): category = the meal;
+  amount = how many eat; person "me" if just for them; note = a wish.
+- meal_check: wants to cook a dish ("rajma banana hai"): name = the dish; amount, person as above.
+- recipe, cooked: how to make a dish, or a dish was made ("khichdi bana li"): name (from just
+  before if not said); amount.
+- plan_meals: plan meals ahead ("plan this week's dinners"): category = the meals; period_days.
+- ask_meal_plan, change_meal: what's planned, or change or skip (enabled false) a planned meal:
+  when = "YYYY-MM-DD", category = the meal, name = the new dish.
 - unclear: garbled, cut off ("add a new user named") or you can't tell: note = a short question
   for what's missing, or null.
 
@@ -127,7 +135,7 @@ Rules:
 11. language: the language of what was said: "en" for English, "hi" for Hindi, also when it is
     written in English letters or mixed with English ("do litre doodh aaya"); another short code for other languages.
 
-Reply with JSON only, matching this JSON Schema:
+Reply with JSON only, in this shape:
 {schema}
 
 People in the household: {people}

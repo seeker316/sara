@@ -130,6 +130,9 @@ TALK = {
                "still ask what's missing.",
     "look_up": "(they asked about something real; what you found: \"{facts}\") Answer from this only, in your "
                "own words. Don't add facts that aren't in it.",
+    "meal": "(about cooking, from the home system: \"{plain}\"; for the screen: \"{facts}\") Say it your way, "
+            "like a friend who cooks: from this only, the main point first, no list. Never say something is at "
+            "home, or missing, unless it says so; keep the dish names.",
     "summary": "(their day, from the home system: \"{facts}\") Tell them their day from this only, like a "
                "friend would: what matters today first, skip what doesn't, no list. Don't add facts that "
                "aren't in it.",

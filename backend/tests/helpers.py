@@ -120,6 +120,8 @@ class ScriptedProvider(Provider):
         self.chat_prompts = []
         self.persona = persona_answer()  # SARA's way of saying the reply, or a list (one per reply)
         self.persona_prompts = []
+        self.meal = {"dishes": []}  # the cook's answer (app.meals), a list of them (one per call), or an error
+        self.meal_prompts = []
         self.prompts = []
         self.images = []
         self.media = []
@@ -140,6 +142,12 @@ class ScriptedProvider(Provider):
             asked = [line[2:].strip() for line in prompt.splitlines() if line.startswith("- ")]
             answer = {"traits": [{"trait": t, "value": self.traits.get(t, "unknown")} for t in asked]}
             return RawResponse(json.dumps(answer), Usage(300, 40), "STOP")
+        if "cook of SARA" in prompt:  # dishes from the stock (app.meals): kept apart
+            self.meal_prompts.append(prompt)
+            answer = self.meal.pop(0) if isinstance(self.meal, list) else self.meal
+            if isinstance(answer, Exception):
+                raise answer
+            return RawResponse(answer if isinstance(answer, str) else json.dumps(answer), Usage(1200, 300), "STOP")
         if "getting-to-know chat of SARA" in prompt:  # an answer in the chat with someone new: kept apart
             self.chat_prompts.append(prompt)
             answer = self.chat.pop(0) if isinstance(self.chat, list) else self.chat
@@ -171,6 +179,19 @@ def chat_answer(reaction="Nice!", next_question="What's your favourite food?", *
               "next_question": next_question, "language": "en"}
     answer.update(fields)
     return answer
+
+
+def dish(name, *ingredients, minutes=30, steps=(), day=None, meal=None, why=None):
+    """One dish as the cook model gives it; each ingredient (name, product_id, amount, unit, must,
+    instead, note), the last ones optional."""
+    parts = []
+    for item in ingredients:
+        item = list(item) + [None] * (7 - len(item))
+        name_, product_id, amount, unit, must, instead, note = item
+        parts.append({"name": name_, "product_id": product_id, "amount": amount, "unit": unit,
+                      "must": True if must is None else must, "instead": instead, "note": note})
+    return {"name": name, "day": day, "meal": meal, "minutes": minutes, "why": why, "ingredients": parts,
+            "steps": list(steps)}
 
 
 def act(kind, name=None, **fields):

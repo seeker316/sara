@@ -33,7 +33,7 @@ from app import people as people_names
 from app.ai.schema import CATEGORIES
 from app.commands.understand import Action, ActionKind, display_name
 from app.config import get_settings
-from app.db.models import (BaseUnit, Bond, CategoryStyle, DietRule, Person, PersonFact, Preference, Product,
+from app.db.models import (BaseUnit, Bond, CategoryStyle, DietRule, MealPlan, Person, PersonFact, Preference, Product,
                            ProfileChat, QualityWant, Reminder, Routine, ShoppingItem, StockEvent, StockEventKind, StockLot,
                            TasteQuestion, VoiceCommand, VoiceSample, as_utc, utcnow)
 from app.ingest.catalog import find_product
@@ -79,6 +79,9 @@ class Done:
     details: Optional[str] = None  # a fuller answer for the screen (the morning summary's lines)
     needs_speaker: Optional[Action] = None  # NeedSpeaker: the action to do once it's known who spoke
     music: Optional[dict] = None  # what the HMI should play or press (it has the player): see _play_music
+    # more actions to run after the others (a dish's missing things to put on the list): asked about
+    # and saved like any change, so a yes runs exactly these
+    then: list = field(default_factory=list)
 
 
 @dataclass
@@ -109,6 +112,7 @@ class Changes:
     reminders_created: list[int] = field(default_factory=list)
     reminders_before: dict[str, dict] = field(default_factory=dict)  # cancelled or done: status, due_at
     people_before: dict[str, dict] = field(default_factory=dict)  # morning_at changed
+    meals_before: dict[str, dict] = field(default_factory=dict)  # planned meals marked cooked: their status
     speaker_id: Optional[int] = None  # who is speaking, if known (not saved with the changes)
     chat_id: Optional[int] = None  # the getting-to-know chat this answers, if any (not saved)
     registry: Any = None  # the models and voices, for switching them (not saved)
@@ -1697,7 +1701,7 @@ def _change_reminder(session: Session, action: Action, changes: Changes) -> Done
 def _my_day(session: Session, action: Action, changes: Changes) -> Done:
     from app.planner import summary
     person = _whom(session, action, changes, "")
-    lines = summary.facts(session, person)
+    lines = summary.facts(session, person, registry=changes.registry)
     details = "\n".join(lines)
     return Done(action.kind.value, summary.plain(person, lines), talk="summary", facts=details, details=details)
 
@@ -1743,6 +1747,214 @@ def _nothing_waiting(session: Session, action: Action, changes: Changes) -> Done
     return Done(action.kind.value, "There's nothing waiting for a yes or no.")
 
 
+# ---------- cooking (app.meals) ----------
+
+def _meal_eaters(session: Session, action: Action, changes: Changes):
+    """Who the food is for: one person when said ("for me"), else everyone at home."""
+    from app import meals
+    person = None
+    if action.person:
+        try:
+            person = _person(session, action.person, changes)
+        except NeedMore:  # "me" from a voice she doesn't know: cook for everyone
+            person = None
+    return meals.eaters(session, person, action.amount, changes.speaker_id)
+
+
+def _day_of(when: Optional[str]) -> Optional[date]:
+    try:
+        return date.fromisoformat((when or "")[:10])
+    except ValueError:
+        return None
+
+
+def _to_list(needs, dish_name: str, notes: Optional[list] = None) -> list[Action]:
+    from app import meals
+    actions = []
+    for i, need in enumerate(needs):
+        note = ", ".join(x for x in (meals.note_for_list(need, dish_name), notes[i] if notes else None) if x)
+        actions.append(Action(kind=ActionKind.list_add, product_id=need.product.id if need.product else None,
+                              name=need.ingredient.name, note=note or None))
+    return actions
+
+
+def _meal_talk(action: Action, message: str, details: Optional[str] = None) -> Done:
+    return Done(action.kind.value, message, talk="meal", facts=details or message, details=details)
+
+
+def _meal_ideas(session: Session, action: Action, changes: Changes) -> Done:
+    from app import meals
+    who = _meal_eaters(session, action, changes)
+    meal = meals.meal_of(action.category)
+    try:
+        found = meals.ideas(session, changes.registry, who, meal, action.note)
+    except meals.Unavailable as exc:
+        return _meal_talk(action, str(exc))
+    if not found:
+        return _meal_talk(action, "I couldn't find a dish that fits from what's at home.")
+    best, others = found[0], found[1:]
+    minutes = f" (about {best.dish.minutes} minutes)" if best.dish.minutes else ""
+    message = _join([f"For {meal} you could make {best.name}{minutes}.", meals.words(best),
+                     f"Or {_and([c.name for c in others])}." if others else ""])
+    return _meal_talk(action, message, "\n".join(meals.line(c) for c in found))
+
+
+def _meal_check(session: Session, action: Action, changes: Changes) -> Done:
+    from app import meals
+    if not action.name:
+        raise NeedMore("Which dish do you want to make?")
+    who = _meal_eaters(session, action, changes)
+    try:
+        found = meals.dish(session, changes.registry, action.name, who)
+    except meals.Unavailable as exc:
+        return _meal_talk(action, str(exc))
+    message, buy = meals.words(found), found.to_buy()
+    if not buy:
+        return _meal_talk(action, message, meals.line(found))
+    return Done(action.kind.value, message, details=meals.line(found), then=_to_list(buy, found.name))
+
+
+def _recipe(session: Session, action: Action, changes: Changes) -> Done:
+    from app import meals
+    if not action.name:
+        raise NeedMore('Which dish? Say, for example, "how do I make rajma?"')
+    who = _meal_eaters(session, action, changes)
+    try:
+        found = meals.dish(session, changes.registry, action.name, who, steps=True)
+    except meals.Unavailable as exc:
+        return _meal_talk(action, str(exc))
+    minutes = f", about {found.dish.minutes} minutes" if found.dish.minutes else ""
+    first = f"First, {found.dish.steps[0][0].lower()}{found.dish.steps[0][1:]}" if found.dish.steps else ""
+    message = _join([f"Here's {found.name} for {found.servings}{minutes}.", meals.words(found),
+                     first.rstrip(".") + "." if first else "", "The rest is on the screen."])
+    return _meal_talk(action, message, meals.recipe_text(found))
+
+
+def _cooked(session: Session, action: Action, changes: Changes) -> Done:
+    """"We made rajma": what it used comes out of the stock (asked about like any change)."""
+    from app import meals
+    from app.meals import plan
+    from app.planner.reminders import now
+    if not action.name:
+        raise NeedMore("What did you make?")
+    who = _meal_eaters(session, action, changes)
+    try:
+        found = meals.dish(session, changes.registry, action.name, who)
+    except meals.Unavailable as exc:
+        return _meal_talk(action, str(exc))
+    then = []
+    for need in found.have + found.short:
+        amount = min(need.need, need.left) if need.product is not None and need.need else 0
+        if amount > 0:
+            then.append(Action(kind=ActionKind.use, product_id=need.product.id, name=display_name(need.product),
+                               amount=round(amount, 1), unit=need.product.base_unit.value))
+    if not then:
+        return Done(action.kind.value, f"Nice! Nothing in the stock was used for {found.name}, so nothing "
+                                       "to take out.")
+    planned = plan.cooked_today(session, found.name, now().date(), who.person.id if who.person else None)
+    if planned is not None:
+        then.append(Action(kind=ActionKind.meal_done, product_id=planned.id))
+    return Done(action.kind.value, "", then=then)
+
+
+def _meal_done(session: Session, action: Action, changes: Changes) -> Done:
+    """A planned meal was cooked (the row's id is in product_id)."""
+    from app.meals import plan
+    row = session.get(MealPlan, action.product_id) if action.product_id is not None else None
+    if row is None or row.status == plan.COOKED:
+        return Done(action.kind.value, "")
+    changes.meals_before.setdefault(str(row.id), {"status": row.status})
+    plan.mark(session, row, plan.COOKED)
+    session.flush()
+    return Done(action.kind.value, "", True, expected=True)
+
+
+def _plan_meals(session: Session, action: Action, changes: Changes) -> Done:
+    """A few days of meals, saved straight away; what they need from the shop is asked about."""
+    from app import meals
+    from app.meals import plan
+    from app.planner.reminders import now
+    who = _meal_eaters(session, action, changes)
+    chosen = [m for m in meals.MEALS if m in (action.category or "").lower()] or ["dinner"]
+    at = now()
+    start = at.date() + timedelta(days=1 if at.hour >= 20 else 0)
+    try:
+        planned = plan.make(session, changes.registry, who, start, int(action.period_days or 7), chosen)
+    except meals.Unavailable as exc:
+        return _meal_talk(action, str(exc))
+    today = at.date()
+
+    def when(item) -> str:
+        return plan.day_words(item.row.day, today) + ("" if len(chosen) == 1 else f" {item.row.meal}")
+
+    details = "\n".join(f"{when(p)[0].upper()}{when(p)[1:]}: {meals.line(p.checked)}" for p in planned)
+    message = f"Here's the plan: {_and([f'{when(p)} {p.row.dish}' for p in planned])}."
+    buy = plan.shopping(session, planned, today)
+    if not buy:
+        return _meal_talk(action, message + " You've got what it all needs.", details)
+    return Done(action.kind.value, message, details=details,
+                then=_to_list([b.need for b in buy], "", [b.note for b in buy]))
+
+
+def _ask_meal_plan(session: Session, action: Action, changes: Changes) -> Done:
+    from app import meals
+    from app.meals import plan
+    from app.planner.reminders import now
+    today = now().date()
+    start = _day_of(action.when) or today
+    days = max(1, min(int(action.period_days), plan.MAX_DAYS)) if action.period_days else (1 if action.when else 7)
+    meal = meals.meal_of(action.category) if action.category else None
+    found = plan.rows(session, start, days, changes.speaker_id, meal)
+    if not found:
+        any_plan = plan.rows(session, today, plan.MAX_DAYS, changes.speaker_id)
+        return _meal_talk(action, "Nothing's planned then." if any_plan else
+                          'There\'s no meal plan yet. Say "plan this week\'s dinners" and I\'ll make one.')
+    lines, said = [], []
+    for row in found:
+        checked = plan.checked(session, row)
+        when = f"{plan.whose_day(row.day, today)} {row.meal}"
+        lines.append(f"{_cap(when)}: " + (meals.line(checked) if checked else row.dish))
+        said.append(f"{when} is {row.dish}")
+    if len(found) == 1:
+        checked = plan.checked(session, found[0])
+        message = _join([f"{_cap(said[0])}.", meals.words(checked) if checked else ""])
+    else:
+        message = f"Planned: {_and(said)}."
+    return _meal_talk(action, message, "\n".join(lines))
+
+
+def _change_meal(session: Session, action: Action, changes: Changes) -> Done:
+    """Another dish for a planned meal, or skip it. Saved straight away, like the plan."""
+    from app import meals
+    from app.meals import plan
+    from app.planner.reminders import now
+    day = _day_of(action.when)
+    if day is None:
+        raise NeedMore('Which day\'s meal? Say, for example, "make Wednesday\'s dinner rajma".')
+    who = _meal_eaters(session, action, changes)
+    if action.category:
+        meal = meals.meal_of(action.category)
+    else:
+        that_day = plan.rows(session, day, 1, who.person.id if who.person else None, everyone_too=False)
+        meal = that_day[0].meal if len(that_day) == 1 else "dinner"
+    whose = plan.whose_day(day, now().date())
+    try:
+        if action.enabled is False:
+            plan.change(session, who, day, meal, None)
+            return Done(action.kind.value, f"Okay, {whose} {meal} is off the plan.")
+        if not action.name:
+            raise NeedMore(f"What should {whose} {meal} be?")
+        found = meals.dish(session, changes.registry, action.name, who)
+        plan.change(session, who, day, meal, found)
+    except meals.Unavailable as exc:
+        return _meal_talk(action, str(exc))
+    message = f"{_cap(whose)} {meal} is now {found.name}. {meals.words(found)}"
+    buy = found.to_buy()
+    if not buy:
+        return Done(action.kind.value, message, details=meals.line(found))
+    return Done(action.kind.value, message, details=meals.line(found), then=_to_list(buy, found.name))
+
+
 _HANDLERS = {
     ActionKind.add_stock: _add_stock, ActionKind.use: _use, ActionKind.left: _set_left,
     ActionKind.finished: _finished, ActionKind.remove_stock: _remove_stock, ActionKind.list_add: _list_add, ActionKind.list_remove: _list_remove,
@@ -1761,7 +1973,13 @@ _HANDLERS = {
     ActionKind.look_up: _look_up, ActionKind.remind: _remind, ActionKind.ask_reminders: _ask_reminders,
     ActionKind.forget_reminder: _forget_reminder, ActionKind.my_day: _my_day, ActionKind.set_morning: _set_morning,
     ActionKind.snooze: _snooze, ActionKind.change_reminder: _change_reminder,
+    ActionKind.meal_ideas: _meal_ideas, ActionKind.meal_check: _meal_check, ActionKind.recipe: _recipe,
+    ActionKind.cooked: _cooked, ActionKind.meal_done: _meal_done, ActionKind.plan_meals: _plan_meals,
+    ActionKind.ask_meal_plan: _ask_meal_plan, ActionKind.change_meal: _change_meal,
 }
+# they ask a model and keep what it said (committed), so they go before any change is tried
+_MEALS = {ActionKind.meal_ideas, ActionKind.meal_check, ActionKind.recipe, ActionKind.cooked,
+          ActionKind.plan_meals, ActionKind.ask_meal_plan, ActionKind.change_meal}
 
 
 _QUESTIONS = {ActionKind.ask_stock, ActionKind.ask_list, ActionKind.ask_expiring, ActionKind.ask_low,
@@ -1777,26 +1995,35 @@ def _run(session: Session, actions: list[Action], changes: Changes,
     def order(action: Action) -> int:
         if action.kind == ActionKind.undo:
             return 0
-        if action.kind == ActionKind.plan_shopping:
-            return 1  # always first: it keeps the app prices it fetched (commits)
+        if action.kind == ActionKind.plan_shopping or action.kind in _MEALS:
+            return 1  # always first: they keep what they fetched or were told (commits)
         return 1 if questions_first and action.kind in _QUESTIONS else 2
 
-    results = []
-    for action in sorted(actions, key=order):
+    results: list[tuple[Action, Done]] = []
+    later: list[Action] = []
+
+    def run(action: Action) -> None:
         if action.kind == ActionKind.undo:
             results.append((action, Done(action.kind.value, undo_last(session))))
-            continue
+            return
         handler = _HANDLERS.get(action.kind)
         if handler is None:
-            continue
+            return
         try:
-            results.append((action, handler(session, action, changes)))
+            done = handler(session, action, changes)
         except NeedSpeaker as exc:  # raised before writing anything
-            results.append((action, Done(action.kind.value, str(exc), needs_speaker=action)))
+            done = Done(action.kind.value, str(exc), needs_speaker=action)
         except NeedMore as exc:  # raised before writing anything
-            results.append((action, Done(action.kind.value, str(exc))))
+            done = Done(action.kind.value, str(exc))
         except (StockError, UnitError) as exc:
-            results.append((action, Done(action.kind.value, f"Couldn't do that: {exc}")))
+            done = Done(action.kind.value, f"Couldn't do that: {exc}")
+        results.append((action, done))
+        later.extend(done.then)
+
+    for action in sorted(actions, key=order):
+        run(action)
+    for action in later:  # after everything else; theirs aren't run again
+        run(action)
     return results
 
 
@@ -1844,8 +2071,36 @@ def _finish_changes(session: Session, changes: Changes) -> None:
             StockEvent.id > changes.max_event_before, col(StockEvent.lot_id).in_(touched))).all())
 
 
+_ADD_PLAN = re.compile(r"^add (.+) to the shopping list$")
+_ADDED = re.compile(r"^Added (.+) to the shopping list\.$")
+_USE_PLAN = re.compile(r"^use (.+)$")
+
+
+def _grouped(parts: list[str], pattern: re.Pattern, build) -> list[str]:
+    """Parts that say the same about different things, said once, where the first was: "add A to
+    the shopping list", "add B to the shopping list" -> "add A and B to the shopping list"."""
+    hits = [(i, m.group(1)) for i, m in ((i, pattern.match(p)) for i, p in enumerate(parts))
+            if m and " and " not in m.group(1)]
+    if len(hits) < 2:
+        return parts
+    skip = {i for i, _ in hits}
+    return [build(_and([n for _, n in hits])) if i == hits[0][0] else p
+            for i, p in enumerate(parts) if i == hits[0][0] or i not in skip]
+
+
+_USED = re.compile(r"^Used (.+?); [^;]+ left\.$")
+
+
+def _said_once(messages: list[str]) -> list[str]:
+    """Several adds (or uses) said in one sentence: "Added A and B to the shopping list."""
+    messages = _grouped(messages, _ADDED, lambda names: f"Added {names} to the shopping list.")
+    return _grouped(messages, _USED, lambda names: f"Used {names}.")
+
+
 def _question(done: list[Done]) -> str:
     plans = [d.plan for d in done if d.changed and d.plan]
+    plans = _grouped(plans, _ADD_PLAN, lambda names: f"add {names} to the shopping list")
+    plans = _grouped(plans, _USE_PLAN, lambda names: f"use {names}")
     return f"{_cap(_and(plans))}? {ASK_TO_CONFIRM}"
 
 
@@ -1927,13 +2182,14 @@ def carry_out(session: Session, text: str, english: Optional[str], actions: list
         else:
             command.pending_actions = _dump(changing)
             command.reply = _join(answers + [_question(done)])
-        done = [Done(d.kind, d.plan, d.changed, d.product_id, d.product, d.plan) if d.changed else d for d in done]
+        done = [Done(d.kind, d.plan or "", d.changed, d.product_id, d.product, d.plan) if d.changed else d
+                for d in done]
     else:
         if not changing:
             session.rollback()  # nothing to keep (and nothing half-done from an action that asked back)
         _finish_changes(session, changes)
         command.status = DONE
-        command.reply = _join([d.message for d in done])
+        command.reply = _join(_said_once([d.message for d in done]))
         command.changed = bool(changing)
         command.changes = changes.to_json()
     session.add(command)
@@ -2022,7 +2278,8 @@ def pending_command(session: Session, max_age_seconds: float) -> Optional[VoiceC
     return newest
 
 
-_TALK_ONLY = {ActionKind.talk.value, ActionKind.weather.value, ActionKind.look_up.value, ActionKind.cant_do.value,
+_TALK_ONLY = {ActionKind.meal_ideas.value, ActionKind.recipe.value, ActionKind.ask_meal_plan.value,
+              ActionKind.talk.value, ActionKind.weather.value, ActionKind.look_up.value, ActionKind.cant_do.value,
               ActionKind.my_day.value, ActionKind.ask_reminders.value, ActionKind.play_music.value,
               ActionKind.control_music.value}
 
@@ -2066,7 +2323,7 @@ def confirm_command(session: Session, command: VoiceCommand, registry: Any = Non
     command.status = DONE
     command.changed = any(d.changed for d in done)
     command.changes = changes.to_json()
-    command.reply = _join([d.message for d in done]) or "Done."
+    command.reply = _join(_said_once([d.message for d in done])) or "Done."
     session.add(command)
     session.commit()
     session.refresh(command)
@@ -2224,6 +2481,11 @@ def undo_last(session: Session) -> str:
             reminder.anchor_day, reminder.nags = before.get("anchor_day"), before.get("nags", 0)
             reminder.nag_at, reminder.told_at = _time(before.get("nag_at")), _time(before.get("told_at"))
             session.add(reminder)
+    for row_id, before in changes.get("meals_before", {}).items():
+        row = session.get(MealPlan, int(row_id))
+        if row is not None:
+            row.status, row.cooked_at = before["status"], None
+            session.add(row)
     for person_id, before in changes.get("people_before", {}).items():
         person = session.get(Person, int(person_id))
         if person is not None:

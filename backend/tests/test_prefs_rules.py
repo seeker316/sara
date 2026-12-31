@@ -68,7 +68,7 @@ def test_command_prompt_stays_small():
                                        for i in range(MAX_OTHER_PRODUCTS)),
                  "shopping": "\n".join("Milk (1 L)" for _ in range(10)), "people": "Prateek, Raj"}
     prompt = build_command_prompt("do litre doodh aaya", None, household, switchable="voices: sara")
-    assert len(prompt) < 16_000  # about 4,000 tokens; see the plan's token budget
+    assert len(prompt) < 16_500  # about 4,100 tokens (16,000 until the meal actions came)
     fixed = build_command_prompt("x", None, {"stock": "", "products": "", "shopping": "", "people": ""})
     assert prompt.startswith(fixed.split("People in the household")[0])  # the fixed part comes first (cacheable)
 

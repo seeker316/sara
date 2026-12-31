@@ -34,6 +34,7 @@ Data goes to `backend/data/` (set `SARA_DATA_DIR` to change it). That folder is 
 | AI | `GET /models`, `POST /ai/extract` (raw model output, for comparing models), `GET /ai/usage?days=7` (calls, tokens, cost) |
 | Home | `GET/PUT /home` (the city used for the weather) |
 | Voices | `GET/POST /people/{id}/voice` (learn my voice); `speaker` on `/voice` answers |
+| Meals | `GET /meals/ideas`, `POST /meals/check`, `GET /meals/recipe`, `POST /meals/cooked`, `GET/POST /meals/plan`, `PATCH/DELETE /meals/plan/{id}`, `POST /meals/plan/shopping` |
 | Planner | `GET/POST /reminders`, `PATCH/DELETE /reminders/{id}`, `GET /announcements`, `POST /announcements/{id}/said`; `PATCH /people/{id}` `morning_at`; `PUT /home` `summary_at`, `quiet_from`, `quiet_until` |
 | Reset | `GET /reset`, `POST /reset/start`, `POST /reset/{id}/confirm` (restore defaults, approved by two emailed codes) |
 
@@ -401,6 +402,37 @@ Each person's day (`app/planner/`). Times are local (the box's time zone), kept 
   summary time and quiet hours back.
 - Cost: one model call per reminder said (and per nudge), one for the household summary a day,
   and one per person who talks to her before noon; the weather is free.
+
+## Cooking from what's at home
+
+`app/meals/`: the commands model knows dishes and what they need; the code decides what's at home.
+- "What can I make for dinner?" / "aaj kya banau?": up to 3 dishes from the stock (one model
+  call), the ones that can be made fully first, preferring what expires soonest. The best one is
+  said; all three are in `details`.
+- "I want to make paneer butter masala": what's there, what's missing, and whether it can be made
+  anyway ("No cream, but Amul Milk will do (less rich). It works without kasuri methi."). What's
+  missing is offered for the shopping list with the usual yes/no; a yes adds exactly that.
+- Only the stock counts: an ingredient is there only when that product is in stock with enough
+  left (units converted); anything else, salt and spices too, is missing. Water never is.
+  Someone's personal stock is only used when cooking for them. Each ingredient is `must` or not
+  (it can be done without, not quite the same), with a swap from the stock where one fits.
+- Diet rules and allergies of whoever eats (everyone at home, or "for me") are in the prompt and
+  checked again on the answer: a dish that breaks one is left out.
+- Each dish is kept as a recipe (for the servings asked; scaled for others), so asking again,
+  "how do I make it?" (the steps go to `details`), "we made rajma" and the plan use the same
+  ingredients without another model call.
+- "We made rajma chawal": what it used comes out of the stock after a yes (undoable), and a
+  planned meal of it is marked cooked.
+- The meal plan: "plan this week's dinners" (one model call; saved straight away; what the week
+  needs, added up over the days, is offered for the list), "what's for dinner tonight?", "make
+  Wednesday's dinner rajma", "skip Friday". A new plan for the same days replaces the old one;
+  past days are kept a month.
+- The morning summary says today's planned meals and whether everything's there; with nothing
+  planned and food expiring within 2 days, one dinner idea for it (made once a day, waited for at
+  most 15 s; left out if the model can't).
+- Deleting a person deletes their own plan; restore defaults clears plans and recipes.
+- Cost: one model call per question about food (none for a kept recipe), one per plan, and at
+  most one a day for the dinner idea.
 
 ## Knowing who is talking (voice recognition)
 

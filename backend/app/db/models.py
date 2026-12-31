@@ -632,3 +632,35 @@ class Reminder(SQLModel, table=True):
     said_at: Optional[datetime] = None
     told_at: Optional[datetime] = None  # a missed one, told the next time they talked to her
     created_at: datetime = Field(default_factory=utcnow)
+
+
+class Recipe(SQLModel, table=True):
+    """A dish as SARA cooks it (app.meals): what it needs for `servings`, and its steps once asked.
+    Kept, so the same dish is checked, cooked and planned the same way each time, without asking a
+    model again."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    key: str = Field(index=True, unique=True)  # the name in lower case, letters only: "paneer butter masala"
+    name: str  # as people at home call it: "Paneer Butter Masala"
+    servings: int = 2  # what `ingredients` are for
+    minutes: Optional[int] = None  # about how long it takes
+    ingredients: str  # JSON [{name, product_id, amount, unit (g, ml or pcs), must, instead, note}]
+    steps: Optional[str] = None  # JSON list of steps, once someone asked how to make it
+    model_id: Optional[str] = None
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class MealPlan(SQLModel, table=True):
+    """One planned meal (app.meals.plan): what's cooked on a day, for everyone (person empty) or
+    one person."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    day: date = Field(index=True)  # local date
+    meal: str = "dinner"  # breakfast, lunch, dinner or snack
+    dish: str
+    recipe_id: Optional[int] = Field(default=None, foreign_key="recipe.id")
+    servings: int = 2
+    person_id: Optional[int] = Field(default=None, foreign_key="person.id", index=True)
+    status: str = "planned"  # planned, cooked or skipped
+    cooked_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=utcnow)
