@@ -14,7 +14,8 @@ ACCENT, ON_ACCENT, WARN, GOOD = (255, 182, 39), (42, 26, 0), (255, 137, 110), (9
 CHOSEN, ON_CHOSEN = (232, 241, 240), (11, 29, 41)
 # Each part of SARA has its own colour, on its icon and nowhere else as a button.
 HUES = {"Home": (255, 209, 102), "Inventory": (98, 211, 154), "Shopping": (196, 160, 255), "People": (255, 146, 178),
-        "Camera": (110, 199, 246), "Wallpaper": (255, 160, 112), "Music": (112, 214, 148), "Developer": (150, 176, 190)}
+        "Camera": (110, 199, 246), "Wallpaper": (255, 160, 112), "Music": (112, 214, 148), "Developer": (150, 176, 190),
+        "Planner": (94, 216, 220), "Cooking": (212, 222, 104)}
 SIZE = (1280, 800)
 SCENES = ["dawn", "day", "dusk", "night"]
 FINE = 5  # how much larger things are drawn before smoothing
@@ -350,6 +351,12 @@ def calendar(p, t):
     p.box(4, 5.5, 16, 15, 2.6), p.line((4.5, 10.5), (19.5, 10.5)), p.line((8.5, 3.4), (8.5, 6.8)), p.line((15.5, 3.4), (15.5, 6.8))
 
 
+def pot(p, t):
+    lift = 1.6 * wave(t, 2) * (1 - t)
+    p.line((5, 11.5), (5, 17), (7.4, 20), (16.6, 20), (19, 17), (19, 11.5)), p.line((2.6, 12.6), (5, 12.6)), p.line((19, 12.6), (21.4, 12.6))
+    p.line((4, 8.6 - lift), (20, 8.6 - lift)), p.arc(12, 8.4 - lift, 5.4, 200, 340), p.dot(12, 3.4 - lift, 1.3)
+
+
 def up(p, t):
     p.line((5, 15), (12, 8.5), (19, 15), w=2.4)
 
@@ -365,7 +372,7 @@ def previous(p, t):
 ICONS = {f.__name__: f for f in (home, jar, bag, people, camera, picture, mic, barcode, plus, minus, back, forward, close, check, trash,
                                  pencil, bulb, wifi, bluetooth, chip, log, phone, speaker, refresh, lock, touch, search, heart,
                                  play, pause, stop, offline, server, globe, coin, undo, sparkle, music, moon, sun,
-                                 cloud, rain, bell, calendar, up, following, previous)}
+                                 cloud, rain, bell, calendar, pot, up, following, previous)}
 STEPS = 10  # pictures in one icon's movement
 kept = {}
 

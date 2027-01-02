@@ -13,8 +13,10 @@ install -D -m 755 wake.py /opt/sara/wake.py
 ./music-install.sh || echo "SARA is not a Spotify speaker yet. Everything else works. Run update.sh again to retry."
 install -D -m 644 sara-host.service /etc/systemd/system/sara-host.service
 sound=/etc/systemd/system/bluealsa.service.d/sara.conf
-cmp -s bluealsa.conf $sound && same=1 || same=
-install -D -m 644 bluealsa.conf $sound
+wanted=$(mktemp) && trap 'rm -f "$wanted"' EXIT
+if [ -e /var/lib/sara/mic-8k ]; then sed 's/-c mSBC/-c -mSBC/' bluealsa.conf; else cat bluealsa.conf; fi > "$wanted"
+cmp -s "$wanted" $sound && same=1 || same=
+install -D -m 644 "$wanted" $sound
 rfkill unblock bluetooth
 systemctl daemon-reload
 systemctl disable --now bluealsa-aplay.service >/dev/null 2>&1 || true  # would play phone audio on the Pi

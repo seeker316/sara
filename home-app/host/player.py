@@ -7,6 +7,7 @@ else to the 3.5 mm socket, and steps aside while SARA listens or speaks.
 import base64
 import json
 import os
+import re
 import select
 import socket
 import struct
@@ -23,6 +24,7 @@ PORT = int(os.environ.get("SARA_MUSIC_PORT", "9090"))
 SECOND = 44100 * 4  # bytes: two channels of 16 bits
 START, MOST = SECOND * 3 // 10, SECOND * 3 // 2  # sound to collect before playing, and at most to keep
 BIGGEST = 4000000  # bytes, of a message or a cover
+STEP = 15  # how much louder or quieter at once, of 100
 PRESSES = {"play": "play", "pause": "pause", "next": "skip_next", "previous": "skip_prev"}
 
 
@@ -94,6 +96,7 @@ def name_of(entity):
 
 class Player:
     AFTER = {"voice": 12, "speech": 3, "test": 2}  # seconds from the end of each until the music goes on
+    HOLD = 150  # seconds a talk may keep the music silent without a new word from the screen
     IDLE = 1.5  # seconds without sound before the speaker is let go
 
     def __init__(self, output, busy):
@@ -105,6 +108,7 @@ class Player:
         self.gate = threading.Lock()  # held while the sound is being opened or closed
         self.aside, self.resume, self.free_at, self.after = False, False, 0, 2
         self.process, self.wireless, self.problem = None, False, ""
+        self.talk, self.held = None, 0  # which talk keeps the music silent, and until when at most
 
     def start(self):
         for work in (self.follow, self.pump):
@@ -175,8 +179,15 @@ class Player:
             except Refused:
                 pass
 
+    def hold(self, talk, on):
+        """A whole talk is one: the music stays silent while SARA thinks and between the turns, until the talk is over."""
+        if on:
+            self.talk, self.held = talk, time.monotonic() + self.HOLD
+        elif talk == self.talk:  # an earlier talk that ends late does not end this one
+            self.talk, self.held, self.after = None, 0, self.AFTER["test"]
+
     def come_back(self):
-        if self.busy():
+        if self.busy() or time.monotonic() < self.held:
             self.free_at = None
         elif self.free_at is None:
             self.free_at = time.monotonic()
@@ -309,6 +320,46 @@ class Player:
             self.resume = False  # it is silent already, because SARA is listening or speaking
         else:
             self.send(PRESSES[press])
+
+    def wish(self, talk, do, uri=None, level=None):
+        """What was asked for in a talk, done when SARA has finished speaking. The talk is over with it."""
+        if do not in ("play", "pause", "resume", "next", "previous", "louder", "quieter", "volume"):
+            raise ValueError("no such wish")
+        if do == "play" and not re.fullmatch(r"spotify:(track|album|playlist|episode):[0-9A-Za-z]{10,40}", str(uri)):
+            raise ValueError("no such music")
+        if do in ("louder", "quieter"):
+            now = self.now.get("volume")
+            now = now if isinstance(now, int) else 50
+            level = min(max(now + (STEP if do == "louder" else -STEP), 0), 100)
+        if do in ("louder", "quieter", "volume"):
+            self.press("volume", level)  # the music comes back by itself
+            return self.hold(talk, False)
+        if do == "pause":
+            if self.playing() or self.resume:
+                self.press("pause")
+            return self.hold(talk, False)
+        was, self.resume = self.playing() or self.resume, False  # the old song does not come back first
+        self.hold(talk, False)
+        end = time.monotonic() + 8
+        while self.busy() or time.monotonic() < self.held:
+            if time.monotonic() > end:
+                self.resume = was
+                raise Refused("SARA was still busy. Ask for the music again.")
+            time.sleep(0.05)
+        self.aside = False
+        try:
+            if do == "play":
+                self.send("play", wait=4, uri=uri)
+            elif do == "resume":
+                self.send("play")
+            else:
+                self.send(PRESSES[do])
+                if was:
+                    self.send("play")
+        except Refused:
+            if self.line and do == "play":
+                raise Refused("Spotify can't play that now. Pick SARA in the Spotify app once, then ask again.")
+            raise
 
     def cover(self):
         url = self.state()["cover"]

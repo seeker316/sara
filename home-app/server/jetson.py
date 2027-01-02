@@ -4,6 +4,7 @@ The screen and phones ask sara_api.py; when SARA_BACKEND_URL is set, these funct
 the backend instead of the Pi's own database. Nothing is stored here, so there is one inventory.
 The backend counts in g, ml and pcs; people see kg and L once there is a kilo or a litre.
 """
+import datetime
 import http.client
 import json
 import os
@@ -33,22 +34,22 @@ WORDS = 30  # seconds: SARA puts each answer in her own words, which takes the b
 low = {}  # person (or None): (when, what is running low)
 
 
-def ask(method, path, body=None, timeout=8, kind="application/json"):
+def ask(method, path, body=None, timeout=8, kind="application/json", **more):
     """One request to the backend, answered with JSON."""
     try:
-        return json.loads(send(method, path, body, timeout, kind).decode() or "null")
+        return json.loads(send(method, path, body, timeout, kind, **more).decode() or "null")
     except ValueError:
         raise ApiError(502, "The Jetson backend could not do that. Try again.")
 
 
-def send(method, path, body=None, timeout=8, kind="application/json"):
+def send(method, path, body=None, timeout=8, kind="application/json", **more):
     """One request to the backend. Its own explanation is passed on when it has one."""
     if method != "GET":
         low.clear()  # what is running low may change
     if body is not None and not isinstance(body, bytes):
         body = json.dumps(body).encode()
-    request = urllib.request.Request(URL + path, body, {
-        "Content-Type": kind, "X-Sara-Token": TOKEN}, method=method)
+    request = urllib.request.Request(URL + path, body, dict({
+        "Content-Type": kind, "X-Sara-Token": TOKEN}, **more.get("headers", {})), method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read(5000000)
@@ -297,12 +298,15 @@ def draft_item(item):
     units = {u.lower(): u for u in BASE}
     return {"id": item["id"], "name": item["name"], "brand": item["brand"] or "", "kind": kind,
             "count": item["count"], "size": size, "unit": units.get(str(unit).lower(), unit),
-            "price": item["price"], "keep": item["add_to_stock"], "notes": item["warnings"]}
+            "price": item["price"], "keep": item["add_to_stock"], "notes": item["warnings"],
+            "category": category(item["category"]), "expires": item["expires_on"],
+            "personal": bool(item.get("personal")), "owner": item.get("owner_id")}  # an older Jetson has neither
 
 
 def draft(found):
     bill = found.get("bill")
-    return {"id": found["id"], "notes": found["warnings"],
+    return {"id": found["id"], "notes": found["warnings"], "person": found["person_id"], "store": found["store_id"],
+            "day": found["purchased_at"] and moment(found["purchased_at"]).astimezone().date().isoformat(),
             "items": [draft_item(i) for i in found["items"] if not i["removed"]],
             "bill": bill and {"store": bill["store_name"] or "", "total": bill["total"],
                               "check": (bill["check"] or {}).get("message") or ""}}
@@ -317,13 +321,61 @@ def get_draft(_body, draft_id):
     return draft(ask("GET", "/drafts/{}".format(draft_id)))
 
 
-def create_draft(body):
-    """Passes on a phone's multipart upload (field "files"). The first line is its boundary."""
+def list_stores(_body):
+    return [{"id": s["id"], "name": s["name"]} for s in ask("GET", "/stores")]
+
+
+def upload(path, body):
+    """Passes on a multipart upload as it is. The first line is its boundary."""
     mark = re.match(rb"^--([0-9A-Za-z'()+_,./:=?-]{1,70})\r\n", body)
     if not mark:
         raise ApiError(400, "Expected photos or a bill")
-    return draft(ask("POST", "/drafts", body, 170,
+    return draft(ask("POST", path, body, 170,
                      'multipart/form-data; boundary="{}"'.format(mark.group(1).decode())))
+
+
+def create_draft(body):
+    """Photos or a bill (field "files"); single_item=true when one product is held up."""
+    return upload("/drafts", body)
+
+
+def add_draft_bill(body, draft_id):
+    """The bill of a draft made from photos (field "bills")."""
+    return upload("/drafts/{}/bill".format(draft_id), body)
+
+
+def past_day(text, name, later=False):
+    try:
+        day = datetime.date.fromisoformat(text)
+    except (TypeError, ValueError):
+        raise ApiError(400, name + " must be a day")
+    if not later and day > datetime.date.today():
+        raise ApiError(400, name + " can't be in the future")
+    return day.isoformat()
+
+
+def change_draft(body, draft_id):
+    """Who shopped, where and on which day."""
+    changes = {}
+    if "person" in body:
+        changes["person_id"] = person_id(body["person"])
+    if "store" in body:
+        store = body["store"]
+        if store is not None and (isinstance(store, bool) or not isinstance(store, int) or store < 1):
+            raise ApiError(400, "Unknown shop")
+        changes["store_id"] = store
+    if "day" in body:  # nothing: the moment it is confirmed
+        noon = body["day"] and past_day(body["day"], "The day") + "T12:00"  # noon here, so no zone moves it to another day
+        changes["purchased_at"] = noon and datetime.datetime.fromisoformat(noon).astimezone().isoformat()
+    if not changes:
+        raise ApiError(400, "Nothing to change")
+    return draft(ask("PATCH", "/drafts/{}".format(draft_id), changes))
+
+
+def add_draft_item(body, draft_id):
+    """Something the photo missed."""
+    count = number(body.get("count", 1), "How many", 0.001)
+    return draft(ask("POST", "/drafts/{}/items".format(draft_id), {"name": clean_name(body.get("name")), "count": count, "count_kind": "piece"}))
 
 
 def change_draft_item(body, draft_id, item_id):
@@ -344,6 +396,16 @@ def change_draft_item(body, draft_id, item_id):
         else:
             changes.update(count=number(body.get("count"), "How many", 0.001), package_size=size,
                            package_unit=unit if size else None, count_kind="package" if size else "piece")
+    if "price" in body:
+        changes["price"] = None if body["price"] is None else number(body["price"], "The price", 0)
+    if "expires" in body:  # nothing: the product's usual shelf life
+        changes["expires_on"] = body["expires"] and past_day(body["expires"], "Best before", True)
+    if "keep" in body:
+        if not isinstance(body["keep"], bool):
+            raise ApiError(400, "Kept or not?")
+        changes["add_to_stock"] = body["keep"]
+    if "owner" in body:
+        changes["owner_id"] = person_id(body["owner"])
     return draft(ask("PATCH", path, changes))
 
 
@@ -372,7 +434,8 @@ def list_people(_body):
     people = ask("GET", "/people")
     firsts = [first_name(p).lower() for p in people]
     return [{"id": p["id"], "name": p["name"], "first": first_name(p), "last": p.get("last_name") or "",
-             "short": p["name"] if firsts.count(first_name(p).lower()) > 1 else first_name(p)} for p in people]
+             "short": p["name"] if firsts.count(first_name(p).lower()) > 1 else first_name(p),
+             "morning": p.get("morning_at")} for p in people]
 
 
 def first_name(person):
@@ -460,8 +523,30 @@ def heard(answer):
     return {"text": str(answer.get("text") or ""), "english": str(answer.get("english") or ""),
             "reply": reply, "command_id": waiting_id if isinstance(waiting_id, int) else None,
             "pending": pending, "changed": changed, "asks": not pending and (bool(chat) or answer.get("listening") is True),
-            "details": fuller(answer),
+            "details": fuller(answer), "music": music_wish(answer.get("music")), "speaker": speaker(answer.get("speaker")),
             "yes_means": answer.get("yes_means"), "no_means": answer.get("no_means"), "speech": spoken(answer), "chat": chat}
+
+
+# music by voice: only the screen has a player, and only while it is switched on there (sara_api.py sets this)
+can_play = [lambda: False]
+
+
+def music_header(screen):
+    return {"X-Sara-Music": "1"} if screen and can_play[0]() else {}
+
+
+def music_wish(wish):
+    """What the screen should play or press, or None."""
+    if not isinstance(wish, dict) or not isinstance(wish.get("do"), str):
+        return None
+    return {k: wish.get(k) for k in ("do", "name", "artist", "kind", "mine", "level")}
+
+
+def speaker(who):
+    """Whom SARA takes the speaker to be, or None. sure: she knew the voice, or was told."""
+    if not isinstance(who, dict) or not isinstance(who.get("id"), int):
+        return None
+    return {"id": who["id"], "name": str(who.get("first_name") or who.get("name") or ""), "how": who.get("how")}
 
 
 def fuller(answer):
@@ -473,6 +558,242 @@ def fuller(answer):
 def set_home(name):
     """The town for SARA's own answers about the weather."""
     ask("PUT", "/home", {"place": name}, timeout=12)
+
+
+# ---- the planner: reminders, and what SARA says by herself ----
+
+SNOOZE = 10  # minutes, as when someone says "later"
+
+
+def moment(text):
+    """The backend's time, always with its zone (without one it is UTC)."""
+    when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+
+
+def reminder(r):
+    """waiting: SARA has said it, and asks again until it is done."""
+    return {"id": r["id"], "text": r["text"], "person_id": r["person_id"], "person": r["person"] or "", "at": moment(r["due_at"]).isoformat(),
+            "when": r["when"], "repeat": r["repeat"], "important": r["important"], "waiting": r["status"] == "said"}
+
+
+def list_reminders(_body):
+    return [reminder(r) for r in ask("GET", "/reminders")]
+
+
+def add_reminder(body):
+    text, at = short_text(body, 200), body.get("at")
+    if not isinstance(at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d", at):
+        raise ApiError(400, "Give a day and a time.")
+    return reminder(ask("POST", "/reminders", {"text": text, "person_id": person_id(body.get("person_id")), "due_at": at,
+                                               "repeat": str(body.get("repeat") or "none")[:40], "important": body.get("important") is True}))
+
+
+def finish_reminder(_body, number):
+    """Done. One that repeats comes back the next time after this."""
+    ask("PATCH", "/reminders/{}".format(number), {"status": "done"})
+    return {"ok": True}
+
+
+def delete_reminder(_body, number):
+    ask("DELETE", "/reminders/{}".format(number))
+    return {"ok": True}
+
+
+def announcements(_body):
+    """What SARA should say now by herself. The first time her words are still being made, so it may take a while."""
+    return [{"id": a["id"], "kind": a["kind"], "person": a["person"] or "", "text": a["text"], "details": fuller(a),
+             "speech": spoken(a), "asks": a.get("listening") is True}
+            for a in ask("GET", "/announcements", timeout=WORDS) if re.fullmatch(r"[a-z0-9-]{2,40}", a["id"])]
+
+
+def announcement_said(_body, key):
+    ask("POST", "/announcements/{}/said".format(key), {})
+    return {"ok": True}
+
+
+def answer_announcement(_body, number, what):
+    """The buttons under a reminder that was just said. One that repeats may already have moved on to its next time, and
+    must not lose that one."""
+    found = next((r for r in ask("GET", "/reminders?all=true") if r["id"] == number), None)
+    if not found:
+        raise ApiError(404, "That reminder is gone.")
+    path, now = "/reminders/{}".format(number), datetime.datetime.now(datetime.timezone.utc)
+    open_now = found["status"] == "said" or found["status"] == "open" and moment(found["due_at"]) <= now
+    if what == "later":
+        until = (now + datetime.timedelta(minutes=SNOOZE)).isoformat()
+        if found["repeat"] == "none":
+            ask("PATCH", path, {"due_at": until})
+            return {"ok": True}
+        ask("POST", "/reminders", {"text": found["text"], "person_id": found["person_id"], "due_at": until, "important": found["important"]})
+    if open_now:
+        ask("PATCH", path, {"status": "done"})
+    return {"ok": True}
+
+
+def clock(value):
+    if value is not None and not (isinstance(value, str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value)):
+        raise ApiError(400, "Give a time such as 08:00.")
+    return value
+
+
+def times(_body):
+    """When the house gets its morning summary, and when SARA keeps quiet. None is off."""
+    home = ask("GET", "/home", timeout=12)
+    if "summary_at" not in home:
+        raise ApiError(501, "The Jetson backend is too old for this. Update it first.")
+    return {"summary": home["summary_at"], "quiet": [home["quiet_from"], home["quiet_until"]] if home["quiet_from"] else None}
+
+
+def set_times(body):
+    change = {}
+    if "summary" in body:
+        change["summary_at"] = clock(body["summary"])
+    if "quiet" in body:
+        quiet = body["quiet"] or [None, None]
+        if not isinstance(quiet, list) or len(quiet) != 2 or (quiet[0] is None) != (quiet[1] is None):
+            raise ApiError(400, "Give two times.")
+        change["quiet_from"], change["quiet_until"] = clock(quiet[0]), clock(quiet[1])
+    if change:
+        ask("PUT", "/home", change, timeout=12)
+    return {"ok": True}
+
+
+def set_morning(body, person):
+    ask("PATCH", "/people/{}".format(person), {"morning_at": clock(body.get("at"))})
+    return {"ok": True}
+
+
+# ---- cooking from what's at home, and the meal plan. The backend decides what is there; ideas, new dishes and plans
+# take it a call to its AI model ----
+
+COOK = 75  # seconds
+MEALS = ("breakfast", "lunch", "dinner", "snack")
+
+
+def dish(d):
+    """can: yes, make_do (without something, or with something else) or no."""
+    if not d:
+        return None
+    return {"name": d["name"], "servings": d["servings"], "minutes": d["minutes"], "why": d["why"] or "", "can": d["can"], "have": d["have"],
+            "short": d["short"], "missing": d["missing"], "line": d["line"]}
+
+
+def dish_asked(body):
+    """What the backend wants to know about a dish: which, for how many, and whose tastes count."""
+    servings, person = body.get("servings"), person_id(body.get("person_id"))
+    if servings is not None:
+        servings = int(number(servings, "Servings", 1, 20))
+    return {"dish": " ".join(short_text({"text": body.get("dish")}, 80).split()), "servings": servings, "person": str(person) if person else None}
+
+
+def meal_ideas(body):
+    if body.get("meal") not in MEALS:
+        raise ApiError(400, "Which meal?")
+    asked, person = {"meal": body["meal"]}, person_id(body.get("person_id"))
+    if person:
+        asked["person"] = person
+    found = ask("GET", "/meals/ideas?" + urllib.parse.urlencode(asked), timeout=COOK)
+    return {"meal": found["meal"], "dishes": [dish(d) for d in found["dishes"]]}
+
+
+def check_dish(body):
+    return dish(ask("POST", "/meals/check", dish_asked(body), timeout=COOK))
+
+
+def dish_recipe(body):
+    asked = {k: v for k, v in dish_asked(body).items() if v is not None}
+    found = ask("GET", "/meals/recipe?" + urllib.parse.urlencode(asked), timeout=COOK)
+    steps = [re.sub(r"^\s*\d+[.)]\s*", "", step) for step in found["steps"]]
+    return dict(dish(found), ingredients=found["ingredients"], steps=[fuller({"details": step}) or "" for step in steps])
+
+
+def cooked_dish(body):
+    """First what would come out of the stock; with confirm it does."""
+    found = ask("POST", "/meals/cooked", dict(dish_asked(body), confirm=body.get("confirm") is True), timeout=COOK)
+    return {"dish": found["dish"], "uses": len(found["uses"]), "done": found["done"], "reply": found["reply"]}
+
+
+def buy_missing(body):
+    """Puts what a dish lacks on the shopping list; what is on it already is left alone."""
+    wanted = body.get("things")
+    if not isinstance(wanted, list) or not 0 < len(wanted) <= 40:
+        raise ApiError(400, "What is missing?")
+    listed, added = [e["name"] for e in ask("GET", "/shopping")], 0
+    for thing in wanted:
+        thing = thing if isinstance(thing, dict) else {}
+        name = clean_name(str(thing.get("name") or "")[:40])
+        if any(same(name, one) for one in listed):
+            continue
+        try:
+            product = find_by_name(name)
+        except ApiError:
+            product = None  # more than one of that name: the word alone will do
+        ask("POST", "/shopping", {"product_id": product["id"] if product else None, "name": name, "quantity_note": str(thing.get("amount") or "")[:60] or None})
+        listed.append(name)
+        added += 1
+    return {"added": added}
+
+
+def planned(m):
+    return {"id": m["id"], "day": m["day"], "meal": m["meal"], "dish": m["dish"], "servings": m["servings"], "person_id": m["person_id"],
+            "status": m["status"], "check": dish(m["check"])}
+
+
+def day_of(text):
+    try:
+        return datetime.datetime.strptime(str(text), "%Y-%m-%d").date()
+    except ValueError:
+        raise ApiError(400, "Give a day.")
+
+
+def meal_plan(_body, start, days):
+    """The backend tells two weeks at a time."""
+    first, days, found = day_of(start), max(1, min(days, 60)), []
+    for gone in range(0, days, 14):
+        found += ask("GET", "/meals/plan?from={}&days={}".format(first + datetime.timedelta(days=gone), min(14, days - gone)), timeout=15)
+    return [planned(m) for m in found]
+
+
+def plan_meals(body):
+    """A new plan replaces the old one for those days and that meal."""
+    if body.get("meal") not in MEALS:
+        raise ApiError(400, "Which meal?")
+    person = person_id(body.get("person_id"))
+    found = ask("POST", "/meals/plan", {"days": 7, "meals": [body["meal"]], "person": str(person) if person else None}, timeout=COOK)
+    return {"meals": [planned(m) for m in found["meals"]], "to_buy": len(found["to_buy"])}
+
+
+def change_meal(body, meal):
+    if body.get("status") in ("planned", "cooked", "skipped"):
+        return planned(ask("PATCH", "/meals/plan/{}".format(meal), {"status": body["status"]}))
+    return planned(ask("PATCH", "/meals/plan/{}".format(meal), {"dish": dish_asked(body)["dish"]}, timeout=COOK))
+
+
+def drop_meal(_body, meal):
+    ask("DELETE", "/meals/plan/{}".format(meal))
+    return {"ok": True}
+
+
+def shop_for_meals(_body):
+    return {"reply": ask("POST", "/meals/plan/shopping", {"days": 7}, timeout=20)["reply"]}
+
+
+# ---- knowing someone by their voice: a few sentences read aloud. The recordings stay on the Jetson ----
+
+def voice_known(found):
+    return {k: found.get(k) for k in ("enabled", "prints", "enough", "sentences", "kept", "sounds_like")}
+
+
+def show_voice(_body, person):
+    return voice_known(ask("GET", "/people/{}/voice".format(person)))
+
+
+def learn_voice(body, person):
+    """body: one recording, a WAV file."""
+    if body[:4] != b"RIFF" or body[8:12] != b"WAVE":
+        raise ApiError(400, "Expected a WAV recording")
+    return voice_known(ask("POST", "/people/{}/voice".format(person), body, timeout=40, kind="audio/wav"))
 
 
 # ---- getting to know someone: a few questions after "add Raj", or from their page ----
@@ -580,7 +901,8 @@ def typed_command(body):
     text = body.get("text")
     if not isinstance(text, str) or not text.strip() or len(text) > 300:
         raise ApiError(400, "Type a command of up to 300 characters")
-    return heard(ask("POST", voice_path("/voice/text", body.get("person")), {"text": text.strip()}, 45))
+    return heard(ask("POST", voice_path("/voice/text", body.get("person")), {"text": text.strip()}, 45,
+                     headers=music_header(body.get("screen") is True)))
 
 
 def decide(command_id, decision):
@@ -698,6 +1020,23 @@ def switch_app(body, app):
     return {"ok": True}
 
 
+def app_bill(body, app):
+    """The bill the app itself shows. It fills the app's cart with these products; nothing is ordered.
+    {"replaces": True}: this empties the cart in the phone's app first, so someone has to say yes ("replace")."""
+    items = body.get("items")
+    if not (isinstance(items, list) and 0 < len(items) <= 40 and all(
+            isinstance(i, dict) and isinstance(i.get("key"), str) and 0 < len(i["key"]) <= 200 and type(i.get("packs")) is int
+            and 1 <= i["packs"] <= 50 for i in items)):
+        raise ApiError(400, "Nothing to check")
+    replace = body.get("replace") is True
+    if not replace and next((a["bill_touches_app_cart"] for a in ask("GET", "/shops") if a["id"] == app), False):
+        return {"replaces": True}
+    bill = ask("POST", "/shops/{}/bill".format(app), {"items": [{"key": i["key"], "packs": i["packs"]} for i in items],
+                                                      "replace_app_cart": replace}, 150)
+    return {"replaces": False, "total": bill["total"], "items_total": bill["items_total"], "fees": bill["fees"],
+            "note": bill["estimate_note"] or ""}
+
+
 def search_app(body, app):
     offers = ask("GET", "/shops/{}/search?{}".format(app, urllib.parse.urlencode({"q": clean_name(body.get("q"))})), timeout=60)
     return [{"key": o["key"], "name": o["name"], "price": o["price"], "pack": o["pack"], "rating": o["rating"]}
@@ -788,8 +1127,38 @@ def speech(_body, key):
 
 
 def list_voices(_body):
-    return [{"id": v["id"], "about": v["description"] or "", "in_use": v["in_use"], "ready": v["ready"]}
+    return [{"id": v["id"], "about": v["description"] or "", "in_use": v["in_use"], "ready": v["ready"], "problem": v.get("problem") or ""}
             for v in ask("GET", "/voices")]
+
+
+# ---- what SARA heard lately, and the AI she uses ----
+
+def recent_commands(_body):
+    """Newest first. The Jetson keeps the words, never the recordings."""
+    return [{"id": c["id"], "text": c["text"], "reply": c["reply"], "at": moment(c["created_at"]).isoformat(), "typed": c["source"] == "text",
+             "state": "undone" if c["undone_at"] else c["status"], "changed": c["changed"]} for c in ask("GET", "/voice/history?limit=60")]
+
+
+MODEL_JOBS = {"listening": "speech_model", "commands": "command_model", "photos": "photo_model"}
+
+
+def ai_models(_body):
+    """jobs: which model does what, and which could. use: the last 7 days."""
+    models = {m["id"]: m for m in ask("GET", "/models")}
+    now, use = ask("GET", "/settings"), ask("GET", "/ai/usage?days=7")
+    return {"jobs": [{"job": job, "model": now[key]["value"], "options": [
+                {"id": o, "about": (models.get(o) or {}).get("description") or "", "ready": (models.get(o) or {}).get("key_configured") is not False}
+                for o in now[key]["options"]]} for job, key in MODEL_JOBS.items()],
+            "use": {"calls": use["calls"], "tokens": use["input_tokens"] + use["output_tokens"], "dollars": use["cost_usd"],
+                    "lines": [{"for": u["purpose"], "model": u["model_id"], "calls": u["calls"], "tokens": u["input_tokens"] + u["output_tokens"],
+                               "dollars": u["cost_usd"]} for u in use["lines"]]}}
+
+
+def choose_model(body, job):
+    if not isinstance(body.get("model"), str) or not 0 < len(body["model"]) <= 80:
+        raise ApiError(400, "Choose a model")
+    ask("PUT", "/settings", {MODEL_JOBS[job]: body["model"]})
+    return ai_models({})
 
 
 def voice_id(body):
@@ -834,11 +1203,37 @@ ROUTES = [
     ("POST", r"/people/(\d{1,9})/about", add_fact),
     ("POST", r"/people/(\d{1,9})/about/(\d{1,9})/delete", remove_fact),
     ("POST", r"/people/(\d{1,9})/recordings/delete", remove_recordings),
+    ("GET", r"/people/(\d{1,9})/voice", show_voice),
+    ("POST", r"/people/(\d{1,9})/voice", learn_voice),
+    ("POST", r"/people/(\d{1,9})/morning", set_morning),
+    ("GET", r"/reminders", list_reminders),
+    ("POST", r"/reminders", add_reminder),
+    ("POST", r"/reminders/(\d{1,9})/done", finish_reminder),
+    ("POST", r"/reminders/(\d{1,9})/delete", delete_reminder),
+    ("GET", r"/announcements", announcements),
+    ("POST", r"/announcements/r(\d{1,9})/(done|later)", answer_announcement),
+    ("POST", r"/announcements/([a-z0-9-]{2,40})/said", announcement_said),
+    ("POST", r"/meals/ideas", meal_ideas),
+    ("POST", r"/meals/check", check_dish),
+    ("POST", r"/meals/recipe", dish_recipe),
+    ("POST", r"/meals/cooked", cooked_dish),
+    ("POST", r"/meals/missing", buy_missing),
+    ("GET", r"/meals/plan/(\d{4}-\d\d-\d\d)/(\d{1,2})", meal_plan),
+    ("POST", r"/meals/plan", plan_meals),
+    ("POST", r"/meals/plan/shopping", shop_for_meals),
+    ("POST", r"/meals/plan/(\d{1,9})", change_meal),
+    ("POST", r"/meals/plan/(\d{1,9})/delete", drop_meal),
+    ("GET", r"/times", times),
+    ("POST", r"/times", set_times),
     ("GET", r"/alerts(?:\?person=(\d{1,9}))?", running_low),
     ("GET", r"/drafts", list_drafts),
     ("POST", r"/drafts", create_draft),
     ("GET", r"/drafts/(\d+)", get_draft),
+    ("POST", r"/drafts/(\d+)", change_draft),
+    ("POST", r"/drafts/(\d+)/items", add_draft_item),
     ("POST", r"/drafts/(\d+)/items/(\d+)", change_draft_item),
+    ("POST", r"/drafts/(\d+)/bill", add_draft_bill),
+    ("GET", r"/stores", list_stores),
     ("POST", r"/drafts/(\d+)/confirm", confirm_draft),
     ("POST", r"/drafts/(\d+)/discard", discard_draft),
     ("POST", r"/voice/text", typed_command),
@@ -853,6 +1248,7 @@ ROUTES = [
     ("GET", r"/apps", list_apps),
     ("POST", r"/apps/([a-z][a-z0-9_-]{0,39})", switch_app),
     ("POST", r"/apps/([a-z][a-z0-9_-]{0,39})/search", search_app),
+    ("POST", r"/apps/([a-z][a-z0-9_-]{0,39})/bill", app_bill),
     ("POST", r"/apps/([a-z][a-z0-9_-]{0,39})/choice", choose_offer),
     ("GET", r"/tastes/(\d{1,9})", list_tastes),
     ("POST", r"/tastes/(\d{1,9})", add_taste),
@@ -860,6 +1256,9 @@ ROUTES = [
     ("GET", r"/questions", list_questions),
     ("POST", r"/questions/(\d{1,9})", answer_question),
     ("GET", r"/speech/([0-9a-f]{32})", speech),
+    ("GET", r"/commands", recent_commands),
+    ("GET", r"/ai", ai_models),
+    ("POST", r"/ai/(listening|commands|photos)", choose_model),
     ("GET", r"/voices", list_voices),
     ("POST", r"/voices", choose_voice),
     ("POST", r"/voices/try", try_voice),

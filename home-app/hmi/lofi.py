@@ -17,7 +17,7 @@ W, H = look.SIZE
 LEDGE, TRACK = 648, 560  # as in design/make_room.py
 DISC, DISC_AT = 236, (1122, 634)
 LABEL = 156  # the cover, where the edge of the record is 236
-TURN, IDLE_TURN = 32, 90  # seconds for one turn of the record: with music, and without
+TURN = 32  # seconds for one turn of the record while music plays
 FINE = 4
 TONES = {  # cat, cloud, train and its windows, how strong the lights are
     "dawn": ((214, 140, 84), (255, 206, 186), (92, 66, 104), (255, 226, 190), 0.55),
@@ -496,16 +496,19 @@ def turned(face, degrees):
 
 
 class Spin:
-    """How far the record has turned. A picture that comes late slows it for a moment, and never makes it jump."""
+    """How far the record has turned. A picture that comes late slows it for a moment, and never makes it jump.
+    It runs out when the music stops, and then stands still."""
 
     def __init__(self):
-        self.degrees, self.at, self.step, self.speed = 0, None, .08, 360 / IDLE_TURN
+        self.degrees, self.at, self.step, self.speed = 0, None, .08, 0
 
     def on(self, now, playing):
         gone = min(.3, max(0, now - self.at)) if self.at is not None else 0
         self.at = now
         self.step += (gone - self.step) * .12
-        self.speed += (360 / (TURN if playing else IDLE_TURN) - self.speed) * min(1, self.step * 2)  # gathers speed, runs out
+        self.speed += ((360 / TURN if playing else 0) - self.speed) * min(1, self.step * 2)  # gathers speed, runs out
+        if not playing and self.speed < .2:
+            self.speed = 0
         self.degrees = (self.degrees + self.step * self.speed) % 360
         return self.degrees
 
@@ -654,7 +657,7 @@ class Scene:
         self.zed = [self.letter("z", n) for n in range(6)]
         self.sheen, self.platter, self.cover, self.label = sheen(), platter(), None, None
         self.front, self.shown = None, {}
-        self.spin = Spin()
+        self.spin, self.still = Spin(), (None, 0, None)  # still: the label as it was last turned
         self.cups, self.poured, self.kind, self.skip, self.half = {}, -99, None, 0, None
         self.hearts = [heart(16 + 2 * n, (255, 120, 140), int(235 * (1 - n / 7))) for n in range(6)]
         self.glints = [glint(10 + 4 * n, 90 + 40 * n) for n in range(5)]
@@ -793,7 +796,10 @@ class Scene:
         if self.label is None:
             self.play(None)
         p["disc"] = self.platter, (DISC_AT[0] - DISC // 2, DISC_AT[1] - DISC // 2), True
-        image = turned(self.label, self.spin.on(now, playing))
+        degrees = self.spin.on(now, playing)
+        if self.still[:2] != (self.label, degrees):  # a record that stands still is not painted again
+            self.still = self.label, degrees, turned(self.label, degrees)
+        image = self.still[2]
         p["label"] = image, (DISC_AT[0] - image.get_width() // 2, DISC_AT[1] - image.get_height() // 2), True
         p["sheen"] = self.sheen, (DISC_AT[0] - DISC // 2, DISC_AT[1] - DISC // 2), True
         return p

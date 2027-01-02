@@ -29,7 +29,7 @@ Photos and bills go to the AI model chosen on the backend, which may be an onlin
 ## Finding your way on the screen
 
 **The sleep screen** is where SARA rests: the time, the weather, alerts, what is coming up, and a record
-that shows what Spotify plays. The sun is where it is in the sky, from the town's own sunrise to sunset, and at night
+that shows what Spotify plays and turns only while it does. The sun is where it is in the sky, from the town's own sunrise to sunset, and at night
 the moon takes its place, in its real phase. On the books stands chai or coffee, and after sunset other drinks too,
 a new one every half hour. Tap the cat, the plant, the glass, the books, the lights, the sky or the city. Any page goes back to it after 3 minutes without a touch.
 
@@ -38,13 +38,28 @@ the microphone hears your voice, and lie still in silence. If she can barely hea
 does not open the microphone; tap Talk for that. Tap her and the pages open in a circle around her. On
 every page her logo, top left, leads back to them; the moon, bottom left, goes to sleep.
 
-You can also just chat with her, or ask about the weather, a fact or a recipe. When she asks something back she
-goes on listening for about 8 seconds, up to 8 times in one talk; if nobody answers, she stops. A longer answer,
+You can also just chat with her, or ask about the weather, a fact or a recipe. One "Hey Sara" or
+one tap on Talk starts a whole talk: after each answer she listens again for about 8 seconds. It ends when nobody
+speaks, with "bas", "thank you" or "bye", or with Done. A longer answer,
 such as a recipe's steps, stands in a card under her reply that scrolls; only the short reply is read out.
 
 **People** have a first and a last name; SARA says the first one, and both when two people share it. She asks
 someone without a last name herself. Whoever is deleted and comes back is asked "Are you the Raj Sharma who was
 here before?". SARA answers in her own words, with moods of her own; that is part of her, not a setting.
+
+**Planner** is a month with a coloured dot for each kind of plan: reminders, the calendar's events, planned meals and food
+that expires. Tap a day to see it on the right, with what comes next below it. Tap a reminder there to finish, skip or
+delete it, or a meal to open it. Add makes a reminder for the chosen day; so does saying "remind me to call mom at 6". When one is due, SARA opens it on the screen, says it, and listens for "done" or "baad mein"; the
+music is silent meanwhile. An important one she asks about again until it is done. She never cuts in while someone
+talks or types. Times, on that page, sets the morning summaries and the quiet hours.
+
+**Cooking.** "What can I cook?" suggests up to three dishes from what is at home, for everyone or one person, and says
+what is missing. "Check a dish" does the same for one you name. A dish has its recipe, "Buy what's missing" for the
+shopping list, and "We made this", which takes what it used out of the stock after a yes. Below is the week's meal plan.
+Suggestions, new dishes, new recipes and plans each take one call to the AI model; opening the pages takes none.
+
+**Who is talking.** SARA can know people by their voice: on someone's page tap "Learn my voice" and read three
+sentences. When she isn't sure, she asks, with the names as buttons. The recordings stay on the Jetson.
 
 **Developer page.** It is hidden: tap the top right corner of the sleep screen seven times and type the
 code. It holds Wi-Fi, Bluetooth, the camera board, the live log, SARA's voice, "Connect a phone", the touch
@@ -75,7 +90,8 @@ the backend's README. Wi-Fi, the speaker, Spotify, the town and the wallpaper st
 
 ### Spotify
 SARA is a speaker in the Spotify app: play a song on a phone on the same Wi-Fi, tap the devices icon and pick SARA.
-The Music page shows the song and its cover, with pause, skip and volume. Set it up once:
+The Music page shows the song, its cover and its words, with pause, skip and volume. On the sleep screen the words
+move to the top right when the cards fade away. Set it up once:
 
 1. `sudo ./update.sh` installs Spotify's own player "Soloist" and a small sound server (PipeWire).
 2. With a Spotify Premium account, make a key at https://developer.spotify.com/dashboard/soloist
@@ -85,7 +101,7 @@ The Music page shows the song and its cover, with pause, skip and volume. Set it
 - On the sleep screen, tap the top left corner (the clock) for louder and the bottom left corner for quieter.
 - The song's words come from LRCLIB (https://lrclib.net), a free database: three lines, in time with the song. It is
   sent the song's name, singer and length, and nothing else. Not every song is there.
-- When you talk to SARA the music stops, and it goes on after her answer.
+- When you talk to SARA the music stops, and it goes on when the whole talk is over.
 - A Bluetooth speaker can't play music and listen at once, so "Hey Sara" waits while music plays on it. Tap Talk
   instead, or use a USB microphone.
 - Spotify's builds stop working after 90 days. `update.sh` gets the newest; the Music page says when it is needed.
@@ -104,6 +120,11 @@ play, pause and skip. For someone else's account, add them to the app under User
 
 `design/` holds the scripts that draw the scenes and the phone page's icon. `hmi/lofi.py` moves the sleep screen.
 
+### Typing
+
+A blinking cursor shows where the next letter goes. Tap in the words or drag along them to move it, or use the two
+arrow keys beside Delete.
+
 ## Where the inventory lives
 
 With `SARA_BACKEND_URL` and `SARA_BACKEND_TOKEN` in `~/sara/.env`, the inventory is the Jetson
@@ -115,8 +136,11 @@ passes each request on, so the backend's key never reaches a phone.
 | Inventory, + and − | `GET /products`, `GET /inventory`, `POST /inventory/lots`, `POST /inventory/products/{id}/use` |
 | Add an item, barcodes | `GET /barcodes/{code}`, `POST /products`, `PATCH /products/{id}` |
 | Shopping | `/shopping` |
-| Photos and bills (phone) | `/drafts`: read, check, then confirm into stock |
-| Spending (phone) | `GET /spending` |
+| Photos and bills | `/drafts`, `GET /stores`: read, check, then confirm into stock |
+| Spending (Shopping > Spending, and on a phone) | `GET /spending` |
+| Exact bill (Shopping > Cheapest way to buy) | `POST /shops/{app}/bill`: fills the app's cart, orders nothing. It asks before it replaces the cart in your phone's app (Instamart) |
+| Recent commands (Developer) | `GET /voice/history` |
+| AI models (Developer) | `GET /models`, `GET /ai/usage?days=7`, `PUT /settings` |
 | Running low (Home, and Shopping on a phone) | `GET /alerts` |
 | Who uses this phone | `GET /people`, then `?person=` with each command |
 | People | `/people`, `GET /predictions?person_id=` for what each person has left |
@@ -163,6 +187,17 @@ Reserve the camera's address in the router, or it can change after a power cut.
 To change the camera software later, edit `camera/sara_cam/sara_cam.ino` and run
 `camera/update-wifi.sh` on the laptop. No wires are needed.
 
+### Groceries from a photo
+
+On the Pi's screen: Camera (or Inventory > "Add by photo") > "Take photo" > "Add groceries" ("Only one thing" for a single item). The
+photo is then sent to the backend's AI model, which may be an online service; nothing is sent before
+that tap. Reading takes 10 to 60 seconds.
+
+"Check the groceries" lists what was found. Tap a line for its name, amount, price, best-before date
+and, for a personal thing, whose it is. "Not kept" counts as spending only. "Add a thing" is for
+something the photo missed, and "Add the bill" takes a photo of the bill, now or later. Nothing
+reaches the stock before "Put ... into stock"; unfinished lists wait under Camera > "To check".
+
 ## Phones
 
 The Pi's `~/sara/.env` also needs these two lines. The token is required.
@@ -194,6 +229,9 @@ To change the router's Wi-Fi password without losing the camera:
 `camera/logs.sh` shows the camera's log over Wi-Fi. The camera tries the saved Wi-Fi first, then
 the one built in from `secrets.h`. `CAMERA_IP` in `secrets.h` gives it a fixed address.
 
+## Android app
+
+`android/` is the phone page as an app, with "Hey Sara" on the phone. See `android/README.md`.
 
 ## Talk
 
@@ -225,8 +263,8 @@ The backend must answer this request within 45 seconds:
 
     POST /voice
     X-Sara-Token: <key>
-    Content-Type: audio/wav        16-bit mono; 16000 Hz from phones and USB microphones,
-                                   8000 Hz from a Bluetooth speaker
+    Content-Type: audio/wav        16-bit mono, 16000 Hz (8000 Hz from a Bluetooth
+                                   speaker only after "sudo ./mic-rate.sh 8")
 
     200 {"text": "do litre doodh add karo", "english": "add 2 litres of milk",
          "reply": "Add 2 L of Milk? Say yes or no.", "command_id": 12, "pending": true}
@@ -280,7 +318,12 @@ http://localhost:18070. Put your own keys in `~/.config/sara-local/keys.env`;
 ## Tests
 
     <backend's Python> tests/test_jetson.py <backend folder>     # this API in front of the real backend
-    docker run --rm --user $(id -u):$(id -g) -v $PWD/tests:/t:ro -v <pictures folder>:/out sara python3 /t/test_screen.py
+    <backend's Python> tests/test_jetson_planner.py <backend folder>     # reminders, the morning's summary, voices
+    <backend's Python> tests/test_jetson_meals.py <backend folder>     # cooking and the meal plan
+    <backend's Python> tests/test_jetson_drafts.py <backend folder>     # groceries from a photo, and their bill
+    for part in talk pages sleep plan cook more typing trip house; do     # the screen, in nine parts that may run side by side
+      docker run --rm --user $(id -u):$(id -g) -v $PWD/tests:/t:ro -v <pictures folder>:/out sara python3 /t/test_screen_$part.py
+    done
 
     python3 tests/test_speech.py     # the Pi service reading answers out, without a speaker
     python3 tests/test_player.py     # SARA as a Spotify speaker, with a pretend player
@@ -288,4 +331,4 @@ http://localhost:18070. Put your own keys in `~/.config/sara-local/keys.env`;
     python3 tests/test_host.py       # the live log, the wallpaper setting and the Pi's health
     python3 tests/test_bluetooth.py  # the speaker dropping and coming back, and "Hey Sara"
 
-`tests/test_phone.mjs` checks the phone page in Chrome. No test touches the real inventory.
+`tests/phone.sh <backend folder> <pictures folder>` checks the phone page in Chrome (add `app` for the Android one). No test touches the real inventory.

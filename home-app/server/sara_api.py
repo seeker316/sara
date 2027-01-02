@@ -40,6 +40,11 @@ import jetson
 from common import ApiError, clean_barcode, clean_name, number
 
 try:
+    import voice_music  # choosing music by voice; not everyone has this file
+except ImportError:
+    voice_music = None
+
+try:
     import zbar  # only needed to read barcodes from phone photos
 except ImportError:
     zbar = None
@@ -50,6 +55,8 @@ BACKEND, BACKEND_TOKEN = jetson.URL, jetson.TOKEN
 if BACKEND:
     around.tell_jetson = jetson.set_home
     jetson.after_reset.append(around.share_place_again)
+    if voice_music:
+        jetson.can_play[0] = voice_music.is_on
 UNITS = ("pcs", "kg", "g", "L", "ml", "pack")
 FOOD_FACTS = os.environ.get("SARA_FOOD_FACTS", "https://world.openfoodfacts.org") + (
     "/api/v2/product/{}.json?fields=product_name,product_name_en,brands,quantity,categories_tags")
@@ -285,15 +292,15 @@ def finish_shopping(db, _body, entry_id):
     return {"ok": True}
 
 
-def relay_voice(_db, body, person=None):
+def relay_voice(_db, body, person=None, screen=False):
     """Passes one recorded command (a WAV file) to the backend and returns what it understood."""
     if body[:4] != b"RIFF" or body[8:12] != b"WAVE":
         raise ApiError(400, "Expected a WAV recording")
     if not BACKEND:
         raise ApiError(503, "The Jetson backend is not set up yet.")
     jetson.low.clear()
-    request = urllib.request.Request(BACKEND + jetson.voice_path("/voice", person), body, {
-        "Content-Type": "audio/wav", "X-Sara-Token": BACKEND_TOKEN, "Accept": "application/json"})
+    request = urllib.request.Request(BACKEND + jetson.voice_path("/voice", person), body, dict({
+        "Content-Type": "audio/wav", "X-Sara-Token": BACKEND_TOKEN, "Accept": "application/json"}, **jetson.music_header(screen)))
     try:
         with urllib.request.urlopen(request, timeout=45) as response:
             return jetson.heard(json.loads(response.read(100000).decode()))
@@ -315,6 +322,11 @@ def relay_voice(_db, body, person=None):
         raise ApiError(502, "Can't reach the Jetson backend.")
 
 
+def relay_screen(db, body):
+    """The same from SARA's own screen, which has a player: there, music may be asked for too."""
+    return relay_voice(db, body, screen=True)
+
+
 def health(db, _body):
     return {"ok": True, "items": db.execute("SELECT COUNT(*) FROM products").fetchone()[0]}
 
@@ -326,7 +338,7 @@ ROUTES = [
     ("POST", r"/items/(\d+)/adjust", adjust_item),
     ("GET", r"/barcode/([0-9]{1,20})", look_up_barcode),
     ("POST", r"/scan/([0-9]{1,4})x([0-9]{1,4})", scan_picture),
-    ("POST", r"/voice(?:\?person=(\d{1,9}))?", relay_voice),
+    ("POST", r"/voice(?:\?person=(\d{1,9}))?", relay_voice), ("POST", r"/voice/screen", relay_screen),
     ("GET", r"/shopping", list_shopping),
     ("POST", r"/shopping", add_shopping),
     ("POST", r"/shopping/(\d+)/done", finish_shopping),
@@ -343,8 +355,8 @@ def choose_emoji(_db, body, product_id):
     return emojis.choose_for_item(body, product_id)
 
 
-ROUTES += [("GET", r"/emojis", list_emojis), ("POST", r"/items/(\d+)/emoji", choose_emoji)] + around.ROUTES
-RAW = (scan_picture, relay_voice, list_emojis, choose_emoji) + tuple(route[2] for route in around.ROUTES)  # these don't use the inventory's database
+ROUTES += [("GET", r"/emojis", list_emojis), ("POST", r"/items/(\d+)/emoji", choose_emoji)] + around.ROUTES + (voice_music.ROUTES if voice_music else [])
+RAW = (scan_picture, relay_voice, relay_screen, list_emojis, choose_emoji) + tuple(route[2] for route in around.ROUTES + (voice_music.ROUTES if voice_music else []))  # these don't use the inventory's database
 
 
 def on_jetson(func):
@@ -423,8 +435,9 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length", 0))
             except ValueError:
                 raise ApiError(400, "Bad length")
-            raw = self.path.split("?")[0] in ("/voice", "/drafts") or self.path.startswith("/scan/")
-            limit = 20000000 if self.path == "/drafts" and BACKEND else 4000000 if raw else 10000
+            raw = self.path.split("?")[0] in ("/voice", "/voice/screen", "/drafts") or self.path.startswith("/scan/") or bool(
+                re.match(r"^/(people/\d{1,9}/voice|drafts/\d{1,9}/bill)$", self.path))
+            limit = 20000000 if re.match(r"^/drafts(/\d{1,9}/bill)?$", self.path) and BACKEND else 4000000 if raw else 10000
             if not 0 <= length <= limit:
                 raise ApiError(413, "Request too large")
             body = self.rfile.read(length)
@@ -451,7 +464,7 @@ class Handler(BaseHTTPRequestHandler):
                     return result
                 finally:
                     db.close()  # rolls back if we did not commit
-        if not BACKEND and re.match("^/(drafts|spending|voice/|voices|speech/|people|alerts|undo$|reset|plan$|apps|tastes/|questions|items/[0-9]+/share)", self.path):
+        if not BACKEND and re.match("^/(drafts|stores$|spending|voice/|voices|commands$|ai(/|$)|speech/|people|alerts|reminders|announcements|meals/|times$|undo$|reset|plan$|apps|tastes/|questions|items/[0-9]+/share)", self.path):
             raise ApiError(503, "This needs the Jetson backend.")
         raise ApiError(404, "Not found")
 

@@ -9,10 +9,12 @@ Settings (environment variables):
 """
 import base64
 import bisect
+import calendar
 import datetime
 import hmac
 import http.client
 import io
+import itertools
 import json
 import math
 import os
@@ -34,7 +36,7 @@ import emojis
 import lofi
 import look
 import panel
-from look import ACCENT, BG, MUTED, ON_ACCENT, PANEL, RAISED, TEXT, WARN
+from look import ACCENT, BG, GOOD, MUTED, ON_ACCENT, PANEL, RAISED, TEXT, WARN
 
 API = os.environ.get("SARA_API_URL", "http://localhost:8080").rstrip("/")
 TOKEN = os.environ.get("SARA_TOKEN", "")
@@ -49,15 +51,15 @@ W, H = 1280, 800
 RAIL = 88  # the strip on the left of a page, with SARA, Talk and the way back to the sleep screen
 PAGE_X = RAIL + 32  # where a page starts
 MIDDLE = 640, 372  # where SARA is on her own screen
-SARA_BOX = 250, 30, 780, 672  # everything there that moves
+SARA_BOX = 250, 30, 780, 684  # everything there that moves
 RING = 262  # how far from her the pages are
 REVEAL = 0.32  # seconds for a page to open from where it was touched
-SLEEP_AFTER, TYPING_SLEEP_AFTER = 180, 600  # seconds without a touch
+SLEEP_AFTER, TYPING_SLEEP_AFTER, COOKING_SLEEP_AFTER = 180, 600, 2700  # seconds without a touch
 REFRESH_SECONDS = 10
 PIN = os.environ.get("SARA_DEV_PIN") or "1234"  # digits only
 LOCK_AFTER = 600  # seconds without a touch
-DEVELOPER = ("Developer", "Wifi", "Password", "Sound", "Voice", "Esp", "Logs", "Phone", "Touch", "Reset", "Approve", "Codes")
-TYPING = ("Add", "Name", "Remove", "Taste", "Write", "Number", "Password", "Spotify")
+DEVELOPER = ("Developer", "Wifi", "Password", "Sound", "Voice", "Esp", "Logs", "Phone", "Touch", "Reset", "Approve", "Codes", "Recent", "Models")
+TYPING = ("Draft", "Line", "Trip", "Add", "Name", "Remove", "Taste", "Write", "Number", "Password", "Spotify")
 LINKS = [("backend", "Jetson backend", "server"), ("server", "SARA server", "home"), ("internet", "Internet", "globe"),
          ("wifi", "Wi-Fi", "wifi"), ("speaker", "Bluetooth speaker", "bluetooth"), ("mic", "\"Hey Sara\"", "mic"),
          ("camera", "ESP32 camera", "camera"), ("pi", "Raspberry Pi", "chip")]
@@ -69,9 +71,10 @@ STEPS = {"pcs": 1, "kg": 0.5, "g": 100, "L": 0.5, "ml": 100}
 SHELF = [("No expiry", None), ("3 days", 3), ("1 week", 7), ("1 month", 30), ("6 months", 180)]
 KEYS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
 NUMBERS = ["123", "456", "789", ".0,"]
-SYMBOLS = ["1234567890", "@#$%&*-_+=", "!?.,:;/\\|~", "()[]{}<>^", "'\"`"]
+SYMBOLS = ["1234567890", "@#$%&*-_+=", "!?.,:;/\\|~", "()[]{}<>^'", "\"`"]
 ROW = 84  # height of one row in a list
 READING = "Reading it out"
+UNCLEAR = "I didn't catch that. Try again."
 BRAND = "Dynamic Labs"
 SPLASH_SECONDS = 3
 FEELINGS = [("Loved it", 2), ("Liked it", 1), ("Didn't like it", -1), ("Hated it", -2)]
@@ -91,11 +94,19 @@ def call(path, body=None, timeout=20):
 
 SCRIPTS = [("\u0900", "\u097f", "Deva", "NotoSerifDevanagari"), ("\u0a00", "\u0a7f", "Guru", "NotoSerifGurmukhi")]  # the song's words
 VERSE_AT = 1240, 404, 740  # on the sleep screen: where the words end on the right, their middle line, and how wide they may be
+VERSE_UP = 122  # their middle line once the cards are gone and the top is free
+VERSES = 420, 78, 640  # on the Music page: the middle line, from line to line, and how wide the words may be
 HEARD_LATER = 600  # ms from the player to the speaker, so that a line shows when it is heard
 CARDS, SWIPE = ((484, 36, 372, 218), (872, 36, 372, 218)), (530, 720, 220, 64)  # on the sleep screen
 LOUDER, QUIETER = (0, 0, 470, 210), (0, 670, 430, 130)  # its top and bottom left corners
 SOFT = 14  # room around the song's words for their shadow
-ROUNDS = 8  # how often SARA listens again by herself in one talk
+ROUNDS = 20  # how often SARA listens again by herself in one talk
+# Said alone, these end a talk.
+GOODBYE = re.compile(r"(ok(ay)?|no|nahi|nahin|theek hai|ठीक है|नहीं)?\W*(thanks|thank you( so much| very much)?|(good ?)?bye( bye)?|that'?s (all|it)|"
+                     r"nothing( else)?|stop|bas( karo)?|shukriya|dhanyavaa?d|kuch nahin?|बस( करो)?|शुक्रिया|धन्यवाद|थैंक यू|बाय|कुछ नहीं)\W*(sara|सारा)?\W*", re.I)
+REPEATS = [("none", "Once"), ("daily", "Every day"), ("weekdays", "Weekdays"), ("weekly", "Every week"), ("monthly", "Every month"), ("yearly", "Every year")]
+MEAL_AT = {"breakfast": "08:00", "lunch": "13:00", "snack": "17:00", "dinner": "20:00"}  # its place among the plans of a day
+ANNOUNCE_SECONDS = 30  # how often SARA is asked whether she has something to say by herself
 AWAKE = 6  # how many seconds the sleep screen's cards stay after a touch, before they fade away
 
 
@@ -112,10 +123,19 @@ def fetch(path, body=None, timeout=20, kind="application/json"):
         raise ApiError(message)
 
 
+def send_photo(path, photo, field="files", **values):
+    """Sends a photo through the inventory server to the Jetson backend, which has the AI read it."""
+    mark = "sara" + os.urandom(12).hex()
+    parts = [('Content-Disposition: form-data; name="{}"'.format(name), str(value).encode()) for name, value in values.items()]
+    parts.append(('Content-Disposition: form-data; name="{}"; filename="photo.jpg"\r\nContent-Type: image/jpeg'.format(field), photo))
+    body = b"".join("--{}\r\n{}\r\n\r\n".format(mark, head).encode() + data + b"\r\n" for head, data in parts) + "--{}--\r\n".format(mark).encode()
+    return json.loads(fetch(path, body, 180, "multipart/form-data; boundary=" + mark))
+
+
 def send_voice(audio):
     """Sends a recording through the inventory server to the Jetson backend."""
     try:
-        return json.loads(fetch("/voice", audio, 60, "audio/wav"))
+        return json.loads(fetch("/voice/screen", audio, 60, "audio/wav"))
     except (OSError, ValueError):
         raise ApiError("Can't reach the inventory server.")
 
@@ -165,9 +185,30 @@ def amount(value, unit):
     return "{:g} {}".format(round(value, 3), unit)
 
 
+def local_time(text):
+    """The Jetson's time as this clock shows it."""
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+
+
+def later(clock, minutes, end="23:59"):
+    """"08:00" some minutes later or earlier, round the clock when end is midnight."""
+    limit = int(end[:2]) * 60 + int(end[3:]) + 1
+    now = (int(clock[:2]) * 60 + int(clock[3:]) + minutes) % limit
+    return "{:02}:{:02}".format(now // 60, now % 60)
+
+
 def called(person):
     """What SARA calls someone: "Raj", or the full name when two people are called that."""
     return person.get("short") or person["name"]
+
+
+class Turn(threading.Event):
+    """One talk with SARA, until it is set. The number tells the Pi's service which talk is meant."""
+    count = itertools.count(1)
+
+    def __init__(self):
+        super().__init__()
+        self.number = next(self.count)
 
 
 class Mixed:
@@ -223,11 +264,15 @@ class App:
         self.room, self.room_key, self.sara_key, self.steps = None, None, None, {}  # the sleep screen's scene, and what is written on it
         self.around, self.music, self.cover, self.cover_url = {}, {}, None, ""  # weather, events; what Spotify plays
         self.discs, self.loud = {}, 0
+        self.changed_at = None  # when the last command that changed something was answered
         self.details = None, []  # the longer answer on the Talk page, and its lines
         self.joining, self.join_code = {}, None  # connecting Spotify
         self.lyrics, self.verse = {"song": None, "lines": []}, {"at": None, "since": 0}  # the song's words, and the line being sung
         self.volume, self.volume_sent, self.volume_at = None, True, -99  # chosen here, until the player says the same
         self.cards, self.awake_at, self.shine, self.shine_at = {}, -99, 0, 0  # the sleep screen's cards, when it was touched, how bright they are
+        self.lifted = 0  # how far the song's words have moved up to where the cards were, 0 to 1
+        self.sung = {}  # pictures of the song's lines, only the last few: they are large
+        self.aside, self.aside_at, self.verses_at = 0, -99, -99  # the Music page: 1 when the record is on the left, beside the words
         self.approval = {}  # restoring defaults: what was typed, and until when the codes work. Never kept longer than its pages
         self.voice_levels, self.voice_peak, self.listened = [], 0, 0  # what the microphone hears, and since when
         self.unlocked, self.touched, self.corner_taps = False, time.monotonic(), []  # the Developer page
@@ -239,11 +284,22 @@ class App:
         self.wake = pygame.event.custom_type()
         self.jobs = queue.Queue()
         self.running = True
+        self.behind, self.slid = 0, 0  # typing: how many letters are after the cursor; how far a long line has moved left
+        self.period, self.group, self.job = "month", None, "commands"  # shown on Spending, Exact bill and AI models
+        self.caret, self.under, self.places = None, None, None  # the cursor on the screen, what is under it, where a finger can put it
         self.page, self.offset = "Sleep", 0  # offset: how far a list is scrolled, in pixels
         self.view, self.reach = None, 0  # where the list on this page is, and how far it can scroll
         self.finger, self.speed = None, 0  # the finger on the list; pixels a second after it lets go
         self.filters, self.choosing = {}, None  # what a list shows; the filter being chosen now
         self.items, self.shopping, self.low, self.people = [], [], [], []
+        self.reminders, self.whose, self.new = [], None, {}  # the planner: all of them, whose are shown, the one being made
+        self.day = datetime.date.today()  # the planner: the chosen day, the month around it, the reminder that was tapped
+        self.month, self.entry = self.day.replace(day=1), None
+        self.asked, self.plans = {}, {}  # lists asked for again now and then: what and when, and the last answer
+        self.meal, self.eater, self.dish = None, None, None  # cooking: which meal, for whom, the dish being looked at
+        self.hours, self.saving = {}, set()  # times of day chosen on the Times page, and those still being sent
+        self.told = {}  # what SARA has said by herself, and when
+        self.sentence, self.learnt = 0, ""  # learning a voice: which sentence, and what came of the last one
         self.person, self.things = None, None  # the person whose page is open
         self.names, self.part = ["", ""], 0  # typing a first and a last name; which of them
         self.item, self.voices = None, None
@@ -256,6 +312,8 @@ class App:
         self.toast, self.toast_until = "", 0
         self.hits, self.dots = [], []
         self.photo, self.photo_time, self.photo_busy, self.light = None, "", False, False
+        self.shot = None  # the last photo as the camera sent it, for SARA to read
+        self.trip, self.item_line, self.about, self.bill_for = None, None, {}, None  # groceries being checked; one of them; who shopped and where; which list the next photo is the bill of
         self.live = None  # the running live view or scan, or None
         self.code, self.looking, self.qr = "", False, None
         self.busy = ""  # what the Pi service is doing now
@@ -272,6 +330,7 @@ class App:
         threading.Thread(target=self.watch_around, daemon=True).start()
         threading.Thread(target=self.watch_music, daemon=True).start()
         threading.Thread(target=self.watch_voice, daemon=True).start()
+        threading.Thread(target=self.watch_announcements, daemon=True).start()
 
     # ---- talking to the API (background thread, so touch never freezes) ----
     def worker(self):
@@ -294,7 +353,7 @@ class App:
             try:
                 result["items"], result["shopping"] = call("/items"), call("/shopping")
                 result["online"], result["problem"] = True, ""
-                for part, path in (("low", "/alerts"), ("people", "/people"), ("questions", "/questions")):
+                for part, path in (("low", "/alerts"), ("people", "/people"), ("questions", "/questions"), ("reminders", "/reminders")):
                     try:
                         result[part] = call(path)
                     except ApiError:
@@ -412,11 +471,12 @@ class App:
         self.go("Talk")
         self.drop_talk()
         self.stop_live()
-        turn = self.turn = threading.Event()
+        turn = self.turn = Turn()
         self.talk = {"state": "listening" if called else "starting"}
 
         def work():
             try:
+                self.hold_music(turn)
                 if not called:
                     host("voice_start", 20)
                 if turn.is_set():
@@ -440,14 +500,24 @@ class App:
 
     def converse(self, turn, answer):
         """Shows the answer. While SARA has a question, listens for the reply: a name, yes or no, a chat's answer."""
-        for n in range(20):  # a chat has at most 8 questions, some with a yes or no
-            if not (answer["pending"] or answer["asks"]) or n >= ROUNDS and not answer.get("chat"):
+        misses = 0
+        for _ in range(ROUNDS):
+            if answer.get("music"):
+                return self.grant_music(turn, answer)
+            chat = answer.get("chat")
+            if chat and not chat["open"] and not answer["asks"] or not answer["pending"] and not (chat and chat["open"]) and any(
+                    GOODBYE.fullmatch((answer.get(k) or "").strip()) for k in ("text", "english")):
                 break
+            self.hold_music(turn)
             if self.reads_out(answer):  # all of it before listening, or SARA hears itself
                 self.show_and_read(turn, answer, hearing=READING)
             if turn.is_set():
                 return
             question, answer = answer, self.hear_decision(turn, answer)
+            if answer is question and self.missed == UNCLEAR and misses < 2 and not turn.is_set():
+                misses += 1  # someone spoke, but it was not clear: listen again, without reading the answer again
+                answer = dict(question, speech=None)
+                continue
             if answer is question:
                 silent = self.missed.startswith("I didn't")  # small talk needs no answer, so nothing is wrong then
                 self.post({"turn": turn, "talk": dict(answer, hearing=None),  # it has been read out
@@ -455,17 +525,40 @@ class App:
                 return
         self.show_and_read(turn, answer)
 
+    def grant_music(self, turn, answer):
+        """Music was asked for: finds it, says so, and plays it when SARA has finished. This ends the talk."""
+        wish, chosen = answer["music"], {}
+        answer = dict(answer, asks=False, pending=False, chat=None)
+        if wish["do"] == "play":
+            self.hold_music(turn)
+            try:
+                chosen = call("/music/find", {k: wish.get(k) for k in ("name", "artist", "kind", "mine")}, 30)
+            except ApiError as e:
+                return self.show_and_read(turn, dict(answer, reply=str(e), speech=None))  # what she would say is not true
+            answer["reply"] = "Playing {}{}.".format(chosen["title"], " by " + chosen["by"] if chosen["by"] else "")
+        if turn.is_set():
+            return
+        self.show_and_read(turn, answer)
+        if turn.is_set():
+            return
+        try:
+            host("music_wish", 20, talk=turn.number, do=wish["do"], uri=chosen.get("uri"), level=wish.get("level"))
+        except (ApiError, OSError, ValueError) as e:
+            self.post({"say": str(e) if isinstance(e, ApiError) else "The music did not start."})
+        self.ask_music()
+
     def speak_in_chat(self):
         """The Speak button: the question stays on the screen while SARA listens."""
         if self.busy:
             return
         question = dict(self.talk, speech=None)
         self.drop_talk()
-        turn = self.turn = threading.Event()
+        turn = self.turn = Turn()
         self.talk = dict(question, hearing="Getting the microphone ready")
 
         def work():
             try:
+                self.hold_music(turn)
                 answer = self.hear_decision(turn, question)
                 if answer is question:
                     self.post({"turn": turn, "talk": question, "toast": self.missed})
@@ -496,6 +589,8 @@ class App:
             print("Not read out:", e, flush=True)
         if self.voice is turn:
             self.voice = None
+            if "hearing" not in more:
+                self.hold_music(turn, False)  # that was the last answer
 
     def stop_reading(self):
         if not self.voice:
@@ -512,15 +607,15 @@ class App:
 
     def hear_decision(self, turn, question):
         """Listens once for the answer. If nothing is said, returns the same question, and self.missed says why."""
-        self.missed = "I didn't catch that. Try again."
+        self.missed = UNCLEAR
         self.post({"turn": turn, "talk": dict(question, hearing="Getting the microphone ready")})
         try:
             host("voice_start", 20)
             if turn.is_set():
                 host("voice_stop", 5)
                 return question
-            self.post({"turn": turn, "talk": dict(question, hearing="Listening for yes or no" if question["pending"]
-                                                   else "Listening for your answer")})
+            self.post({"turn": turn, "talk": dict(question, hearing="Listening for yes or no" if question["pending"] and not question.get("no_means") else
+                                                   "Listening for your answer" if question["asks"] or question["pending"] else "Listening. Say more, or stay quiet to finish.")})
             audio = base64.b64decode(host("voice_finish", 40)["audio"])
         except (ApiError, OSError, ValueError, KeyError) as e:
             print("No spoken answer:", repr(e), flush=True)
@@ -541,20 +636,27 @@ class App:
     def tell_sara(self, text):
         """The same as saying it. SARA still asks before it changes anything."""
         self.go("Talk")
-        self.ask_backend(text, "/voice/text", {"text": text})
+        self.ask_backend(text, "/voice/text", {"text": text, "screen": True})
 
     def ask_backend(self, said, path, body, chat=None):
         """chat: the chat this is part of, so its page stays on the screen."""
-        self.drop_talk()  # it may still be listening for a spoken answer
-        turn = self.turn = threading.Event()
+        going = bool(self.turn and self.talk.get("hearing"))  # a button in the middle of a spoken talk: it goes on
+        self.drop_talk()
+        turn = self.turn = Turn()
         self.talk = {"state": "answer", "text": said, "reply": "One moment", "chat": chat}
 
         def work():
             try:
+                if going:
+                    self.hold_music(turn)
                 result = call(path, body, timeout=60)
                 if chat and not result.get("chat"):  # that was the last question
                     result["chat"] = dict(chat, open=False)
-                self.show_and_read(turn, dict(result, state="answer", text=said, asked_at=time.monotonic()))
+                answer = dict(result, state="answer", text=said, asked_at=time.monotonic())
+                if going or answer.get("music"):
+                    self.converse(turn, dict(answer, pending=bool(answer.get("pending")), asks=bool(answer.get("asks"))))
+                else:
+                    self.show_and_read(turn, answer)
             except ApiError as e:
                 self.post({"turn": turn, "talk": {"state": "problem", "reply": str(e)}})
             except (OSError, ValueError, KeyError):
@@ -569,8 +671,29 @@ class App:
                 pass  # it stops by itself after a few seconds
         threading.Thread(target=work, daemon=True).start()
 
+    def hold_music(self, turn, on=True):
+        """Music stays silent for the whole talk, also while SARA thinks. It comes back when the talk is over."""
+        def work():
+            try:
+                host("talk_hold", 5, talk=turn.number, on=on)
+            except (ApiError, OSError, ValueError):
+                pass
+        if on:
+            work()
+            on = not turn.is_set()  # dropped just now
+        if not on:
+            threading.Thread(target=work, daemon=True).start()
+
+    def end_talk(self):
+        """Done: SARA stops listening or reading, and her answer stays on the screen."""
+        shown = dict(self.talk, hearing=None)
+        self.drop_talk()
+        self.talk = shown
+
     def drop_talk(self):
         self.stop_reading()
+        if self.turn:
+            self.hold_music(self.turn, False)
         if self.turn:
             self.turn.set()
             self.turn = None
@@ -584,7 +707,12 @@ class App:
         self.talk = result["talk"]
         if result.get("toast"):
             self.show_toast(result["toast"])
+        if self.talk.get("changed") and self.talk.get("asked_at") != self.changed_at:
+            self.changed_at = self.talk.get("asked_at")
+            self.jobs.put(None)  # show the change now; the talk may go on for a while
         if self.talk["state"] in ("answer", "problem") and not self.talk.get("hearing"):
+            if self.voice is not self.turn:  # else when it has been read out
+                self.hold_music(self.turn, False)
             self.turn = None
             self.jobs.put(None)  # show any change to the inventory now
 
@@ -633,8 +761,8 @@ class App:
 
         def work():
             with self.camera("/capture") as response:
-                return {"photo": self.picture(response.read(2000000),
-                                              response.headers.get("Content-Length"))}
+                data = response.read(2000000)
+                return {"photo": self.picture(data, response.headers.get("Content-Length")), "shot": data}
         self.in_background(work)
 
     def set_light(self, on):
@@ -770,6 +898,12 @@ class App:
             if result["called"]:
                 self.start_talk(called=True)
             return
+        if "announce" in result:
+            self.announce(result["announce"], result["over"])
+            return
+        if "learnt" in result:
+            self.receive_learnt(result)
+            return
         if "talk" in result:
             self.receive_talk(result)
             return
@@ -828,7 +962,7 @@ class App:
         if "live" in result and result["live"] is not self.live:
             return  # left over from a live view that was already stopped
         if "frame" in result:
-            self.photo, self.photo_time = result["frame"], ""
+            self.photo, self.photo_time, self.shot = result["frame"], "", None
         elif "looking" in result:
             self.looking = True
         elif "scanned" in result:
@@ -838,7 +972,7 @@ class App:
                 self.fill_form(result["scanned"])
         elif "photo" in result:
             self.photo_busy = False
-            self.photo, self.photo_time = result["photo"], datetime.datetime.now().strftime("%H:%M:%S")
+            self.photo, self.photo_time, self.shot = result["photo"], datetime.datetime.now().strftime("%H:%M:%S"), result["shot"]
         elif "light" in result:
             self.light = result["light"]
         elif "error" in result:
@@ -855,10 +989,10 @@ class App:
         self.online, self.problem = result["online"], result["problem"]
         if self.online:
             self.items, self.shopping, self.low = result["items"], result["shopping"], result["low"]
-            self.people, self.questions = result["people"], result["questions"]
+            self.people, self.questions, self.reminders = result["people"], result["questions"], result["reminders"]
             if self.person:  # renamed or deleted, perhaps by someone else
                 self.person = next((p for p in self.people if p["id"] == self.person["id"]), None)
-                if not self.person and self.page in ("Person", "Name", "Remove", "Tastes", "Taste", "About"):
+                if not self.person and self.page in ("Person", "Name", "Remove", "Tastes", "Taste", "About", "Learn"):
                     self.go("People")
         done = result.get("done") or ""
         if done == "/items" and self.page == "Add":
@@ -875,14 +1009,15 @@ class App:
         if result.get("toast"):
             self.show_toast(result["toast"])
 
-    def load(self, name, path, body=None, wait=20, then=None):
-        """Asks the server for what a page shows: self.loaded[name] is None, then the answer or an ApiError."""
+    def load(self, name, path, body=None, wait=20, then=None, ask=None):
+        """Asks the server for what a page shows: self.loaded[name] is None, then the answer or an ApiError.
+        ask: another way to get the answer than call()."""
         mine = self.loading[name] = object()
         self.loaded[name] = None
 
         def work():
             try:
-                value = call(path, body, wait)
+                value = ask() if ask else call(path, body, wait)
             except ApiError as e:
                 value = e
             except (OSError, ValueError):
@@ -1124,10 +1259,91 @@ class App:
         """Where typed letters appear."""
         rect = self.typing = pygame.Rect(rect)
         look.outline(self.screen, ACCENT, PANEL, rect, 16)
-        self.text(value or hint, rect.x + 22, rect.centery, size, TEXT if value else MUTED, anchor="midleft",
-                  width=rect.w - (220 if note else 44))
+        self.line(rect, value, hint, size, rect.w - (220 if note else 44))
         if note:
             self.text(note, rect.right - 20, rect.centery, 20, MUTED, anchor="midright")
+
+    # ---- the cursor. It is kept as the number of letters after it, so that typing never has to move it ----
+    def line(self, rect, value, hint, size, room):
+        """One line being typed, moved so that the cursor can be seen."""
+        rect, font = pygame.Rect(rect), self.font_for(value, size)
+        at, wide = font.size(value[:len(value) - min(self.behind, len(value))])[0], font.size(value)[0]
+        self.slid = max(0, min(max(self.slid, at - room), at - (40 if at > 40 else at), wide - room))
+        x, clip = rect.x + 22, self.screen.get_clip()
+        if value:
+            self.screen.set_clip(pygame.Rect(x - 2, rect.y, room + 6, rect.h).clip(clip))
+            self.text(value, x - self.slid, rect.centery, size, TEXT, anchor="midleft")
+            self.screen.set_clip(clip)
+        else:
+            self.text(hint, x + 4, rect.centery, size, MUTED, anchor="midleft", width=room - 4)
+        self.draw_caret(x + at - self.slid, rect.centery, size)
+        self.touch_text(rect, [(value, 0, x - self.slid, rect)], len(value), size)
+
+    def lines(self, box, value, hint, size):
+        """A sentence being typed, on two lines. A longer one moves up with the cursor."""
+        font, room, rows, start = self.font_for(value, size), box.w - 48, [], 0
+        while True:  # unlike wrap(), this keeps every space, because the cursor counts them
+            end = start
+            while end < len(value) and font.size(value[start:end + 1])[0] <= room:
+                end += 1
+            if end < len(value) and " " in value[start:end]:
+                end = value.rindex(" ", start, end) + 1
+            rows.append((start, value[start:end]))
+            if end >= len(value):
+                break
+            start = max(end, start + 1)
+        at = len(value) - min(self.behind, len(value))
+        here = max(n for n, (first, _) in enumerate(rows) if first <= at)
+        top = max(0, min(here, len(rows) - 2))
+        if not value:
+            self.text(hint, box.x + 28, box.y + 37, size, MUTED, anchor="midleft", width=room)
+        seen = []
+        for n, (first, words) in enumerate(rows[top:top + 2]):
+            place = pygame.Rect(box.x, box.y + 18 + n * 40, box.w, 38)
+            if words:
+                self.text(words, box.x + 24, place.centery, size, TEXT, anchor="midleft")
+            seen.append((words, first, box.x + 24, place))
+            if n + top == here:
+                self.draw_caret(box.x + 24 + font.size(words[:at - first])[0], place.centery, size)
+        self.touch_text(box, seen, len(value), size)
+
+    def draw_caret(self, x, y, size):
+        self.caret = pygame.Rect(x - 1, y - int(size * .62), 3, int(size * 1.24))
+        self.under = self.screen.subsurface(self.caret.clip(self.screen.get_rect())).copy()
+        self.screen.fill(ACCENT, self.caret)
+
+    def hide_caret(self):
+        self.screen.blit(self.under, self.caret)
+        self.show([self.caret.clip(self.screen.get_rect())])
+
+    def touch_text(self, rect, rows, count, size):
+        """A finger on the text puts the cursor there. rows: the words, the number of their first letter, where they start, and their place."""
+        def place(pos):
+            words, first, left, _ = min(rows, key=lambda row: abs(row[3].centery - pos[1]))
+            font = self.font_for(words, size)
+            near = min(range(len(words) + 1), key=lambda n: abs(left + font.size(words[:n])[0] - pos[0]))
+            self.behind = count - first - near
+        self.places = pygame.Rect(rect), place
+        self.hits.append((pygame.Rect(rect), lambda: place(self.touch)))
+
+    def insert(self, words, key, most=None):
+        """The words with the key typed at the cursor."""
+        at = len(words) - min(self.behind, len(words))
+        if most is not None and len(words) + len(key) > most:
+            return words
+        return words[:at] + key + words[at:]
+
+    def rub(self, words):
+        """The words without the letter before the cursor."""
+        at = len(words) - min(self.behind, len(words))
+        return words[:max(0, at - 1)] + words[at:]
+
+    def arrows(self, x, y, wide, high, count):
+        """The two keys that move the cursor by one letter. count: how many letters there are."""
+        self.behind = min(self.behind, count)
+        for n, (name, icon, step) in enumerate((("Cursor left", "back", 1), ("Cursor right", "forward", -1))):
+            self.button((x + n * (wide + 8), y, wide, high), name, lambda step=step: setattr(self, "behind", min(count, max(0, self.behind + step))),
+                        size=26, key=True, icon=icon, bare=True)
 
     def row(self, x, y, w, label="", action=None, reach=None):
         """One line of a list. action: for a tap on it, as far as `reach` from the left."""
@@ -1135,7 +1351,7 @@ class App:
         look.card(self.screen, RAISED if lit else PANEL, (x, y, w, 76), 16)
 
     # ---- the whole screen ----
-    PARTS = [("Home", "home"), ("Inventory", "jar"), ("Shopping", "bag"), ("People", "people"), ("Camera", "camera"),
+    PARTS = [("Home", "home"), ("Inventory", "jar"), ("Shopping", "bag"), ("People", "people"), ("Planner", "calendar"), ("Cooking", "pot"), ("Camera", "camera"),
              ("Music", "music"), ("Wallpaper", "picture")]
 
     def draw(self):
@@ -1160,15 +1376,16 @@ class App:
 
     def time_pictures(self, cost):
         """Writes once in the log how quick the moving pages are on this computer."""
-        steps = self.steps.setdefault(self.page, [])
+        page = self.page
+        steps = self.steps.setdefault(page, [])
         if len(steps) < 60:
             steps.append(cost)
             if len(steps) == 60:
-                print("{}: {:.0f} ms a picture, the slowest {:.0f} ms".format(self.page, sorted(steps)[30], max(steps)), flush=True)
+                print("{}: {:.0f} ms a picture, the slowest {:.0f} ms".format(page, sorted(steps)[30], max(steps)), flush=True)
 
     def draw_page(self, scene, now):
         """Returns the places that changed, or None for all of the screen."""
-        self.hits, self.view, self.pause, self.typing = [], None, 1000, None
+        self.hits, self.view, self.pause, self.typing, self.caret, self.places = [], None, 1000, None, None, None
         if self.page == "Sleep":
             return self.page_sleep(scene, now)
         self.room_key = None  # the sleep screen is painted anew next time
@@ -1194,7 +1411,7 @@ class App:
     def draw_toast(self, now):
         if self.toast and now < self.toast_until:
             # Over the text field where there is one, so that it hides no key.
-            box = self.typing or pygame.Rect(PAGE_X, H - 92, W - PAGE_X - 32, 64)
+            box = self.typing or pygame.Rect(PAGE_X, 622 if self.page == "Dish" else H - 92, W - PAGE_X - 32, 64)
             look.card(self.screen, look.CHOSEN, box, 18)
             self.text(self.toast, box.x + 26, box.centery, 25, look.ON_CHOSEN, True, "midleft", box.w - 90)
             self.icon("close", box.right - 34, box.centery, 26, look.ON_CHOSEN)
@@ -1205,7 +1422,7 @@ class App:
         """Back to the sleep screen when nobody has touched anything for a while."""
         if self.turn or self.voice or self.busy or self.looking or self.live or self.held:
             self.touched = max(self.touched, now - SLEEP_AFTER / 2)  # something is going on
-        wait = LOCK_AFTER if self.page in DEVELOPER else TYPING_SLEEP_AFTER if self.page in TYPING or self.talk.get("chat") or self.talk.get("details") else SLEEP_AFTER
+        wait = LOCK_AFTER if self.page in DEVELOPER else COOKING_SLEEP_AFTER if self.page == "Dish" else TYPING_SLEEP_AFTER if self.page in TYPING or self.talk.get("chat") or self.talk.get("details") else SLEEP_AFTER
         if self.page != "Sleep" and now - self.touched > wait:
             self.touch = W // 2, H // 2
             self.go("Sleep")
@@ -1346,7 +1563,7 @@ class App:
             self.reveal = {"at": self.touch or (W // 2, H // 2)}
         self.lift, self.lift_to, self.lift_stills = 0, 0, None
         if page != self.page:
-            self.ring, self.ring_to = 0, 0
+            self.ring, self.ring_to, self.asked = 0, 0, {}
             self.drop_talk()
             self.stop_live()
             self.looking = False
@@ -1358,6 +1575,11 @@ class App:
             self.filters = {}  # a filter forgotten on the shared screen would hide things
         self.page, self.offset, self.dots, self.toast, self.choosing = page, 0, [], "", None
         self.finger, self.speed, self.touch = None, 0, None
+        self.behind, self.slid = 0, 0
+        if page != "Camera":
+            self.bill_for = None
+        if self.sure == "discard":
+            self.sure = None
 
     def empty(self, x, y, text, w=None, picture=None):
         """Says why a page has nothing on it."""
@@ -1442,6 +1664,7 @@ class App:
                 self.screen = screen
         if self.shine > 0.5:  # while it is faded away, a touch only brings it back
             self.hits.append((pygame.Rect(CARDS[0]), lambda: self.go("Low" if self.low else "Home")))
+            self.hits.append((pygame.Rect(CARDS[1]), self.open_planner))
         if self.around and not self.around.get("town", weather):
             self.hits.append((pygame.Rect(40, 212, 428, 66), self.open_town))
         for area, step in ((LOUDER, 5), (QUIETER, -5)):  # hidden: nothing shows until they are touched
@@ -1469,7 +1692,17 @@ class App:
         pieces, passed = {}, min(0.2, now - self.shine_at)
         self.shine_at = now
         aim = 1 if self.held or now - self.awake_at < AWAKE else 0
-        self.shine = min(1, self.shine + passed / 0.5) if aim else max(0, self.shine - passed / 2)  # up quickly, down slowly
+        verses = self.verses(now)
+        if not verses:
+            self.lifted = 0 if aim or self.shine else 1
+        elif aim or self.shine > 0.1:  # the words make room before the cards come back
+            self.lifted = max(0, self.lifted - passed / 0.45)
+        else:
+            self.lifted = min(1, self.lifted + passed / 1.4)
+        if not aim:
+            self.shine = max(0, self.shine - passed / 2)  # up quickly, down slowly
+        elif self.lifted < 0.5:
+            self.shine = min(1, self.shine + passed / 0.5)
         level = round(self.shine * 14)
         for name, (card, place, seen) in self.cards.items():
             if not level:
@@ -1478,8 +1711,9 @@ class App:
                 seen[level] = card.copy()
                 seen[level].set_alpha(255 * level // 14)
             pieces["card-" + name] = seen[level], place, True
-        for n, words, far, bright in self.verses(now):
-            right, middle, wide = VERSE_AT
+        right, middle, wide = VERSE_AT
+        middle += (VERSE_UP - middle) * self.lifted ** 2 * (3 - 2 * self.lifted)
+        for n, words, far, bright in verses:
             image = self.verse_picture(words, (38, 33, 28, 24), wide, bright, True)
             pieces["verse%d" % n] = image, (right + SOFT - image.get_width(), int(middle + far * 58) - image.get_height() // 2), True
         gone = now - self.volume_at
@@ -1574,8 +1808,12 @@ class App:
         return rows + [(q["text"], "", False) for q in self.questions]
 
     def upcoming(self, clock):
-        """The calendar's events, and food to use within a week."""
+        """Reminders, the calendar's events, and food to use within a week."""
         today, found = clock.date(), []
+        for r in self.reminders:
+            at = local_time(r["at"])
+            if (at.date() - today).days <= 7:
+                found.append((max(at.date(), today), at.strftime("%H:%M"), "{}: {}".format(r["person"], r["text"]) if r["person"] else r["text"][:1].upper() + r["text"][1:]))
         for e in self.around.get("events") or []:
             at = datetime.datetime.fromisoformat(e["at"])
             day = max(at.date(), today)
@@ -1667,8 +1905,9 @@ class App:
         gone = int((now - music["asked"]) * 1000) if music.get("playing") else 0
         return min(music.get("long") or 0, (music.get("at") or 0) + gone)
 
-    def verses(self, now):
-        """The line being sung and those around it: (number, words, place from the middle, brightness 0 to 1)."""
+    def verses(self, now, reach=1):
+        """The line being sung and those around it, `reach` on each side: (number, words, place from the middle,
+        brightness 0 to 1)."""
         lines = self.lyrics["lines"]
         if not lines or not self.music.get("title"):
             return []
@@ -1681,9 +1920,9 @@ class App:
         part = part * part * (3 - 2 * part)
         middle = line if part == 1 else self.verse["from"] + (line - self.verse["from"]) * part
         found = []
-        for n in range(max(0, line - 2), min(len(lines), line + 3)):
+        for n in range(max(0, line - reach - 1), min(len(lines), line + reach + 2)):
             far = abs(n - middle)
-            bright = 1 - far / 2
+            bright = max(0, 1 - far / (reach + 1)) ** (1 if reach == 1 else 1.5)
             if bright > 0.02:
                 found.append((n, lines[n][1], n - middle, bright))
         return found
@@ -1691,8 +1930,9 @@ class App:
     def verse_picture(self, words, sizes, width, bright, shade):
         """One line of the song, small enough to fit, in twelve steps of brightness. shade: with a soft shadow."""
         level = max(1, round(bright * 12))
-        key = "verse", words, sizes, width, shade
-        if key not in self.words:
+        key = words, sizes, width, shade
+        self.sung[key] = self.sung.pop(key, None)  # the last one used comes last
+        if not self.sung[key]:
             def long(size):
                 return sum(font.size(part)[0] for font, part in self.verse_runs(words, size))
             size = next((s for s in sizes if long(s) <= width), sizes[-1])
@@ -1716,14 +1956,34 @@ class App:
                 dark.set_alpha(120)
                 image.blit(dark, (1, 0))
             write(image, TEXT)
-            if len(self.words) > 500:
-                self.words.clear()
-            self.words[key] = {12: image}
-        seen = self.words[key]
+            self.sung[key] = {12: image}
+            while len(self.sung) > 12:
+                del self.sung[next(iter(self.sung))]
+        seen = self.sung[key]
         if level not in seen:
             seen[level] = seen[12].copy()
             seen[level].set_alpha(255 * level // 12)
         return seen[level]
+
+    def show_verses(self, now, right):
+        """The song's words on the Music page: the line being sung is large, the others grow smaller and fainter."""
+        middle, step, wide = VERSES
+        for _, words, far, bright in self.verses(now, 4):
+            sizes = 44, 39, 34, 30, 26
+            image = self.verse_picture(words, sizes, wide, 1, True)
+            size = 0.7 + 0.3 * max(0, 1 - abs(far))
+            if abs(far) >= 1:  # drawn small once, and kept
+                seen = self.sung[words, sizes, wide, True]
+                if "small" not in seen:
+                    seen["small"] = pygame.transform.smoothscale(image, (int(image.get_width() * size), int(image.get_height() * size)))
+                image = seen["small"]
+            elif size < 1:
+                image = pygame.transform.smoothscale(image, (int(image.get_width() * size), int(image.get_height() * size)))
+            image.set_alpha(int(255 * bright))
+            self.screen.blit(image, image.get_rect(midright=(right + int(SOFT * size), int(middle + far * step))))
+            image.set_alpha(255)
+        if now - self.verse["since"] < 0.6:
+            self.pause = 40
 
     def set_volume(self, step):
         """Shows the new volume at once, and sends only the last one when someone taps quickly."""
@@ -1767,58 +2027,73 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def page_music(self, x, w):
+        """On the left the record and what works it, on the right the song's words. Without words the record is in the middle."""
         now, music = time.monotonic(), self.music
         self.heading(x, w, "Music", actions=[("Disconnect", "close", self.leave_spotify)]
                      if self.around.get("music") and not music.get("here") else [])
-        playing, size = bool(music.get("playing")), 440
+        playing, size = bool(music.get("playing")), 320
         if self.discs.get("cover", 0) is not self.cover:
             self.discs = {"cover": self.cover, "platter": lofi.platter(size), "label": lofi.label(self.cover, size),
                           "sheen": lofi.sheen(size), "spin": lofi.Spin()}
+        ready = (self.around.get("music") or music.get("here")) and (music.get("here") or not music.get("problem"))
+        if ready:
+            cx, cy = self.record_place(x, w, now), 264
+        else:
+            cx, cy = x + 260, 420
         d = self.discs
-        cx, cy = x + 260, 420
-        self.put(self.glow(560, look.HUES["Music"], 0.2), cx, cy)
+        self.put(self.glow(460, look.HUES["Music"], 0.2), cx, cy)
         self.put(d["platter"], cx, cy)
         self.put(lofi.turned(d["label"], d["spin"].on(now, playing)), cx, cy)
         self.put(d["sheen"], cx, cy)
-        self.pause = 60
-        left, wide = x + 560, w - 560
-        if not self.around.get("music") and not music.get("here"):
-            self.invite_music(left, wide, music.get("step"))
-            return
-        if music.get("problem") and not music.get("here"):
+        if playing or d["spin"].speed:
+            self.pause = min(self.pause, 60)
+        if not ready:
+            left, wide = x + 560, w - 560
+            if not self.around.get("music"):
+                return self.invite_music(left, wide, music.get("step"))
             self.text("Spotify", left, 250, 40, TEXT, "black")
             self.paragraph(music["problem"], left, 316, wide, 26, WARN, 4)
             return
-        title = music.get("title")
-        verses = self.verses(now)
-        end = self.paragraph(title or "Nothing is playing", left, 132 if verses else 216, wide, 40, TEXT, 2, "black")
+        self.show_verses(now, x + w)
+        title, wide = music.get("title"), 440
+        left = cx - wide // 2
+        rows = self.wrap(title or "Nothing is playing", wide, 34, 2, "black")
+        for n, row in enumerate(rows):
+            self.text(row, cx, 470 + int((n - (len(rows) - 1) / 2) * 42), 34, TEXT, "black", "center")
         self.text(music.get("artist") if title else "In the Spotify app, play a song and pick SARA." if music.get("here")
-                  else "Play something in the Spotify app.", left, end + 6, 27, MUTED, width=wide)
-        if music.get("here") and self.music.get("problem"):
-            self.paragraph(music["problem"], left, end + 48, wide, 21, WARN, 2)
-        elif music.get("device"):
-            self.text("On " + music["device"], left, end + 48, 21, look.HUES["Music"], width=wide)
-        for _, words, far, bright in verses:
-            image = self.verse_picture(words, (27, 23, 20), wide, bright, True)
-            self.screen.blit(image, image.get_rect(midleft=(left - SOFT, int(372 + far * 42))))
-        if verses and now - self.verse["since"] < 0.6:
-            self.pause = 40
+                  else "Play something in the Spotify app.", cx, 526, 24, MUTED, anchor="center", width=wide if title else 640)
         if music.get("long"):
             at = self.song_at(now)
-            look.card(self.screen, RAISED, (left, 452, wide, 8), 4)
-            look.card(self.screen, look.HUES["Music"], (left, 452, max(8, int(wide * at / music["long"])), 8), 4)
+            look.card(self.screen, RAISED, (left, 558, wide, 8), 4)
+            look.card(self.screen, look.HUES["Music"], (left, 558, max(8, int(wide * at / music["long"])), 8), 4)
             for place, ms, anchor in ((left, at, "topleft"), (left + wide, music["long"], "topright")):
-                self.text("{}:{:02}".format(ms // 60000, ms // 1000 % 60), place, 472, 20, MUTED, anchor=anchor)
-        middle = left + wide // 2
-        self.button((middle - 184, 536, 104, 96), "Previous", lambda: self.press_music("previous"), size=30, icon="previous", bare=True)
-        self.button((middle - 64, 520, 128, 128), "Pause" if playing else "Play", lambda: self.press_music("pause" if playing else "play"),
-                    True, 40, icon="pause" if playing else "play", bare=True)
-        self.button((middle + 80, 536, 104, 96), "Next", lambda: self.press_music("next"), size=30, icon="following", bare=True)
-        loud = self.volume if self.volume is not None else music.get("volume")
+                self.text("{}:{:02}".format(ms // 60000, ms // 1000 % 60), place, 572, 19, MUTED, anchor=anchor)
+        self.button((cx - 148, 612, 80, 80), "Previous", lambda: self.press_music("previous"), size=28, icon="previous", bare=True)
+        self.button((cx - 54, 598, 108, 108), "Pause" if playing else "Play", lambda: self.press_music("pause" if playing else "play"),
+                    True, 36, icon="pause" if playing else "play", bare=True)
+        self.button((cx + 68, 612, 80, 80), "Next", lambda: self.press_music("next"), size=28, icon="following", bare=True)
+        loud, where = self.volume if self.volume is not None else music.get("volume"), music.get("device")
+        words, color = "On " + where if where else "", look.HUES["Music"]
         if music.get("here") and title and isinstance(loud, int):
-            self.button((left, 548, 72, 72), "Quieter", lambda: self.set_volume(-5), size=26, icon="minus", bare=True)
-            self.button((left + wide - 72, 548, 72, 72), "Louder", lambda: self.set_volume(5), size=26, icon="plus", bare=True)
-            self.text("Volume {}%".format(loud), middle, 664, 20, MUTED, anchor="midtop")
+            self.button((left, 620, 60, 64), "Quieter", lambda: self.set_volume(-5), size=24, icon="minus", bare=True)
+            self.button((left + wide - 60, 620, 60, 64), "Louder", lambda: self.set_volume(5), size=24, icon="plus", bare=True)
+            words += ", volume {}%".format(loud)
+        if music.get("here") and music.get("problem"):
+            words, color = music["problem"], WARN
+        self.text(words, cx, 736, 20, color, anchor="center", width=wide + 60)
+
+    def record_place(self, x, w, now):
+        """The record glides aside for the words. Between two songs it stays there, until it is clear that none are coming."""
+        if self.music.get("title") and self.lyrics["lines"]:
+            self.verses_at = now
+        aim, passed, self.aside_at = 1 if now - self.verses_at < 6 else 0, now - self.aside_at, now
+        if passed > 0.5:  # the page has just been opened
+            self.aside = 1 if self.music.get("title") and self.lyrics["lines"] else 0
+        elif aim != self.aside:
+            self.aside = min(1, self.aside + passed / 0.8) if aim else max(0, self.aside - passed / 0.8)
+            self.pause = 40
+        part = self.aside * self.aside * (3 - 2 * self.aside)
+        return int(x + w / 2 + (x + 220 - x - w / 2) * part)
 
     def invite_music(self, left, wide, step):
         """How to get music on SARA's own speaker, depending on how far the Pi is."""
@@ -2172,7 +2447,14 @@ class App:
             self.ring = self.ring_to = 0
             if self.talk.get("chat"):
                 return self.page_chat(x, w)
-            self.heading(x, w, "Talk to SARA")
+            who = self.talk.get("speaker")
+            if self.talk.get("note"):
+                return self.page_note(x, w)
+            self.heading(x, w - 420 if who else w, "Talk to SARA")
+            if who:
+                words = "Talking to " + who["name"]
+                self.text(words, x + w, 60, 24, MUTED, anchor="midright", width=340)
+                self.face(next((p for p in self.people if p["id"] == who["id"]), who), x + w - min(340, self.font(24).size(words)[0]) - 34, 60, 42)
             self.show_answer(x, w)
             if self.talk.get("changed") and not self.talk.get("pending"):
                 self.undo_button((x, 600, 380, 96))
@@ -2258,7 +2540,7 @@ class App:
                 pygame.draw.circle(self.screen, look.mix(ACCENT, BG, 0.35 + 0.65 * t), (cx, cy), int(150 + 130 * t), 2)
         breath = int(2 * math.sin(now * 1.6)) + (int(6 * self.loud) if mood == "listening" else 0)
         self.pages_around(now, state)
-        lit = self.pressable((cx - 125, cy - 125, 250, 250), "SARA", self.tap_sara, state in ("idle", "problem"))
+        lit = self.pressable((cx - 112, cy - 112, 224, 224), "SARA", self.tap_sara, state in ("idle", "problem"))
         self.put(self.disc(248 + 2 * breath + (10 if lit else 0), PANEL, look.mix(PANEL, hue, 0.55)), cx, cy)
         self.sara(cx - 84, cy - 86, 168)
         self.pause = min(self.pause, 45)
@@ -2316,8 +2598,8 @@ class App:
             if self.ring > 0.8 and self.ring_to:
                 def open_part(name=name, x=x, y=y):
                     self.touch = int(x), int(y)
-                    self.go(name)
-                lit = self.pressable((int(cx + RING * math.cos(home)) - 72, int(cy + RING * math.sin(home)) - 72, 144, 144), name, open_part)
+                    self.open_planner() if name == "Planner" else self.go(name)
+                lit = self.pressable((int(cx + RING * math.cos(home)) - 63, int(cy + RING * math.sin(home)) - 63, 126, 126), name, open_part)
             if t == 1:
                 self.put(self.disc(142, hue if lit else PANEL, hue), x, y)
             else:  # still growing: the quick way to draw it
@@ -2350,7 +2632,7 @@ class App:
             self.text("You said: " + said if said else "", x + w, y - 4, 22, MUTED, anchor="topright", width=w - 120)
             self.sara(x, y + 36, 84)
             y = self.bubble(talk["reply"], x + 104, y + 34, w - 104, 27, 3)
-            self.show_details(details, x, max(y + 14, 246), w, 588 if pending or asks or talk.get("changed") else H - 24)
+            self.show_details(details, x, max(y + 14, 246), w, 588 if pending or asks or talk.get("changed") or talk.get("hearing") else H - 24)
         elif said:
             self.text("You said", x + w - 6, y, 20, MUTED, True, "topright")
             y = self.bubble(said, x + 220, y + 30, w - 220, 30, 2 if pending or asks else 3, True) + 10
@@ -2364,7 +2646,9 @@ class App:
             self.bubble(talk["reply"], x + 104, y + 28, w - 104, 27 if long else 34,
                         (5 if long else 3) if pending or asks else 7 if long else 6)
         hearing = talk.get("hearing")
-        if asks:
+        if hearing and not pending:
+            self.button((x + w - 190, 600, 190, 96), "Done", self.end_talk, size=28, icon="check")
+        if asks or hearing and not pending:
             self.text(hearing or "Tap Talk and answer.", x + (396 if talk.get("changed") else 0), 634, 26, ACCENT if hearing else MUTED, bool(hearing))
         if not pending:
             return
@@ -2443,7 +2727,7 @@ class App:
         self.filters, self.choosing, self.offset = {}, None, 0
 
     def page_inventory(self, x, w):
-        self.heading(x, w, "Inventory", actions=[("Add an item", "plus", self.add_by_hand),
+        self.heading(x, w, "Inventory", actions=[("Add by photo", "camera", lambda: self.go("Camera"), False, bool(CAM)), ("Add an item", "plus", self.add_by_hand),
                                                  ("Scan barcode", "barcode", self.start_scan, bool(CAM), bool(CAM))])
         low = {(a["product_id"], a.get("owner_id")) for a in self.low if not a["out"]}
         soon = [id(i) for i in self.expiring()]
@@ -2481,7 +2765,8 @@ class App:
 
     def page_shopping(self, x, w):
         rows = self.shopping
-        self.heading(x, w, "Shopping", actions=[("Cheapest way to buy", "coin", self.open_plan, True)] if rows else ())
+        self.heading(x, w, "Shopping", actions=[("Spending", "calendar", self.open_spending)] + (
+            [("Cheapest way to buy", "coin", self.open_plan, True)] if rows else []))
         if rows:
             rows = self.filter_row(x, w, rows, lambda e: e.get("type") or e["category"])
             if rows is None:
@@ -2497,6 +2782,40 @@ class App:
             self.button((x + w - 178, y + 8, 170, 60), "Remove",
                         lambda e=entry: self.send("/shopping/{}/done".format(e["id"]), {},
                                                   e["name"] + " removed"), size=22, icon="close")
+
+    # ---- what was spent, from confirmed bills and prices ----
+    def open_spending(self, period="month"):
+        self.go("Spend")
+        self.period = period
+        self.load("spending", "/spending/" + period)
+
+    def page_spend(self, x, w):
+        self.heading(x, w, "Spending", "Shopping")
+        wide = (w - 36) // 4
+        for n, (period, label) in enumerate([("week", "This week"), ("month", "This month"), ("last_month", "Last month"), ("year", "This year")]):
+            now = period == self.period
+            self.button((x + n * (wide + 12), 112, wide, 64), label, lambda p=period: self.open_spending(p), "chosen" if now else False)
+        spent = self.waiting("spending", x, 210, "Adding it up")
+        if not spent:
+            return
+        self.text(self.rupees(spent["total"]), x, 196, 72, TEXT, "black")
+        n = spent["purchases"]
+        self.text("{} {}".format(n, "purchase" if n == 1 else "purchases") if n else "Nothing bought in this time. Confirm a photo or a bill under Camera to start.",
+                  x + w, 246, 24, MUTED, anchor="midright")
+        half = (w - 16) // 2
+        for left, title, rows, hue in ((x, "By shop", spent["stores"], look.HUES["Shopping"]), (x + half + 16, "By type", spent["types"], look.HUES["Inventory"])):
+            look.card(self.screen, PANEL, (left, 300, half, 476), 24)
+            self.text(title, left + 24, 334, 28, TEXT, True, "midleft")
+            rows = sorted(rows, key=lambda r: -r["amount"])
+            if len(rows) > 6:
+                rows = rows[:5] + [{"name": "{} more".format(len(rows) - 5), "amount": sum(r["amount"] for r in rows[5:])}]
+            most = max([r["amount"] for r in rows] + [1])
+            for i, r in enumerate(rows):
+                y = 370 + i * 67
+                self.text(r["name"][:1].upper() + r["name"][1:], left + 24, y, 23, width=half - 220)
+                self.text(self.rupees(r["amount"]), left + half - 24, y + 14, 23, TEXT, True, "midright")
+                look.card(self.screen, RAISED, (left + 24, y + 36, half - 48, 10), 5)
+                look.card(self.screen, hue, (left + 24, y + 36, max(10, int((half - 48) * max(0, r["amount"]) / most)), 10), 5)
 
     # ---- the cheapest way to buy the list. SARA only advises: nothing here orders anything ----
     def open_plan(self, refresh=False):
@@ -2535,7 +2854,10 @@ class App:
                     " (was {})".format(self.rupees(f["was"])) if f["was"] else "")) for f in row["fees"]]
                 self.text(row["place"], x + 4, y + 6, 32, look.HUES["Shopping"], "black", width=600)
                 self.text(", ".join(["Items " + self.rupees(row["items_total"])] + fees), x + 4, y + 47, 21, MUTED, width=820)
-                self.text(self.rupees(row["total"], row["estimate"]), x + w - 22, y + 38, 34, look.HUES["Shopping"], "black", "midright")
+                app_ = row["kind"] == "app" and any(i["key"] for i in row["items"])
+                self.text(self.rupees(row["total"], row["estimate"]), x + w - (196 if app_ else 22), y + 38, 34, look.HUES["Shopping"], "black", "midright")
+                if app_:
+                    self.button((x + w - 176, y + 8, 168, 60), "Exact bill", lambda g=row: self.open_bill(g), size=22)
                 continue
             self.row(x, y, w)
             if kind == "item":
@@ -2550,6 +2872,38 @@ class App:
                 self.text(row["label"], x + 22, y + 8, 26, TEXT, True, width=700)
                 self.text("No price found", x + 22, y + 44, 21, WARN)
             self.button((x + w - 136, y + 8, 128, 60), "Why?", lambda i=row: self.open_why(i), size=22)
+
+    def open_bill(self, group, replace=False):
+        """The app's own bill. It fills the app's cart; the server asks first when that is the cart in someone's phone."""
+        self.go("Bill")
+        self.group = group
+        items = [i for i in group["items"] if i["key"]]
+        self.load("exact", "/apps/{}/bill".format(items[0]["app_id"]), {"items": [{"key": i["key"], "packs": i["packs"]} for i in items],
+                                                                      "replace": replace}, 170)
+
+    def page_bill(self, x, w):
+        place = self.group["place"]
+        self.heading(x, w, "Exact bill on " + place, "Plan")
+        bill = self.waiting("exact", x, 130, "Filling a cart on {} to read its bill. This can take a minute. Nothing is ordered.".format(place))
+        if not bill:
+            return
+        if bill["replaces"]:
+            y = self.paragraph("This replaces the cart in your {} app. Go ahead?".format(place), x, 170, w, 40, TEXT, 2, True)
+            self.text("What is in that cart now is taken out. Nothing is ordered.", x, y + 12, 24, MUTED)
+            self.button((x, y + 80, 380, 96), "Yes, replace it", lambda: self.open_bill(self.group, True), True, 28, icon="check")
+            self.button((x + 396, y + 80, 380, 96), "No, keep my cart", lambda: self.go("Plan"), size=28, icon="close")
+            return
+        self.text(self.rupees(bill["total"]), x, 112, 84, look.HUES["Shopping"], "black")
+        gap = round(bill["total"] - self.group["total"], 2)
+        self.text("The same as SARA expected" if not gap else "{} {} than SARA expected".format(self.rupees(abs(gap)), "more" if gap > 0 else "less"),
+                  x + w, 168, 26, ACCENT if gap > 0 else MUTED, anchor="midright")
+        lines = [("Items", self.rupees(bill["items_total"]))] if bill["items_total"] is not None else []
+        lines += [(f["name"], (self.rupees(f["amount"]) if f["amount"] else "Free") + (", was " + self.rupees(f["was"]) if f["was"] else "")) for f in bill["fees"]]
+        for y, (name, value) in self.rows(x, w, 230, lines, bottom=660):
+            self.row(x, y, w)
+            self.text(name, x + 22, y + 38, 26, anchor="midleft", width=w - 360)
+            self.text(value, x + w - 22, y + 38, 26, TEXT, True, "midright")
+        self.paragraph((bill["note"] + " " if bill["note"] else "") + "Nothing is ordered. SARA uses these fees for her next plans.", x, 690, w, 23, MUTED, 2)
 
     def open_why(self, item):
         self.chosen = item
@@ -2615,6 +2969,814 @@ class App:
             self.button((x + w - 168, y + 8, 160, 60), "On" if shop["on"] else "Off", lambda a=shop: switch(a),
                         "chosen" if shop["on"] else False, enabled=shop["ready"] or shop["on"], icon="check" if shop["on"] else None)
 
+    # ---- what SARA says by herself: reminders and the morning's summary ----
+    def watch_announcements(self):
+        wait = 5
+        while self.running:
+            time.sleep(wait)
+            wait = 1
+            if not self.free():
+                continue  # nobody is interrupted; it comes right after
+            wait = ANNOUNCE_SECONDS
+            try:
+                found = call("/announcements", timeout=45)
+            except ApiError:
+                wait = 4 * ANNOUNCE_SECONDS  # an older Jetson, or none
+                continue
+            except (OSError, ValueError):
+                continue
+            for one in found:
+                if time.monotonic() - self.told.get(one["id"], -9999) < 600:  # said, but the Jetson did not hear that it was
+                    self.said(one)
+                    continue
+                over = threading.Event()
+                self.post({"announce": one, "over": over})
+                over.wait(240)
+                wait = 2  # the next one, or this one again if someone began to talk just now
+
+    def free(self):
+        """May SARA speak up? Not while someone talks, types, reads an answer to a question or uses the camera."""
+        now = time.monotonic()
+        busy = self.turn or self.voice or self.busy or self.live or self.looking or self.held or self.reveal or now < self.splash_until
+        asked = self.talk.get("pending") or self.talk.get("chat")
+        return not busy and not asked and self.page not in TYPING + DEVELOPER + ("Pin", "Remind", "Learn") and (
+            self.page == "Sleep" or now - self.touched > 4)
+
+    def said(self, one):
+        try:
+            call("/announcements/{}/said".format(one["id"]), {})
+        except (ApiError, OSError, ValueError) as e:
+            print("Not noted as said:", e, flush=True)
+
+    def announce(self, one, over):
+        """Shows it and reads it out, tells the Jetson so, and after a reminder listens for "done" or "later"."""
+        if not self.free():
+            return over.set()
+        self.touch = None
+        self.go("Talk")
+        self.drop_talk()
+        self.touched = time.monotonic()
+        turn = self.turn = Turn()
+        self.told[one["id"]] = time.monotonic()
+        note = {"state": "answer", "text": "", "reply": one["text"], "details": one["details"], "speech": one["speech"], "pending": False,
+                "asks": one["asks"], "note": one, "asked_at": time.monotonic()}
+        self.talk = dict(note)
+
+        def work():
+            silent = dict(note, asks=False, hearing=None)
+            try:
+                self.hold_music(turn)
+                aloud = self.reads_out(note)
+                if aloud:
+                    self.show_and_read(turn, note, hearing=READING)
+                self.said(one)
+                if turn.is_set():
+                    return
+                if aloud and one["asks"]:
+                    answer = self.hear_decision(turn, note)
+                    if answer is not note:
+                        return self.converse(turn, answer)
+                self.post({"turn": turn, "talk": silent})
+            except (ApiError, OSError, ValueError, KeyError) as e:
+                print("After a reminder:", repr(e), flush=True)
+                self.post({"turn": turn, "talk": silent, "toast": str(e) if isinstance(e, ApiError) else ""})
+            finally:
+                over.set()
+        threading.Thread(target=work, daemon=True).start()
+
+    def answer_note(self, what):
+        one = self.talk["note"]
+        self.drop_talk()
+        self.go("Sleep")
+
+        def noted(found):
+            if not isinstance(found, ApiError):
+                self.show_toast("Done." if what == "done" else "I'll remind you again in 10 minutes.")
+            self.jobs.put(None)
+        self.load("note", "/announcements/{}/{}".format(one["id"], what), {}, then=noted)
+
+    def page_note(self, x, w):
+        talk, one = self.talk, self.talk["note"]
+        reminder = one["kind"] == "reminder"
+        title = "Reminder" + (" for " + one["person"] if one["person"] else "") if reminder else "Good morning" + (", " + one["person"] if one["person"] else "")
+        look.card(self.screen, look.HUES["Planner"], (x, 28, 64, 64), 20)
+        self.icon("bell" if reminder else "sun", x + 32, 60, 38, look.BG)
+        self.text(title, x + 84, 60, 42, TEXT, "black", "midleft", w - 90)
+        details = talk.get("details")
+        self.sara(x, 136, 84)
+        long = len(talk["reply"]) > 150
+        end = self.bubble(talk["reply"], x + 104, 136, w - 104, 27 if long or details else 38, 5 if long else 3)
+        if details:
+            self.show_details(details, x, max(end + 16, 246), w, 580)
+        if reminder:
+            self.button((x, 600, 300, 96), "Done", lambda: self.answer_note("done"), True, 30, icon="check")
+            self.button((x + 316, 600, 300, 96), "In 10 minutes", lambda: self.answer_note("later"), size=28, icon="bell")
+        else:
+            self.button((x, 600, 300, 96), "Planner", self.open_planner, True, 28, icon="calendar")
+        self.button((x + w - 220, 600, 220, 96), "Close", lambda: self.go("Sleep"), size=28)
+        hearing = talk.get("hearing") or ""
+        self.text("Say \"done\" or \"baad mein\"" if hearing.startswith("Listening") else hearing, x, 726, 26, ACCENT, True)
+
+    # ---- the planner: a month, and what the chosen day brings ----
+    def open_planner(self, whose=None, day=None):
+        self.go("Planner")
+        self.whose, self.sure, self.entry = whose, None, None
+        self.choose_day(day or datetime.date.today())
+        self.jobs.put(None)
+
+    def choose_day(self, day):
+        self.day, self.month = day, day.replace(day=1)
+        self.offset, self.speed, self.entry, self.sure = 0, 0, None, None
+
+    def turn_month(self, step):
+        """To the first day of another month, or to today in this one."""
+        n = self.month.year * 12 + self.month.month - 1 + step
+        first, today = datetime.date(n // 12, n % 12 + 1, 1), datetime.date.today()
+        self.choose_day(today if first == today.replace(day=1) else first)
+
+    def plans_of(self, name, path):
+        """A list from the server that is asked for again now and then. The last one stays until the next is here."""
+        asked, now = self.asked.get(name), time.monotonic()
+        if not asked or asked[0] != path or now - asked[1] > 90:
+            self.asked[name] = path, now
+            self.load(name, path, wait=40)
+        if isinstance(self.loaded.get(name), list):
+            self.plans[name] = self.loaded[name]
+        return self.plans.get(name, [])
+
+    @staticmethod
+    def falls(repeat, first, day):
+        """Is a reminder that is next due on `first` also due on `day`? As the backend counts (planner/reminders.py)."""
+        if day <= first or repeat == "none":
+            return day == first
+        last = day.day == calendar.monthrange(day.year, day.month)[1]
+        same = day.day == first.day or last and day.day < first.day
+        if repeat in ("daily", "weekly"):
+            return repeat == "daily" or (day - first).days % 7 == 0
+        if repeat in ("monthly", "yearly"):
+            return same and (repeat == "monthly" or day.month == first.month)
+        return day.weekday() < 5 if repeat == "weekdays" else "mon tue wed thu fri sat sun".split()[day.weekday()] in repeat.split(",")
+
+    def month_plans(self):
+        """The six weeks that are shown: day -> [(order, kind, when, title, note, what it is)]."""
+        first, today = self.month - datetime.timedelta(days=self.month.weekday()), datetime.date.today()
+        days = {first + datetime.timedelta(days=n): [] for n in range(42)}
+
+        def put(day, *entry):
+            if day in days:
+                days[day].append(entry)
+        for r in self.reminders:
+            if self.whose is not None and r["person_id"] not in (None, self.whose):
+                continue
+            at, late = local_time(r["at"]), r["waiting"]
+            due, clock = max(at.date(), today), at.strftime("%H:%M")
+            note = "Not done yet" if late else ", ".join([r["person"] or "Everyone"] + [part for part in (self.repeat_words(r),) if part])
+            for day in days:
+                if day == due or not late and day > due and self.falls(r["repeat"], at.date(), day):
+                    put(day, clock, "Planner", clock, r["text"], note, r)
+        for e in self.plans_of("calendar", "/calendar/{}/42".format(first)):
+            at = datetime.datetime.fromisoformat(e["at"])
+            for n in range((datetime.date.fromisoformat(e.get("last") or e["at"][:10]) - at.date()).days + 1):
+                whole = e["whole"] or n > 0
+                put(at.date() + datetime.timedelta(days=n), "" if whole else at.strftime("%H:%M"), "Camera", "All day" if whole else at.strftime("%H:%M"), e["title"], "Calendar", e)
+        for m in self.plans_of("meals", "/meals/plan/{}/42".format(first)):
+            if self.whose is None or m["person_id"] in (None, self.whose):
+                put(datetime.date.fromisoformat(m["day"]), MEAL_AT[m["meal"]], "Cooking", m["meal"].capitalize(), m["dish"],
+                    self.dish_state(m)[0], m)
+        ending = {}
+        for item in self.items:
+            if item["expires_on"] and item["quantity"] > 0 and (self.whose is None or item.get("owner_id") in (None, self.whose)):
+                ending.setdefault(datetime.date.fromisoformat(item["expires_on"]), []).append(item)
+        for day, items in ending.items():
+            put(day, "~", "Home", "Expires", items[0]["name"] if len(items) == 1 else "{} things".format(len(items)),
+                "Use it up" if len(items) == 1 else ", ".join(item["name"] for item in items), items)
+        for entries in days.values():
+            entries.sort(key=lambda entry: entry[0])
+        return days
+
+    @staticmethod
+    def repeat_words(r):
+        if r["repeat"] == "none":
+            return ""
+        return dict(REPEATS).get(r["repeat"], "").lower() or "on " + " and ".join(day.capitalize() for day in r["repeat"].split(","))
+
+    @staticmethod
+    def day_name(day, short=False):
+        gone = (day - datetime.date.today()).days
+        return "Today" if gone == 0 else "Tomorrow" if gone == 1 else day.strftime("%a" if short else "%A") if 0 < gone < 7 else day.strftime("%-d %b")
+
+    def finish_reminder(self, r, what):
+        """Shown at once; the next look at the Jetson brings back one that repeats, or one that could not be changed."""
+        self.reminders, self.sure, self.entry = [one for one in self.reminders if one is not r], None, None
+        self.load("reminder", "/reminders/{}/{}".format(r["id"], what), {}, then=lambda _: self.jobs.put(None))
+
+    def page_planner(self, x, w):
+        self.heading(x, w, "Planner", actions=[("Cooking", "pot", lambda: self.go("Cooking")), ("Times", "sun", self.open_times),
+                                               ("Add", "plus", self.write_reminder, True)])
+        top = 116
+        if self.people:
+            def choose(person):
+                self.whose, self.offset, self.entry = person, 0, None
+            self.choose_person(x, 108, w, "Everyone", self.people, self.whose, choose)
+            top = 180
+        days = self.month_plans()
+        self.draw_month(x, top, 648, H - 16 - top, days)
+        self.draw_day(x + 664, top, w - 664, H - 16 - top, days)
+
+    def draw_month(self, x, y, w, h, days):
+        today = datetime.date.today()
+        look.card(self.screen, PANEL, (x, y, w, h), 24)
+        self.text(self.month.strftime("%B %Y"), x + 26, y + 42, 32, TEXT, "black", "midleft")
+        if self.day != today:
+            self.button((x + w - 252, y + 14, 112, 56), "Today", lambda: self.choose_day(today), size=22)
+        self.button((x + w - 132, y + 14, 56, 56), "Month before", lambda: self.turn_month(-1), icon="back", bare=True)
+        self.button((x + w - 68, y + 14, 56, 56), "Next month", lambda: self.turn_month(1), icon="forward", bare=True)
+        wide, top, days_from = (w - 24) // 7, y + 112, next(iter(days))
+        weeks = (self.month.weekday() + calendar.monthrange(self.month.year, self.month.month)[1] + 6) // 7
+        if self.month <= today and (today - days_from).days // 7 == weeks - 1:
+            weeks = min(6, weeks + 1)  # the month is almost over: what comes next matters more
+        high = (y + h - 10 - top) // weeks
+        for n, name in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+            self.text(name, x + 12 + n * wide + wide // 2, y + 94, 19, MUTED, True, "center")
+        for n, (day, entries) in enumerate(list(days.items())[:weeks * 7]):
+            box = pygame.Rect(x + 12 + n % 7 * wide + 3, top + n // 7 * high + 3, wide - 6, high - 6)
+            lit, inside, chosen = self.pressable(box, day.isoformat(), lambda day=day: self.choose_day(day)), day.month == self.month.month, day == self.day
+            if chosen or lit:
+                look.card(self.screen, look.CHOSEN if chosen else look.PRESSED, box, 16)
+            elif day >= today:
+                look.card(self.screen, look.mix(PANEL, RAISED, 0.45 if inside else 0.2), box, 16)
+            if day == today:
+                look.card(self.screen, ACCENT, (box.centerx - 22, box.centery - 31, 44, 40), 14)
+            self.text(str(day.day), box.centerx, box.centery - 11, 27, ON_ACCENT if day == today else look.ON_CHOSEN if chosen else
+                      MUTED if inside == (day < today) else TEXT if inside else look.mix(PANEL, MUTED, 0.4), day == today or chosen, "center")
+            kinds = [kind for kind in ("Planner", "Camera", "Cooking", "Home") if any(entry[1] == kind for entry in entries)]
+            for i, kind in enumerate(kinds):
+                hue = look.HUES[kind]
+                pygame.draw.circle(self.screen, look.mix(hue, look.ON_CHOSEN, 0.35) if chosen else hue if day >= today else look.mix(PANEL, hue, 0.45),
+                                   (int(box.centerx + (i - (len(kinds) - 1) / 2) * 15), box.centery + 23), 5)
+
+    def draw_day(self, x, y, w, h, days):
+        """The chosen day, then what comes after it."""
+        day, bottom = self.day, y + h
+        look.card(self.screen, PANEL, (x, y, w, h), 24)
+        name, full = self.day_name(day), day.strftime("%A, %-d %B")
+        self.text(name if name in ("Today", "Tomorrow") else day.strftime("%A"), x + 24, y + 14, 32, TEXT, "black")
+        self.text(full if name in ("Today", "Tomorrow") else day.strftime("%-d %B"), x + 24, y + 56, 21, MUTED)
+        rows, seen = [(None, entry) for entry in days.get(day, [])], [entry[5] for entry in days.get(day, [])]
+        after = []
+        for later_day in sorted(d for d in days if d > max(day, datetime.date.today() - datetime.timedelta(days=1))):
+            for entry in days[later_day]:
+                if entry[5] in seen:
+                    continue  # one that repeats, or goes on for days, is told once
+                seen.append(entry[5])
+                after.append((later_day, entry))
+        if not rows and not after:
+            return self.invite_plans(x + 24, y + 104, w - 48)
+        if not rows:
+            rows.append((None, None))
+        if after:
+            rows += [("next", None)] + after[:12]
+        chosen = next((r for r in self.reminders if r["id"] == self.entry), None)
+        if chosen:
+            bottom -= 172
+            self.draw_reminder(chosen, x + 12, bottom, w - 24)
+        for top, (when, entry) in self.rows(x + 12, w - 40, y + 92, rows, 76, bottom - 10):
+            if not entry:
+                self.text("Coming next" if when else "Nothing planned. Tap Add.", x + 26, top + 44, 21, MUTED, bool(when), "midleft")
+                continue
+            _, kind, clock, title, note, thing = entry
+            action = {"Planner": lambda r=thing: self.choose_entry(r), "Cooking": lambda m=thing: self.open_dish(m["dish"], m["check"], m),
+                      "Home": lambda items=thing: self.open_item(items[0]) if len(items) == 1 else self.go("Inventory")}.get(kind)
+            box, mine = pygame.Rect(x + 12, top, w - 40, 70), kind == "Planner" and thing is chosen and chosen is not None
+            lit = action and self.pressable(box, title, action)
+            look.card(self.screen, look.PRESSED if lit or mine else RAISED if not when else look.mix(PANEL, RAISED, 0.45), box, 14)
+            look.card(self.screen, look.HUES[kind], (box.x + 10, top + 13, 5, 44), 2)
+            if when:
+                self.text(self.day_name(when, True), box.x + 26, top + 11, 19, ACCENT, True, width=88)
+                self.text(clock, box.x + 26, top + 38, 18, MUTED, width=88)
+            else:
+                self.text(clock, box.x + 26, top + 35, 21, TEXT, True, "midleft", 88)
+            self.text(title[:1].upper() + title[1:], box.x + 126, top + 9, 23, TEXT, True, width=box.w - 138)
+            self.text(note, box.x + 126, top + 40, 18, WARN if note == "Not done yet" else MUTED, width=box.w - 138)
+
+    def choose_entry(self, r):
+        self.entry, self.sure = None if self.entry == r["id"] else r["id"], None
+
+    def draw_reminder(self, r, x, y, w):
+        """The reminder that was tapped, in full, with what can be done about it."""
+        look.card(self.screen, look.mix(BG, PANEL, 0.35), (x, y, w, 160), 18)
+        sure, again = self.sure == r["id"], r["repeat"] != "none" and not r["waiting"]
+        self.paragraph("Delete it? It can't be undone." if sure else r["text"][:1].upper() + r["text"][1:], x + 16, y + 10, w - 32, 22, WARN if sure else TEXT, 2, True)
+        note = "SARA asks until it is done" if r["important"] else ""
+        if not sure and self.font(22, True).size(r["text"])[0] < w - 40:
+            self.text(note or r["person"] or "For everyone", x + 16, y + 44, 19, MUTED, width=w - 32)
+        half = (w - 32) // 2
+        self.button((x + 12, y + 86, half, 62), "Skip next" if again else "Done", lambda: self.finish_reminder(r, "done"), size=23, icon="following" if again else "check")
+        self.button((x + 20 + half, y + 86, half, 62), "Yes, delete" if sure else "Delete", lambda: self.finish_reminder(r, "delete") if sure
+                    else setattr(self, "sure", r["id"]), sure and "danger", 23, icon="trash")
+
+    def invite_plans(self, x, y, w):
+        self.text("Nothing planned. Tap Add, or tell SARA:", x, y, 21, MUTED, width=w)
+        for i, line in enumerate(("Remind me to call mom at 6", "Plan this week's dinners", "Kal subah saat baje gym yaad dilana", "What's my day?")):
+            words = "\"{}\"".format(line)
+            look.card(self.screen, RAISED, (x, y + 44 + i * 66, min(w, self.font(22).size(words)[0] + 40), 54), 26)
+            self.text(words, x + 20, y + 71 + i * 66, 22, anchor="midleft", width=w - 40)
+
+    # ---- cooking from what's at home ----
+    def dish_state(self, meal=None, check=None):
+        """How a dish stands with what's at home, in a few words, and the colour for it. meal: a planned one."""
+        if meal and meal["status"] != "planned":
+            return meal["status"].capitalize(), MUTED
+        check = check or meal and meal["check"]
+        if not check:
+            return "Planned", MUTED
+
+        def words(names):
+            names = [name[:1].upper() + name[1:] for name in names]
+            return ", ".join(names[:2]) + (" and {} more".format(len(names) - 2) if len(names) > 2 else "")
+        if check["can"] == "yes":
+            return "Everything is at home", GOOD
+        needs = [m["name"] for m in check["missing"] if m["must"] and not m["instead"]] + [one["name"] for one in check["short"]]
+        if check["can"] == "no":
+            return "To buy: " + words(needs or [m["name"] for m in check["missing"]]), WARN
+        swap = next((m for m in check["missing"] if m["instead"]), None)
+        return ("Not enough " + words(needs) if needs else "With {} for {}".format(swap["instead"], swap["name"]) if swap else
+                "Fine without " + words([m["name"] for m in check["missing"]])), ACCENT
+
+    def dish_picture(self, name, x, y, size):
+        found = emojis.matches(name)
+        if found:
+            self.emoji(found[0][0], x, y, size)
+        else:
+            self.icon("pot", x, y, size, look.HUES["Cooking"])
+
+    def next_meal(self):
+        hour = datetime.datetime.now().hour
+        return "breakfast" if hour < 10 else "lunch" if hour < 15 else "dinner"
+
+    def dots_moving(self):
+        self.pause = min(self.pause, 400)
+        return "." * (int(time.monotonic() * 2.5) % 4)
+
+    def page_cooking(self, x, w):
+        def name_a_dish():
+            self.open_write("What would you like to cook? SARA checks what's at home.", "Paneer butter masala", self.open_dish, lambda: self.go("Cooking"))
+        self.heading(x, w, "Cooking", actions=[("Planner", "calendar", self.open_planner), ("Check a dish", "search", name_a_dish)])
+        meal = self.meal = self.meal or self.next_meal()
+
+        def choose(**values):
+            self.meal, self.eater = values.get("meal", self.meal), values.get("eater", self.eater)
+            self.loaded.pop("ideas", None), self.loading.pop("ideas", None)
+            self.sure = None
+        self.choose_person(x, 108, w, "Everyone eats", self.people, self.eater, lambda who: choose(eater=who))
+        for n, name in enumerate(MEAL_AT):
+            self.button((x + n * 158, 180, 150, 60), name.capitalize(), lambda name=name: choose(meal=name), "chosen" if name == meal else False, 22)
+        asking = "ideas" in self.loaded and self.loaded["ideas"] is None
+        self.button((x + 648, 180, w - 648, 60), "Something else" if isinstance(self.loaded.get("ideas"), dict) else "What can I cook?", lambda: self.load(
+            "ideas", "/meals/ideas", {"meal": self.meal, "person_id": self.eater}, 90), True, 26, not asking, icon="sparkle")
+        self.draw_ideas(x, 256, w, 276)
+        self.draw_week(x, 548, w)
+
+    def draw_ideas(self, x, y, w, h):
+        found = self.loaded.get("ideas")
+        dishes = found["dishes"] if isinstance(found, dict) else []
+        if not dishes:
+            look.card(self.screen, PANEL, (x, y, w, h), 24)
+            words = "SARA looks at what's at home and what should be used soon, and suggests up to three dishes."
+            if "ideas" in self.loaded:
+                words = "Looking at what's at home" + self.dots_moving() if found is None else str(found) if isinstance(found, ApiError) else \
+                    "SARA found nothing for {} from what's at home.".format(self.meal)
+            self.icon("pot", x + 100, y + h // 2, 92, look.HUES["Cooking"])
+            rows = self.wrap(words, w - 260, 28, 3)
+            for n, row in enumerate(rows):
+                self.text(row, x + 200, y + h // 2 + int((n - (len(rows) - 1) / 2) * 40), 28, WARN if isinstance(found, ApiError) else TEXT if found is None and "ideas" in self.loaded
+                          else MUTED, anchor="midleft")
+            return
+        wide = (w - 32) // 3
+        for n, dish in enumerate(dishes[:3]):
+            box = pygame.Rect(x + n * (wide + 16), y, wide, h)
+            lit = self.pressable(box, dish["name"], lambda dish=dish: self.open_dish(dish["name"], dish))
+            look.card(self.screen, look.PRESSED if lit else PANEL, box, 24)
+            self.dish_picture(dish["name"], box.x + 52, box.y + 54, 60)
+            rows = self.wrap(dish["name"], wide - 116, 26, 2, True)
+            for i, row in enumerate(rows):
+                self.text(row, box.x + 98, box.y + 54 + int((i - (len(rows) - 1) / 2) * 32), 26, TEXT, True, "midleft")
+            end = self.paragraph(dish["why"][:1].upper() + dish["why"][1:], box.x + 24, box.y + 108, wide - 48, 20, MUTED, 3)
+            if dish["minutes"]:
+                self.text("About {}".format(spell(dish["minutes"] * 60)), box.x + 24, max(end + 2, box.y + 168), 20, MUTED)
+            words, color = self.dish_state(check=dish)
+            look.card(self.screen, color, (box.x + 24, box.bottom - 62, 6, 40), 3)
+            rows = self.wrap(words, wide - 66, 21, 2, True)
+            for i, row in enumerate(rows):
+                self.text(row, box.x + 42, box.bottom - 42 + int((i - (len(rows) - 1) / 2) * 26), 21, color, True, "midleft")
+
+    def draw_week(self, x, y, w):
+        """The planned meals of the next seven days, for the meal chosen above."""
+        today, meals, plural = datetime.date.today(), {}, {"breakfast": "Breakfasts", "lunch": "Lunches", "dinner": "Dinners", "snack": "Snacks"}[self.meal]
+        for m in self.plans_of("week", "/meals/plan/{}/7".format(today)):
+            if m["meal"] == self.meal and m["person_id"] in (None, self.eater):
+                meals[m["day"]] = m
+        busy = "planned" in self.loaded and self.loaded["planned"] is None
+        self.text("Planning the week" + self.dots_moving() if busy else plural + " this week", x, y + 28, 28, TEXT, True, "midleft")
+        lacking = any(m["check"] and (m["check"]["missing"] or m["check"]["short"]) for m in meals.values() if m["status"] == "planned")
+        again = self.sure == "plan"
+
+        def plan():
+            if meals and not again:
+                self.sure = "plan"
+                return
+            self.sure = None
+            self.load("planned", "/meals/plan", {"meal": self.meal, "person_id": self.eater}, 90, self.week_planned)
+        self.button((x + w - 300, y, 300, 56), "Yes, replace the plan" if again and meals else "Plan again" if meals else "Plan the week", plan, "danger" if again and meals else False, 22,
+                    not busy, icon="calendar")
+        if lacking:
+            self.button((x + w - 612, y, 300, 56), "Buy what's missing", lambda: self.load("bought", "/meals/plan/shopping", {}, 40, lambda found: isinstance(found, dict) and (
+                self.show_toast(found["reply"]), self.jobs.put(None))), size=22, enabled=self.loaded.get("bought", 0) is not None, icon="bag")
+        wide = (w - 6 * 10) // 7
+        for n in range(7):
+            day = today + datetime.timedelta(days=n)
+            m, box = meals.get(day.isoformat()), pygame.Rect(x + n * (wide + 10), y + 68, wide, 168)
+            lit = m and self.pressable(box, "meal " + day.isoformat(), lambda m=m: self.open_dish(m["dish"], m["check"], m))
+            look.card(self.screen, look.PRESSED if lit else PANEL if m else look.mix(BG, PANEL, 0.5), box, 18)
+            self.text(self.day_name(day, True), box.centerx, box.y + 22, 19, ACCENT if n == 0 else MUTED, True, "center")
+            if not m:
+                self.text("–", box.centerx, box.y + 92, 28, look.mix(PANEL, MUTED, 0.4), anchor="center")
+                continue
+            self.dish_picture(m["dish"], box.centerx, box.y + 62, 42)
+            for i, row in enumerate(self.wrap(m["dish"], wide - 16, 19, 2, True)):
+                self.text(row, box.centerx, box.y + 102 + i * 24, 19, TEXT if m["status"] == "planned" else MUTED, True, "center")
+            words, color = self.dish_state(m)
+            if m["status"] == "planned":
+                look.card(self.screen, color, (box.centerx - 22, box.bottom - 16, 44, 6), 3)
+            else:
+                self.text(words, box.centerx, box.bottom - 17, 17, MUTED, anchor="center")
+
+    def week_planned(self, found):
+        self.asked = {}
+        if isinstance(found, dict):
+            self.show_toast("Planned. Some things are missing at home." if found["to_buy"] else "Planned. Everything is at home.")
+
+    # ---- one dish: what it needs, how it is made, and that it was made ----
+    def open_dish(self, name, check=None, planned=None):
+        back = "Planner" if self.page == "Planner" else "Cooking"
+        self.go("Dish")
+        for one in ("dish", "recipe", "cooked", "bought", "change"):  # answers about the dish before are not wanted any more
+            self.loaded.pop(one, None), self.loading.pop(one, None)
+        self.sure = None
+        self.dish = {"name": name, "check": check, "planned": planned, "back": back, "servings": (check or planned or {}).get("servings"), "made": False,
+                     "person": planned["person_id"] if planned else self.eater}
+        if not check:
+            self.check_dish()
+
+    def ask_dish(self, name, path, then=None, **more):
+        d = self.dish
+        self.load(name, path, dict({"dish": d["name"], "servings": d["servings"], "person_id": d["person"]}, **more), 90, then)
+
+    def check_dish(self):
+        def checked(found):
+            if isinstance(found, dict):
+                self.dish.update(check=found, name=found["name"], servings=found["servings"])
+        self.ask_dish("dish", "/meals/check", checked)
+
+    def cook_for(self, servings):
+        self.dish["servings"] = max(1, min(20, servings))
+        self.loaded.pop("cooked", None), self.loading.pop("cooked", None)
+        self.check_dish()
+        if "recipe" in self.loaded:
+            self.ask_dish("recipe", "/meals/recipe")
+
+    def made_dish(self, found):
+        """After a yes, or when nothing from the stock is used."""
+        if not isinstance(found, dict) or not found["done"] and found["uses"]:
+            self.toast = ""  # the question is shown where messages are
+            return
+        self.loaded.pop("cooked", None), self.loaded.pop("ideas", None)
+        d, self.asked = self.dish, {}
+        d["made"] = found["done"]
+        self.show_toast(found["reply"])
+        if d["planned"] and d["planned"]["status"] == "planned":
+            if not found["done"] or d["planned"]["day"] != datetime.date.today().isoformat():  # the backend marks only today's
+                self.load("change", "/meals/plan/{}".format(d["planned"]["id"]), {"status": "cooked"}, 40)
+            d["planned"] = dict(d["planned"], status="cooked")
+        self.jobs.put(None)
+        self.check_dish()
+
+    def unmake_dish(self):
+        def undone(found):
+            if isinstance(found, dict):
+                self.dish["made"], self.asked = False, {}
+                self.show_toast(found["reply"] or "Undone.")
+                self.jobs.put(None)
+                self.check_dish()
+        self.load("undone", "/undo", {}, 60, undone)
+
+    def change_meal(self, back=True, **what):
+        """Another dish for a planned meal, or skip it."""
+        def changed(found):
+            self.asked = {}
+            if not isinstance(found, dict) or self.page != "Dish":
+                return
+            if back:
+                return self.go(self.dish["back"])
+            before = self.dish["back"]
+            self.open_dish(found["dish"], found["check"], found)
+            self.dish["back"] = before
+        self.load("change", "/meals/plan/{}".format(self.dish["planned"]["id"]), what, 90, changed)
+
+    def buy_missing(self):
+        check = self.dish["check"]
+        things = [{"name": m["name"], "amount": m["amount"]} for m in check["missing"]] + [{"name": one["name"], "amount": one["need"]} for one in check["short"]]
+
+        def bought(found):
+            if isinstance(found, dict):
+                n = found["added"]
+                self.show_toast("On the shopping list already." if not n else "Added {} thing{} to the shopping list.".format(n, "" if n == 1 else "s"))
+                self.jobs.put(None)
+        self.load("bought", "/meals/missing", {"things": things}, 60, bought)
+
+    def page_dish(self, x, w):
+        d, check, planned = self.dish, self.dish["check"], self.dish["planned"]
+        self.heading(x, w, d["name"][:1].upper() + d["name"][1:], d["back"])
+        if not check:
+            found = self.loaded.get("dish")
+            self.dish_picture(d["name"], x + 60, 200, 92)
+            self.paragraph(str(found) if isinstance(found, ApiError) else "Looking at what's at home" + self.dots_moving(), x + 130, 182, w - 140, 28,
+                           WARN if isinstance(found, ApiError) else MUTED, 3)
+            return
+        waiting = any(name in self.loaded and self.loaded[name] is None for name in ("cooked", "bought", "change", "undone"))
+        words, color = self.dish_state(check=check)
+        self.button((x, 112, 60, 60), "Fewer", lambda: self.cook_for(d["servings"] - 1), size=24, enabled=d["servings"] > 1, icon="minus", bare=True)
+        self.text("For {}".format(d["servings"]), x + 116, 142, 28, TEXT, "black", "center")
+        self.button((x + 172, 112, 60, 60), "More", lambda: self.cook_for(d["servings"] + 1), size=24, enabled=d["servings"] < 20, icon="plus", bare=True)
+        when = "" if not planned else "{} {}".format(self.day_name(datetime.date.fromisoformat(planned["day"]), True), planned["meal"])
+        self.text(", ".join(part for part in ("about " + spell(check["minutes"] * 60) if check["minutes"] else "", when) if part).capitalize(), x + 256, 142, 24, MUTED, anchor="midleft")
+        self.text(words, x + w, 142, 25, color, True, "midright", w - 620)
+        self.draw_needs(check, x, 188, 440, 420)
+        self.draw_recipe(x + 456, 188, w - 456, 420)
+        cooked = self.loaded.get("cooked")
+        if isinstance(cooked, dict) and cooked["uses"] and not cooked["done"]:
+            self.paragraph(cooked["reply"] + " Take it out of the stock?", x, 624, w, 24, TEXT, 2, True)
+            self.button((x, 700, 300, 80), "Yes, we made it", lambda: self.ask_dish("cooked", "/meals/cooked", self.made_dish, confirm=True), True, 26, icon="check")
+            self.button((x + 316, 700, 200, 80), "No", lambda: self.loaded.pop("cooked", None), size=26, icon="close")
+            return
+        buttons = [("Undo", "undo", self.unmake_dish, False)] if d["made"] else [("We made this", "check", lambda: self.ask_dish("cooked", "/meals/cooked", self.made_dish), True)]
+        if check["missing"] or check["short"]:
+            buttons.append(("Buy what's missing", "bag", self.buy_missing, False))
+        if planned and not d["made"] and planned["status"] != "cooked":
+            def another():
+                self.open_write("What instead of {}?".format(d["name"]), "Rajma chawal", lambda text: (self.go("Dish"), self.change_meal(False, dish=text)), lambda: self.go("Dish"))
+            buttons.append(("Another dish", "pencil", another, False))
+            skipped = planned["status"] == "skipped"
+            buttons.append(("Plan it again" if skipped else "Skip it", "undo" if skipped else "following", lambda: self.change_meal(status="planned" if skipped else "skipped"), False))
+        wide = min(330, (w - 12 * (len(buttons) - 1)) // len(buttons))
+        for n, (label, icon, action, on) in enumerate(buttons):
+            self.button((x + n * (wide + 12), 700, wide, 80), label, action, on, 24, not waiting, icon=icon)
+        if waiting:
+            self.text("One moment" + self.dots_moving(), x, 656, 24, ACCENT, True, "midleft")
+
+    def draw_needs(self, check, x, y, w, h):
+        """What is missing first, then what is there."""
+        look.card(self.screen, PANEL, (x, y, w, h), 24)
+        rows = [(WARN if m["must"] and not m["instead"] else ACCENT, m["name"], m["amount"], "Use {} instead".format(m["instead"]) if m["instead"] else
+                 "Can't do without it" if m["must"] else "Can be left out" + (": " + m["note"] if m["note"] else "")) for m in check["missing"]]
+        rows += [(WARN, one["name"], one["need"], "Only {} at home".format(one["have"])) for one in check["short"]]
+        rows.sort(key=lambda row: row[0] != WARN)
+        top, more = y + 20, len(rows) - (5 if len(rows) == 5 and not check["have"] else 4)
+        if rows:
+            self.text("Missing", x + 24, top, 24, TEXT, True)
+            top += 40
+        for color, name, much, note in rows[:len(rows) - max(0, more)]:
+            look.card(self.screen, color, (x + 24, top + 4, 6, 44), 3)
+            self.text(name[:1].upper() + name[1:] + (", " + much if much else ""), x + 44, top, 23, TEXT, True, width=w - 64)
+            self.text(note, x + 44, top + 29, 18, MUTED, width=w - 64)
+            top += 60
+        if more > 0:
+            self.text("and {} more".format(more), x + 44, top, 20, MUTED)
+            top += 32
+        if check["have"] and top < y + h - 60:
+            self.icon("check", x + 36, top + 18, 26, GOOD)
+            self.text("At home", x + 58, top + 4, 24, TEXT, True)
+            self.paragraph(", ".join(check["have"]), x + 24, top + 42, w - 48, 21, MUTED, max(1, (y + h - top - 54) // 29))
+
+    def draw_recipe(self, x, y, w, h):
+        found = self.loaded.get("recipe")
+        if isinstance(found, dict):
+            return self.show_details("\n".join(["{}. {}".format(n, step) for n, step in enumerate(found["steps"], 1)] or ["SARA has no steps for this one."]) +
+                                     "\n \nIt takes: " + ", ".join(found["ingredients"]) + ".", x, y, w, y + h)
+        look.card(self.screen, PANEL, (x, y, w, h), 24)
+        if "recipe" not in self.loaded or isinstance(found, ApiError):
+            if found:
+                self.paragraph(str(found), x + 30, y + 40, w - 60, 24, WARN, 3)
+            self.button((x + w // 2 - 170, y + h // 2 - 40, 340, 80), "How to make it", lambda: self.ask_dish("recipe", "/meals/recipe"), size=27, icon="pot")
+        else:
+            self.text("Writing the recipe" + self.dots_moving(), x + w // 2, y + h // 2, 27, MUTED, anchor="center")
+
+    def write_reminder(self):
+        """First the words, then for whom and when."""
+        at = datetime.datetime.now() + datetime.timedelta(hours=1)
+        if self.day > at.date():
+            at = datetime.datetime.combine(self.day, datetime.time(9))
+        self.new = {"text": "", "person": self.whose, "day": at.date(), "clock": at.strftime("%H:00"), "repeat": "none", "important": False}
+        self.type_reminder()
+
+    def type_reminder(self):
+        def save(text):
+            self.new["text"] = text
+            self.go("Remind")
+        self.open_write("What should SARA remind about?", "Call mom", save, lambda: self.go("Remind") if self.new["text"] else self.open_planner(self.whose, self.day))
+        self.written = self.new["text"]
+
+    def stepper(self, x, y, clock, change, name, step=15, on=True):
+        """A time of day between two buttons. Returns its width."""
+        self.button((x, y, 60, 60), name + " earlier", lambda: change(-step), size=24, enabled=on, icon="minus", bare=True)
+        self.text(clock, x + 116, y + 30, 32, TEXT if on else MUTED, "black", "center")
+        self.button((x + 172, y, 60, 60), name + " later", lambda: change(step), size=24, enabled=on, icon="plus", bare=True)
+        return 232
+
+    def page_remind(self, x, w):
+        new, today = self.new, datetime.date.today()
+        at = datetime.datetime.combine(new["day"], datetime.time(*map(int, new["clock"].split(":"))))
+        ready = at > datetime.datetime.now()
+
+        def put(**values):
+            new.update(values)
+        self.heading(x, w, "New reminder", lambda: self.open_planner(self.whose, self.day), [("Save", "check", self.save_reminder, True, ready and self.loaded.get("remind", 0) is not None)])
+        lit = self.pressable((x, 112, w, 72), "Change the words", self.type_reminder)
+        look.card(self.screen, RAISED if lit else PANEL, (x, 112, w, 72), 20)
+        self.text(new["text"][:1].upper() + new["text"][1:], x + 26, 148, 32, TEXT, True, "midleft", w - 110)
+        self.icon("pencil", x + w - 42, 148, 28, MUTED)
+        for label, y in (("Who", 238), ("Day", 318), ("Time", 398), ("Repeat", 478)):
+            self.text(label, x, y, 24, MUTED, True, "midleft")
+        left = x + 110
+        self.choose_person(left, 208, w - 110, "Everyone", self.people, new["person"], lambda who: put(person=who), 60)
+        wide = (w - 110 + 8) // 7
+        for n in range(7):
+            day = today + datetime.timedelta(days=n)
+            if n == 6 and new["day"] > day:
+                day = new["day"]  # chosen in the calendar
+            self.button((left + n * wide, 288, wide - 8, 60), self.day_name(day, True), lambda day=day: put(day=day), "chosen" if day == new["day"] else False, 21)
+        self.stepper(left, 368, new["clock"], lambda minutes: put(clock=later(new["clock"], minutes)), "Time", 5)
+        for n, (label, clock) in enumerate((("Morning", "08:00"), ("Noon", "12:00"), ("Evening", "18:00"), ("Night", "21:00"))):
+            self.button((left + 256 + n * 192, 368, 184, 60), "{} {}".format(label, clock), lambda clock=clock: put(clock=clock), "chosen" if clock == new["clock"] else False, 21)
+        wide = (w - 110 + 8) // len(REPEATS)
+        for n, (repeat, label) in enumerate(REPEATS):
+            self.button((left + n * wide, 448, wide - 8, 60), label, lambda repeat=repeat: put(repeat=repeat), "chosen" if repeat == new["repeat"] else False, 21)
+        self.switch((x, 540, w, 72), "Important: SARA asks again until it is done", new["important"], lambda: put(important=not new["important"]))
+        person = next((called(p) for p in self.people if p["id"] == new["person"]), "everyone")
+        words = "SARA reminds {} {} at {}{}.".format(person, {"Today": "today", "Tomorrow": "tomorrow"}.get(self.day_name(new["day"]), "on " + self.day_name(new["day"])), new["clock"],
+                                                     "" if new["repeat"] == "none" else ", then " + dict(REPEATS)[new["repeat"]].lower().replace("weekdays", "every weekday"))
+        self.text(words if ready else "That time has already passed. Choose a later one.", x, 660, 26, ACCENT if ready else WARN, anchor="midleft", width=w)
+
+    def save_reminder(self):
+        new = self.new
+
+        def saved(found):
+            if not isinstance(found, ApiError) and self.page == "Remind":
+                self.open_planner(self.whose, new["day"])
+                self.show_toast("I'll remind {} {}.".format(found["person"] or "everyone", found["when"]))
+        self.load("remind", "/reminders", {"text": new["text"], "person_id": new["person"], "at": "{}T{}".format(new["day"].isoformat(), new["clock"]),
+                                           "repeat": new["repeat"], "important": new["important"]}, then=saved)
+
+    # ---- when SARA may speak up ----
+    def open_times(self):
+        self.go("Times")
+        self.hours = {}
+        self.load("times", "/times", then=lambda found: isinstance(found, dict) and self.hours.update(found))
+
+    def set_hours(self, key, value):
+        """Shown at once, and sent when nobody has tapped for a moment. key: summary, quiet, or a person's id."""
+        self.hours[key] = value
+        if key not in self.saving:
+            self.saving.add(key)
+            threading.Thread(target=self.send_hours, args=(key,), daemon=True).start()
+
+    def send_hours(self, key):
+        sent = object()
+        while sent != self.hours.get(key):
+            time.sleep(0.7)
+            sent = self.hours.get(key)
+            try:
+                if isinstance(key, int):
+                    call("/people/{}/morning".format(key), {"at": sent})
+                else:
+                    call("/times", {key: sent})
+            except (ApiError, OSError, ValueError) as e:
+                self.post({"say": str(e) if isinstance(e, ApiError) else "Not saved. Can't reach the inventory server."})
+                break
+        self.saving.discard(key)
+        self.jobs.put(None)
+
+    def page_times(self, x, w):
+        self.heading(x, w, "When SARA speaks up", "Planner")
+        if self.waiting("times", x, 140, "Looking") is None or "quiet" not in self.hours:
+            return
+        rows = [("summary", "Good morning, everyone", "What the day brings, for the whole house", "08:00")]
+        rows += [("quiet", "Quiet hours", "Only reminders set for this time are said", None)]
+        rows += [(p["id"], "{}'s morning".format(called(p)), "Their day, the first time they talk to SARA after this", "07:00") for p in self.people]
+        for y, (key, title, note, usual) in self.rows(x, w, 116, rows, 100):
+            person = next((p for p in self.people if p["id"] == key), None)
+            value = self.hours[key] if key in self.hours else person and person.get("morning")
+            look.card(self.screen, PANEL, (x, y, w, 90), 20)
+            self.text(title, x + 26, y + 13, 27, TEXT, True, width=440)
+            self.text(note, x + 26, y + 52, 20, MUTED, width=436 if key == "quiet" else 640)
+            if key == "quiet":
+                pair = value or ["23:00", "07:00"]
+                self.text("to", x + 723, y + 45, 22, MUTED, anchor="center")
+                self.stepper(x + 470, y + 15, pair[0], lambda m, pair=pair: self.set_hours("quiet", [later(pair[0], m), pair[1]]), "Quiet from", on=bool(value))
+                self.stepper(x + 744, y + 15, pair[1], lambda m, pair=pair: self.set_hours("quiet", [pair[0], later(pair[1], m)]), "Quiet until", on=bool(value))
+            else:
+                self.stepper(x + 744, y + 15, value or usual, lambda m, key=key, now=value or usual: self.set_hours(key, later(now, m, "11:59" if person else "23:59") if person else later(now, m)),
+                             title, on=bool(value))
+            self.button((x + w - 136, y + 15, 120, 60), "On" if value else "Off", lambda key=key, value=value, usual=usual: self.set_hours(
+                key, None if value else usual or ["23:00", "07:00"]), "chosen" if value else False, 24)
+
+    # ---- learning a voice: someone reads a few sentences ----
+    def open_learn(self, person):
+        self.go("Learn")
+        self.person, self.sentence, self.learnt = person, 0, ""
+        self.load("voice", "/people/{}/voice".format(person["id"]))
+
+    def record_voice(self):
+        if self.turn or self.busy:
+            return
+        person, turn = self.person, Turn()
+        self.turn, self.learnt = turn, ""
+        self.talk = {"state": "idle", "hearing": "Getting the microphone ready"}
+
+        def work():
+            found = "That did not work. Try again."
+            try:
+                self.hold_music(turn)
+                host("voice_start", 20)
+                if turn.is_set():
+                    host("voice_stop", 5)
+                    return
+                self.post({"turn": turn, "talk": {"state": "idle", "hearing": "Listening"}})
+                audio = base64.b64decode(host("voice_finish", 40)["audio"])
+                if turn.is_set():
+                    return
+                self.post({"turn": turn, "talk": {"state": "idle", "hearing": "One moment"}})
+                found = json.loads(fetch("/people/{}/voice".format(person["id"]), audio, 45, "audio/wav"))
+            except ApiError as e:
+                found = str(e)
+            except (OSError, ValueError, KeyError):
+                pass
+            self.post({"learnt": found, "turn": turn})
+        threading.Thread(target=work, daemon=True).start()
+
+    def receive_learnt(self, result):
+        found = result["learnt"]
+        if result["turn"] is not self.turn:
+            return
+        self.drop_talk()
+        if isinstance(found, str):
+            self.learnt = found
+        elif found["sounds_like"]:
+            self.learnt = "That sounded like {}. Is {} reading?".format(found["sounds_like"], called(self.person))
+        elif not found["kept"]:
+            self.learnt = "That was too short or too quiet. Read it once more."
+        else:
+            self.sentence += 1
+        if isinstance(found, dict):
+            self.loaded["voice"] = found
+
+    def page_learn(self, x, w):
+        person = self.person
+        self.heading(x, w, "{}'s voice".format(called(person)), lambda: self.open_person(person))
+        known = self.waiting("voice", x, 140, "Looking")
+        if not known:
+            return
+        if not known["enabled"]:
+            self.paragraph("The Jetson can't tell voices apart yet: its speaker model is missing.", x, 140, w, 28, MUTED)
+            return
+        hearing = self.talk.get("hearing") or ""
+        lines = known["sentences"]
+        need = max(3, known["prints"])
+        for n in range(3):
+            look.card(self.screen, look.GOOD if n < known["prints"] else RAISED, (x + n * 76, 124, 66, 12), 6)
+        self.text("SARA knows this voice. More sentences make her surer." if known["enough"] else "Read {} sentence{} aloud, as you normally talk.".format(
+            need - known["prints"], "" if need - known["prints"] == 1 else "s"), x + 246, 130, 24, look.GOOD if known["enough"] else MUTED, anchor="midleft", width=w - 250)
+        look.card(self.screen, PANEL, (x, 176, w, 250), 30)
+        rows = self.wrap(lines[self.sentence % len(lines)], w - 120, 40, 4, True)
+        for n, row in enumerate(rows):
+            self.text(row, x + w // 2, 301 + int((n - (len(rows) - 1) / 2) * 56), 40, TEXT, True, "center")
+        middle, now = x + w // 2, time.monotonic()
+        if hearing:
+            self.pause = min(self.pause, 60)
+            listening = hearing == "Listening"
+            levels = (self.voice_levels[-15:] if listening else []) or [0]
+            for n in range(15):
+                tall = levels[n - 15 + len(levels)] if n >= 15 - len(levels) else 0
+                high = int(10 + 90 * tall)
+                look.card(self.screen, ACCENT if listening else RAISED, (middle - 165 + n * 22, 520 - high // 2, 14, high), 7)
+            self.text("Listening. Read it aloud." if listening else hearing, middle, 610, 28, ACCENT, True, "center")
+            self.button((middle - 110, 650, 220, 80), "Cancel", self.drop_talk, size=26)
+        else:
+            self.button((middle - 170, 470, 340, 104), "Read it now", self.record_voice, True, 32, not self.busy, icon="mic")
+            self.text(self.learnt, middle, 612, 25, WARN, anchor="center", width=w)
+            self.button((middle - 130, 650, 260, 72), "Another sentence", lambda: setattr(self, "sentence", self.sentence + 1), size=24)
+        self.text("The recordings stay on the Jetson. You can delete them under About.", middle, 766, 20, MUTED, anchor="center", width=w)
+
     # ---- the camera: the picture on the left, what to do with it on the right ----
     def frame_of(self, x, text, picture="camera"):
         box = pygame.Rect((x, 116), PHOTO)
@@ -2627,20 +3789,338 @@ class App:
         return box
 
     def page_camera(self, x, w):
-        self.heading(x, w, "Camera")
+        waiting = [d for d in self.plans_of("drafts", "/drafts") if not (self.trip and d["id"] == self.trip["id"])]
+        if self.bill_for:
+            self.heading(x, w, "Photograph the bill", self.back_to_trip)
+        else:
+            self.heading(x, w, "Camera")
         self.frame_of(x, "Taking a photo" if self.photo_busy else "Starting live view" if self.live else "No photo yet" if CAM
                       else "The camera is not set up")
         if self.photo:
             live = "Live" if self.live else "Taken at " + self.photo_time if self.photo_time else "Paused"
             if self.live:
-                look.card(self.screen, WARN, (x + 176, 52, 16, 16), 8)
-            self.text(live, x + (204 if self.live else 176), 60, 24, MUTED, anchor="midleft")
+                look.card(self.screen, WARN, (x + PHOTO[0] - 90, 52, 16, 16), 8)
+            self.text(live, x + PHOTO[0], 60, 24, MUTED, anchor="midright")
         ready, left, wide = bool(CAM) and not self.photo_busy, x + PHOTO[0] + 16, w - PHOTO[0] - 16
         self.button((left, 116, wide, 120), "Wait" if self.photo_busy else "Take photo", self.take_photo, ready, 26, ready, icon="camera")
         self.button((left, 252, wide, 96), "Stop live" if self.live else "Live view", self.stop_live if self.live else self.start_live,
                     "chosen" if self.live else False, enabled=ready, icon="stop" if self.live else "play")
         self.button((left, 364, wide, 96), "Light on" if self.light else "Light off",
                     lambda: self.set_light(not self.light), "chosen" if self.light else False, enabled=ready, icon="bulb")
+
+        ready = ready and bool(self.shot) and not self.live and self.loaded.get("read", 0) is not None
+        if self.bill_for:
+            self.button((left, 480, wide, 120), "Read this bill", lambda: self.read_photo(bill=True), ready, 25, ready, icon="coin")
+        else:
+            self.button((left, 480, wide, 104), "Add groceries", self.read_photo, ready, 25, ready, icon="bag")
+            self.button((left, 596, wide, 64), "Only one thing", lambda: self.read_photo(single_item="true"), size=22, enabled=ready)
+            count = len(waiting) + bool(self.trip)
+            if count:
+                self.button((left, 672, wide, 60), "To check: {}".format(count), lambda: self.open_waiting(waiting), size=22, icon="check")
+        self.paragraph("An AI service on the internet reads the photo when you tap." if ready else "Take a photo first, then SARA can read it.",
+                       left, 740 if not self.bill_for else 612, wide, 17, MUTED, 2)
+
+    # ---- groceries from a photo: SARA reads it, somebody checks the list, and only then it is stock ----
+    def open_waiting(self, waiting):
+        if self.trip or not waiting:
+            return self.back_to_trip()
+        if len(waiting) == 1:
+            return self.open_trip(waiting[0]["id"])
+        self.go("Waiting")
+
+    def page_waiting(self, x, w):
+        self.heading(x, w, "Waiting to be checked", "Camera")
+        for y, d in self.rows(x, w, 116, self.plans_of("drafts", "/drafts")):
+            self.row(x, y, w, "List {}".format(d["id"]), lambda d=d: self.open_trip(d["id"]))
+            self.icon("bag", x + 44, y + 38, 38, look.HUES["Shopping"])
+            self.text("{} thing{}".format(d["items"], "" if d["items"] == 1 else "s"), x + 86, y + 38, 27, TEXT, True, "midleft")
+            self.text(self.day_name(local_time(d["at"]).date()) + local_time(d["at"]).strftime(", %H:%M"), x + w - 24, y + 38, 23, MUTED, anchor="midright")
+
+    def open_trip(self, number):
+        self.trip = None
+        self.go("Draft")
+        self.load("read", "/drafts/{}".format(number), then=self.took_trip)
+
+    def back_to_trip(self):
+        self.go("Draft")
+
+    def read_photo(self, bill=False, **values):
+        """The Jetson reads it with an AI model: up to a minute, or two."""
+        shot, path = self.shot, "/drafts/{}/bill".format(self.bill_for) if bill else "/drafts"
+        if not bill:
+            self.trip = None
+        self.go("Draft")
+        self.load("read", path, then=self.took_trip, ask=lambda: send_photo(path, shot, "bills" if bill else "files", **values))
+
+    def took_trip(self, found):
+        self.asked.pop("drafts", None)
+        if isinstance(found, ApiError):
+            return self.trip_gone(found)
+        self.trip, self.sure = found, None
+        if self.page not in ("Draft", "Line", "Trip"):
+            self.show_toast("The groceries are ready to be checked: Camera, To check.")
+
+    def trip_gone(self, problem):
+        """Somebody confirmed or discarded this list on a phone meanwhile. After any other problem it is still here."""
+        if "already confirmed" in str(problem) or "already discarded" in str(problem):
+            self.trip = None
+
+    def change_trip(self, path="", body=None):
+        """Every answer is the whole list as it is now."""
+        self.load("read", "/drafts/{}{}".format(self.trip["id"], path), body or {}, 30, self.took_trip)
+
+    @staticmethod
+    def much(line):
+        """How much of it, in words."""
+        size = "{:g} {}".format(line["size"], line["unit"] or "").strip() if line["size"] else ""
+        count = "{:g}".format(line["count"]) if line["count"] else ""
+        if line["kind"] == "weight":
+            return size
+        return "{} × {}".format(count or 1, size) if size else count and count + " pcs"
+
+    def owner_words(self, line):
+        """Whose a personal thing will be."""
+        def name(who):
+            return next((called(p) for p in self.people if p["id"] == who), "")
+        if name(line["owner"]):
+            return "for " + name(line["owner"])
+        shopped = name(self.trip["person"])
+        return "for {}, who shopped".format(shopped) if shopped else "whose is it?"
+
+    def page_draft(self, x, w):
+        trip, waits = self.trip, self.loaded.get("read", 0) is None
+        found = self.loaded.get("read")
+        if not trip:
+            self.heading(x, w, "Reading the photo" if waits else "Groceries", "Camera")
+            if waits:
+                box = pygame.Rect(x, 130, 600, 450)
+                if self.photo:
+                    self.screen.blit(pygame.transform.smoothscale(self.photo, box.size), box)
+                    line = box.y + int((math.sin(time.monotonic() * 1.6) + 1) / 2 * (box.h - 6))
+                    look.card(self.screen, ACCENT, (box.x, line, box.w, 5), 2)  # her eyes going over it
+                    self.pause = min(self.pause, 80)
+                self.text("SARA is looking" + self.dots_moving(), x + 640, 300, 34, TEXT, True, "midleft")
+                self.paragraph("This takes 10 to 60 seconds. You can leave this page; the list waits for you under Camera.", x + 640, 340, w - 640, 24, MUTED, 4)
+            else:
+                self.empty(x, 140, str(found) if isinstance(found, ApiError) else "Nothing to check.", w, "camera")
+                self.button((x, 240, 300, 96), "Back to the camera", lambda: self.go("Camera"), True, 25)
+            return
+        items, sure = trip["items"], self.sure == "discard"
+        self.heading(x, w, "Check the groceries", "Camera", [
+            ("Add a thing", "plus", self.add_line, False, not waits),
+            ("Yes, discard" if sure else "Discard", "trash", self.discard_trip, "danger" if sure else False, not waits)])
+        store = next((s["name"] for s in self.loaded.get("stores") or [] if s["id"] == trip["store"]), "") if isinstance(self.loaded.get("stores"), list) else ""
+        if "stores" not in self.loaded:
+            self.load("stores", "/stores")
+        shopped = next((called(p) for p in self.people if p["id"] == trip["person"]), "")
+        bill = trip["bill"]
+        chips = [(shopped + " shopped" if shopped else "Who shopped?", "people", self.open_about_trip), (store or (bill or {}).get("store") or "Which shop?", "bag", self.open_about_trip),
+                 (self.day_name(datetime.date.fromisoformat(trip["day"])) if trip["day"] else "Today", "calendar", self.open_about_trip),
+                 ("Bill: " + self.rupees(bill["total"]) if bill and bill["total"] else "Bill is in" if bill else "Add the bill", "coin", self.add_bill)]
+        wide = (w + 12) // 4
+        for n, (label, icon, action) in enumerate(chips):
+            self.button((x + n * wide, 108, wide - 12, 60), label, action, size=22, icon=icon, enabled=not waits and not (n == 3 and bill))
+        if not items:
+            self.empty(x, 210, "Nothing is left. Add a thing, or discard this and take another photo.", w, "bag")
+        for y, line in self.rows(x, w, 184, items, bottom=684):
+            self.row(x, y, w, "Line {}".format(line["id"]), (lambda i=line: self.open_line(i)) if not waits else None, w - 260)
+            self.emoji(emojis.guess(line["name"], line["category"]), x + 42, y + 38, 46)
+            name = line["name"] if not line["brand"] or line["brand"].lower() in line["name"].lower() else line["brand"] + " " + line["name"]
+            self.text(name[:1].upper() + name[1:], x + 82, y + 8, 27, TEXT if line["keep"] else MUTED, True, width=w - 360)
+            open_ = line["personal"] and self.owner_words(line).endswith("?")
+            facts = [self.much(line) or "how much?", self.rupees(line["price"]) if line["price"] is not None else "",
+                     "best before " + datetime.date.fromisoformat(line["expires"]).strftime("%-d %b") if line["expires"] else "",
+                     self.owner_words(line) if line["personal"] else ""]
+            facts = ", ".join(f for f in facts if f)
+            facts = " ".join([facts[:1].upper() + facts[1:] + ("" if facts.endswith("?") or not line["notes"] else "."), *line["notes"]])
+            self.text(facts, x + 82, y + 44, 20, ACCENT if open_ or not self.much(line) else MUTED, width=w - 360)
+            self.button((x + w - 250, y + 8, 166, 60), "Kept" if line["keep"] else "Not kept", lambda i=line: self.change_trip("/items/{}".format(i["id"]), {"keep": not i["keep"]}),
+                        "chosen" if line["keep"] else False, 21, not waits, icon="check" if line["keep"] else None)
+            self.button((x + w - 74, y + 8, 64, 60), "Remove {}".format(line["id"]), lambda i=line: self.change_trip("/items/{}".format(i["id"]), {"removed": True}), enabled=not waits, icon="trash", bare=True)
+        kept = sum(line["keep"] for line in items)
+        notes = ([bill["check"]] if bill and bill["check"] else []) + trip["notes"]
+        self.paragraph(" ".join(notes) or "\"Not kept\" counts as spending only: a carry bag, a gift.", x, 704, w - 440, 21, MUTED, 3)
+        self.button((x + w - 420, 700, 420, 84), "One moment" if waits else "Put {} thing{} into stock".format(kept, "" if kept == 1 else "s") if kept else "Save the spending",
+                    self.confirm_trip, True, 26, bool(items) and not waits, icon="check")
+
+    def confirm_trip(self):
+        trip = self.trip
+
+        def done(found):
+            if isinstance(found, ApiError):
+                return self.trip_gone(found)
+            self.trip = None
+            self.asked.pop("drafts", None), self.loaded.pop("read", None)
+            self.jobs.put(None)  # the stock and the shopping list are different now
+            if self.page == "Draft":
+                self.go("Inventory")
+            self.show_toast("{} thing{} added to the stock.".format(found["added"], "" if found["added"] == 1 else "s"))
+        self.load("read", "/drafts/{}/confirm".format(trip["id"]), {}, 45, done)
+
+    def discard_trip(self):
+        if self.sure != "discard":
+            self.sure = "discard"
+            return
+
+        def done(found):
+            if not isinstance(found, ApiError):
+                self.trip = None
+                self.asked.pop("drafts", None), self.loaded.pop("read", None)
+                if self.page == "Draft":
+                    self.go("Camera")
+                    self.show_toast("Discarded. Nothing was added.")
+        self.sure = None
+        self.load("read", "/drafts/{}/discard".format(self.trip["id"]), {}, 30, done)
+
+    def add_line(self):
+        def save(text):
+            self.go("Draft")
+            self.change_trip("/items", {"name": text[:40], "count": 1})
+        self.open_write("What did the photo miss?", "Bread", save, lambda: self.go("Draft"))
+
+    def add_bill(self):
+        self.bill_for, self.shot, self.photo = self.trip["id"], None, None
+        self.go("Camera")
+
+    # who shopped, where and when
+    def open_about_trip(self):
+        self.about = {name: self.trip[name] for name in ("person", "store", "day")}
+        self.go("Trip")
+        self.load("stores", "/stores")
+
+    def page_trip(self, x, w):
+        about, today = self.about, datetime.date.today()
+        self.heading(x, w, "About this shopping", "Draft", [("Save", "check", self.save_about, True)])
+        self.text("Who shopped", x, 142, 24, MUTED, True, "midleft")
+        self.choose_person(x, 164, w, "Not said", self.people, about["person"], lambda who: about.update(person=who), 64)
+        self.text("A personal thing without an owner goes to them.", x, 252, 20, MUTED, anchor="midleft")
+        self.text("Where", x, 312, 24, MUTED, True, "midleft")
+        stores = self.loaded.get("stores")
+        if not isinstance(stores, list):
+            self.text(str(stores) if stores else "Looking" + self.dots_moving(), x, 364, 24, MUTED, anchor="midleft", width=w)
+        else:
+            wide = (w + 10) // 4
+            for n, one in enumerate(sorted(stores, key=lambda s: s["id"] != about["store"])[:12]):  # the chosen one is always there
+                self.button((x + n % 4 * wide, 334 + n // 4 * 74, wide - 10, 64), one["name"], lambda i=one["id"]: about.update(store=None if about["store"] == i else i),
+                            "chosen" if about["store"] == one["id"] else False, 22)
+        self.text("When", x, 590, 24, MUTED, True, "midleft")
+        day = datetime.date.fromisoformat(about["day"]) if about["day"] else today
+
+        def move(step):
+            other = min(today, day + datetime.timedelta(days=step))
+            about["day"] = None if other == today else other.isoformat()
+        self.day_buttons(x, 612, day, move, "Day", day < today)
+
+    def day_buttons(self, x, y, day, move, name, later=True, wide=230):
+        self.button((x, y, 60, 60), name + " before", lambda: move(-1), enabled=True, icon="minus", bare=True)
+        self.text(self.day_name(day) if day else "Usual", x + 60 + (wide - 120) // 2, y + 30, 25, TEXT, True, "center", wide - 128)
+        self.button((x + wide - 60, y, 60, 60), name + " after", lambda: move(1), enabled=later, icon="plus", bare=True)
+
+    def save_about(self):
+        changed = {name: value for name, value in self.about.items() if value != self.trip[name]}
+        self.go("Draft")
+        if changed:
+            self.change_trip("", changed)
+
+    # one thing on the list. What is changed is sent together, when the page is left
+    def open_line(self, line):
+        self.item_line = dict(line)
+        self.go("Line")
+
+    def type_line(self, title, hint, now, keys, take):
+        """take(text) puts the typed words into the line, or returns what is wrong with them."""
+        def save(text):
+            wrong = take(text)
+            if wrong:
+                self.show_toast(wrong)
+            else:
+                self.go("Line")
+        self.open_write(title, hint, save, lambda: self.go("Line"))
+        self.written, self.keys = now, keys
+
+    def type_size(self):
+        line = self.item_line
+
+        def take(text):
+            found = re.fullmatch(r"([\d.,]+)\s*(kg|g|l|ml|pcs)\.?", text.strip().lower())
+            try:
+                size = float(found.group(1).replace(",", "."))
+            except (AttributeError, ValueError):
+                return "Type a number and g, kg, ml or L."
+            if not 0 < size < 100000:
+                return "That can't be right."
+            line.update(size=size, unit={"l": "L"}.get(found.group(2), found.group(2)))
+        self.type_line("How much does it weigh?" if line["kind"] == "weight" else "How much is in one pack?", "500 g",
+                       "{:g} {}".format(line["size"], line["unit"] or "").strip() if line["size"] else "", "abc", take)
+
+    def type_price(self):
+        line = self.item_line
+
+        def take(text):
+            try:
+                price = float(text.replace(",", ".").replace("₹", ""))
+            except ValueError:
+                return "Type only the number."
+            if not 0 <= price < 1000000:
+                return "That can't be right."
+            line["price"] = round(price, 2)
+        self.type_line("What did it cost, all of it together, in rupees?", "45", "" if line["price"] is None else "{:g}".format(line["price"]), "123", take)
+
+    def page_line(self, x, w):
+        line, today = self.item_line, datetime.date.today()
+        self.heading(x, w, line["name"][:1].upper() + line["name"][1:], self.save_line, [("Done", "check", self.save_line, True)])
+        left = x + 170
+
+        def label(words, y):
+            self.text(words, x, y, 23, MUTED, True, "midleft")
+        label("Name", 150)
+        self.button((left, 118, 470, 64), line["name"], lambda: self.type_line("What is it?", "Bread", line["name"][:40], "abc", lambda text: line.update(name=text[:40])), size=25, icon="pencil")
+        self.emoji(emojis.guess(line["name"], line["category"]), left + 530, 150, 58)
+        label("How much", 230)
+        if line["kind"] != "weight":
+            count = line["count"] or 1
+            self.button((left, 200, 60, 60), "Fewer", lambda: line.update(count=max(1, math.ceil(count) - 1)), enabled=count > 1, icon="minus", bare=True)
+            self.text("{:g}".format(count), left + 116, 230, 32, TEXT, "black", "center")
+            self.button((left + 172, 200, 60, 60), "More", lambda: line.update(count=min(999, int(count) + 1)), icon="plus", bare=True)
+        size = "{:g} {}".format(line["size"], line["unit"] or "").strip() if line["size"] else ""
+        self.button((left + (0 if line["kind"] == "weight" else 256), 200, 300, 60), size + (" each" if line["kind"] != "weight" else "") if size else "Size of one pack", self.type_size, size=23, icon="pencil")
+        if size and line["kind"] == "pack":
+            self.button((left + 568, 200, 200, 60), "Just pieces", lambda: line.update(size=None, unit=None, kind="count"), size=22)
+        label("Price", 310)
+        self.button((left, 280, 300, 60), self.rupees(line["price"]) if line["price"] is not None else "Add the price", self.type_price, size=24, icon="coin")
+        label("Best before", 390)
+        ends = datetime.date.fromisoformat(line["expires"]) if line["expires"] else None
+
+        def until(day):
+            line["expires"] = day and day.isoformat()
+        for n, (words, days) in enumerate([("Usual", None)] + SHELF[1:]):
+            day = days and today + datetime.timedelta(days=days)
+            self.button((left + n * 134, 360, 126, 60), words, lambda day=day: until(day), "chosen" if day == ends else False, 21)
+        self.day_buttons(left + 684, 360, ends, lambda step: until(max(today, (ends or today) + datetime.timedelta(days=step))), "Best before", wide=w - 854)
+        self.switch((x, 442, w, 72), "Put it into the stock", line["keep"], lambda: line.update(keep=not line["keep"]))
+        self.text("Off: bought but not kept, like a carry bag or a gift. It only counts as spending.", x + 20, 536, 20, MUTED, anchor="midleft")
+        if line["personal"]:
+            label("Whose", 602)
+            self.choose_person(left, 570, w - 170, "Who shopped", self.people, line["owner"], lambda who: line.update(owner=who), 64)
+        elif line["notes"]:
+            self.paragraph(" ".join(line["notes"]), x, 574, w, 22, ACCENT, 3)
+        self.button((x, 700, 300, 76), "Remove it", self.drop_line, size=24, icon="trash")
+
+    def drop_line(self):
+        number = self.item_line["id"]
+        self.go("Draft")
+        self.change_trip("/items/{}".format(number), {"removed": True})
+
+    def save_line(self):
+        line, was = self.item_line, next((i for i in self.trip["items"] if i["id"] == self.item_line["id"]), None)
+        self.go("Draft")
+        if not was:
+            return
+        changed = {name: line[name] for name in ("name", "price", "expires", "keep", "owner") if line[name] != was[name]}
+        if any(line[name] != was[name] for name in ("count", "size", "unit")):
+            changed.update(kind=line["kind"] if line["kind"] == "weight" else "pack" if line["size"] else "count", count=line["count"] or 1, size=line["size"], unit=line["unit"])
+        if changed:
+            self.change_trip("/items/{}".format(line["id"]), changed)
 
     def page_scan(self, x, w):
         self.heading(x, w, "Scan barcode", lambda: self.go("Inventory"))
@@ -2662,23 +4142,25 @@ class App:
         self.code = ""
         self.go("Number")
 
-    def keypad(self, x, y, press, delete, wide=200, high=96):
+    def keypad(self, x, y, press, delete, count=None, wide=200, high=96):
         for i, key in enumerate("123456789"):
             self.button((x + i % 3 * (wide + 14), y + i // 3 * (high + 14), wide, high), key, lambda k=key: press(k), size=40, key=True)
         y += 3 * (high + 14)
         self.button((x, y, wide, high), "Delete", delete, size=26, key=True)
         self.button((x + wide + 14, y, wide, high), "0", lambda: press("0"), size=40, key=True)
+        if count is not None:
+            self.arrows(x + 2 * (wide + 14), y, wide // 2 - 4, high, count)
 
     def page_number(self, x, w):
         self.heading(x, w, "Type the barcode number", lambda: self.go("Inventory"))
         self.field((x, 124, w, 88), self.code, "All the digits under the bars", 38)
 
         def press(digit):
-            self.code = (self.code + digit)[:13]
+            self.code = self.insert(self.code, digit, 13)
 
         def delete():
-            self.code = self.code[:-1]
-        self.keypad(x, 240, press, delete)
+            self.code = self.rub(self.code)
+        self.keypad(x, 240, press, delete, len(self.code))
         ready = len(self.code) in (8, 12, 13) and not self.looking
         self.button((x + 700, 240, w - 700, 120), "Looking" if self.looking else "Find item",
                     self.look_up_typed, ready, 30, ready, icon="search")
@@ -2730,7 +4212,7 @@ class App:
         for n in range(len(PIN)):
             color = ACCENT if n < len(self.pin) else RAISED
             look.card(self.screen, color, (middle - len(PIN) * 20 + n * 40 + 8 + shake, 244, 24, 24), 12)
-        self.keypad(middle - 249, 300, self.press_pin, lambda: setattr(self, "pin", self.pin[:-1]), 156, 100)
+        self.keypad(middle - 249, 300, self.press_pin, lambda: setattr(self, "pin", self.pin[:-1]), wide=156, high=100)
 
     def page_developer(self, x, w):
         self.heading(x, w, "Developer", actions=[("Check again", "refresh", self.check_links, False, not self.checking),
@@ -2746,9 +4228,11 @@ class App:
                 ("SARA's voice", "How answers sound", "speaker", "People", self.open_voice, True),
                 ("Connect a phone", "Show the code", "phone", "Wallpaper", lambda: self.go("Phone"), bool(PHONE_URL and TOKEN)),
                 ("Touch test", "Check the screen", "touch", "Developer", lambda: self.go("Touch"), True),
-                ("Weather", (self.around.get("weather") or {}).get("place") or "Choose the town", "sun", "Home", self.open_town, True)]):
+                ("Weather", (self.around.get("weather") or {}).get("place") or "Choose the town", "sun", "Home", self.open_town, True),
+                ("AI models", "Choice and use", "sparkle", "Music", self.open_models, True),
+                ("Commands", "What SARA heard", "mic", "Planner", self.open_recent, True)]):
             wide = (left - 12) // 2
-            self.tile((x + n % 2 * (wide + 12), 116 + n // 2 * 134, wide, 122), label, note, icon, look.HUES[hue], action, ready)
+            self.tile((x + n % 2 * (wide + 12), 116 + n // 2 * 107, wide, 96), label, note, icon, look.HUES[hue], action, ready)
         self.tile((x, 652, left, 124), "Restore defaults", "Clears people, stock and lists. Two must agree.", "refresh", WARN, self.open_reset)
         # what SARA is connected to
         box = pygame.Rect(x + left + 16, 116, w - left - 16, 660)
@@ -2769,6 +4253,66 @@ class App:
             word = {"good": "Good", "warn": "Check", "bad": "Down", "off": "Off"}.get(state, "")
             self.text(word, box.right - 46, y + 37, 20, color, True, "midright")
             look.card(self.screen, color, (box.right - 36, y + 31, 12, 12), 6)
+
+    # ---- what SARA heard lately, and the AI she uses ----
+    def open_recent(self):
+        self.go("Recent")
+        self.load("recent", "/commands")
+
+    def page_recent(self, x, w):
+        self.heading(x, w, "Recent commands", "Developer", [("Refresh", "refresh", self.open_recent)])
+        found = self.waiting("recent", x, 130, "Looking")
+        if found == []:
+            self.empty(x, 150, "Nobody has asked SARA anything yet.", picture="mic")
+        for y, one in self.rows(x, w, 116, found or [], 130):
+            look.card(self.screen, PANEL, (x, y, w, 120), 18)
+            at = datetime.datetime.fromisoformat(one["at"]).astimezone().replace(tzinfo=None)
+            self.text(one["text"] or "(nothing understood)", x + 22, y + 10, 26, TEXT, True, width=w - 290)
+            self.paragraph(one["reply"], x + 22, y + 48, w - 290, 21, MUTED, 2)
+            self.text(self.day_name(at.date()) + ", " + at.strftime("%H:%M"), x + w - 22, y + 28, 21, MUTED, anchor="midright")
+            late = one["state"] == "pending" and datetime.datetime.now() - at > datetime.timedelta(minutes=2)  # the Jetson has dropped its question
+            word, color = {"undone": ("Undone", MUTED), "pending": ("Waiting for a yes", ACCENT), "cancelled": ("Not done", MUTED),
+                           "expired": ("No answer", MUTED)}.get("expired" if late else one["state"], ("Changed something", look.GOOD) if one["changed"] else ("", MUTED))
+            self.text(word, x + w - 22, y + 66, 21, color, anchor="midright")
+
+    def open_models(self):
+        self.go("Models")
+        self.load("ai", "/ai")
+
+    def page_models(self, x, w):
+        self.heading(x, w, "AI models", "Developer")
+        ai = self.waiting("ai", x, 130, "Looking")
+        if not ai:
+            return
+        left = 680
+        jobs = {j["job"]: j for j in ai["jobs"]}
+        job = jobs[self.job]
+        for n, (name, label) in enumerate([("commands", "Understanding"), ("listening", "Listening"), ("photos", "Photos")]):
+            def show(name=name):
+                self.job, self.offset = name, 0
+            self.button((x + n * 230, 112, 220, 64), label, show, "chosen" if name == self.job else False)
+        for y, one in self.rows(x, left, 192, job["options"], 106):
+            now = one["id"] == job["model"]
+            look.card(self.screen, PANEL, (x, y, left, 96), 18)
+            self.text(one["id"].replace("-", " ").capitalize(), x + 22, y + 10, 25, TEXT, True, width=left - 220)
+            self.text(one["about"] if one["ready"] else "Needs its key on the Jetson", x + 22, y + 52, 19, MUTED, width=left - 220)
+            self.button((x + left - 180, y + 18, 164, 60), "In use" if now else "Use this", lambda m=one: self.load("ai", "/ai/" + self.job, {"model": m["id"]}),
+                        "chosen" if now else False, 22, one["ready"] and not now)
+        use = ai["use"]
+        box = pygame.Rect(x + left + 24, 112, w - left - 24, 664)
+        look.card(self.screen, PANEL, box, 24)
+
+        def many(tokens):
+            return "{:.1f} million".format(tokens / 1e6) if tokens >= 1e6 else "{:,}".format(tokens)
+        self.text("Last 7 days", box.x + 24, box.y + 36, 26, TEXT, True, "midleft")
+        self.text("{:,} {}".format(use["calls"], "call" if use["calls"] == 1 else "calls"), box.x + 24, box.y + 64, 46, look.HUES["Music"], "black")
+        self.text(many(use["tokens"]) + " tokens" + ("" if use["dollars"] is None else ", ${:.2f}".format(use["dollars"])), box.x + 24, box.y + 124, 21, MUTED, width=box.w - 48)
+        for n, line in enumerate(use["lines"][:7]):
+            y = box.y + 166 + n * 69
+            pygame.draw.line(self.screen, RAISED, (box.x + 24, y), (box.right - 24, y))
+            self.text({"command": "Understanding", "speech": "Listening"}.get(line["for"], line["for"].replace("_", " ").capitalize()), box.x + 24, y + 9, 22, TEXT, True, width=box.w - 130)
+            self.text("{}, {} tokens".format(line["model"], many(line["tokens"])), box.x + 24, y + 38, 18, MUTED, width=box.w - 48)
+            self.text("{:,}×".format(line["calls"]), box.right - 24, y + 22, 21, MUTED, anchor="midright")
 
     # ---- restore defaults: what goes, two emails, then the code each of them got ----
     def forget_approval(self):
@@ -2812,12 +4356,14 @@ class App:
         for n, label in enumerate(labels):
             rect = pygame.Rect(x + n * (wide + 16), y, wide, high)
             look.outline(self.screen, ACCENT if n == a["at"] else RAISED, PANEL, rect, 16)
-            words = a["typed"][n]
-            font = self.font(size)
-            while words and font.size(words)[0] > wide - 44:
-                words = words[1:]  # the end is what is being typed
-            self.text(words or label, rect.x + 22, rect.centery, size, TEXT if a["typed"][n] else MUTED, anchor="midleft", width=wide - 44)
-            self.hits.append((rect, lambda n=n: a.update(at=n)))
+            if n == a["at"]:
+                self.line(rect, a["typed"][n], label, size, wide - 44)
+                continue
+            self.text(a["typed"][n] or label, rect.x + 22, rect.centery, size, TEXT if a["typed"][n] else MUTED, anchor="midleft", width=wide - 44)
+            self.hits.append((rect, lambda n=n: self.other_field(n)))
+
+    def other_field(self, n):
+        self.approval["at"], self.behind, self.slid = n, 0, 0
 
     def page_approve(self, x, w):
         a = self.approval
@@ -2827,15 +4373,15 @@ class App:
 
         def press(keys):
             a["note"] = ""
-            a["typed"][a["at"]] = (a["typed"][a["at"]] + keys.strip().lower())[:254]
+            a["typed"][a["at"]] = self.insert(a["typed"][a["at"]], keys.strip().lower(), 254)
 
         def delete():
-            a["typed"][a["at"]] = a["typed"][a["at"]][:-1]
+            a["typed"][a["at"]] = self.rub(a["typed"][a["at"]])
         for left, wide, keys in ((0, 84, "@"), (92, 84, "."), (184, 84, "_"), (276, 84, "-"), (368, 180, "@gmail.com")):
             self.button((x + left, 196, wide, 76), keys, lambda k=keys: press(k), size=26, key=True)
         self.paragraph(a["note"], x + 566, 200, w - 566 - 236, 20, WARN, 3)
         self.button((x + w - 220, 196, 220, 76), "Sending" if a["busy"] else "Send codes", self.send_codes, True, 25, ready and not a["busy"])
-        self.keyboard(x, w, 300, press, delete)
+        self.keyboard(x, w, 300, press, delete, len(a["typed"][a["at"]]))
 
     def ask_reset(self, path, body, then):
         """then(answer) only if the page is still open. A problem is shown there."""
@@ -2870,17 +4416,16 @@ class App:
         def press(digit):
             a["note"] = ""
             if len(a["typed"][a["at"]]) == 6 and not a["typed"][1 - a["at"]]:
-                a["at"] = 1 - a["at"]
-            if len(a["typed"][a["at"]]) < 6:
-                a["typed"][a["at"]] += digit
+                self.other_field(1 - a["at"])
+            a["typed"][a["at"]] = self.insert(a["typed"][a["at"]], digit, 6)
             if len(a["typed"][a["at"]]) == 6 and not a["typed"][1 - a["at"]]:
-                a["at"] = 1 - a["at"]
+                self.other_field(1 - a["at"])
 
         def delete():
             if not a["typed"][a["at"]] and a["at"]:
-                a["at"] = 0
-            a["typed"][a["at"]] = a["typed"][a["at"]][:-1]
-        self.keypad(x, 228, press, delete)
+                self.other_field(0)
+            a["typed"][a["at"]] = self.rub(a["typed"][a["at"]])
+        self.keypad(x, 228, press, delete, len(a["typed"][a["at"]]))
         right, wide = x + 700, w - 700
         self.paragraph("Each of the two people got an email from SARA with 6 digits. The order does not matter.", right, 116, wide, 24, MUTED, 4)
         self.text("0:00" if over else "{}:{:02}".format(left // 60, left % 60), right, 248, 76, WARN if over or left < 60 else TEXT, "black")
@@ -2913,7 +4458,7 @@ class App:
         self.items, self.shopping, self.low, self.people, self.questions = [], [], [], [], []
         self.person, self.things, self.item, self.chosen, self.sure, self.taste, self.writing = None, None, None, None, None, "", None
         self.loaded, self.loading, self.filters, self.names, self.written = {}, {}, {}, ["", ""], ""
-        self.room_key = None
+        self.room_key, self.trip, self.shot = None, None, None
         self.reset_form()
         self.jobs.put(None)
 
@@ -3145,8 +4690,7 @@ class App:
     def page_password(self, x, w):
         self.heading(x, w, "Wi-Fi password", "Wifi")
         self.text(self.busy or "For " + self.network["name"], x + w, 60, 24, ACCENT if self.busy else MUTED, anchor="midright", width=560)
-        shown = self.password if len(self.password) < 52 else "…" + self.password[-51:]
-        self.field((x, 116, w, 76), shown, "Type the password" if self.network["locked"] else "No password needed")
+        self.field((x, 116, w, 76), self.password, "Type the password" if self.network["locked"] else "No password needed")
         ready = not self.busy and (8 <= len(self.password) <= 63 or
                                    not (self.network["locked"] or self.password))
         self.button((x, 210, 280, 76), "Connect SARA", self.join, ready, enabled=ready, icon="wifi")
@@ -3155,12 +4699,12 @@ class App:
                        "then connect SARA.", x + 612, 210, w - 612, 19, MUTED, 3)
 
         def press(key):
-            self.password = (self.password + key)[:63]
+            self.password = self.insert(self.password, key, 63)
 
         def delete():
-            self.password = self.password[:-1]
+            self.password = self.rub(self.password)
 
-        self.keyboard(x, w, 308, press, delete)
+        self.keyboard(x, w, 308, press, delete, len(self.password))
 
     def page_sound(self, x, w):
         self.heading(x, w, "Bluetooth", "Developer", [
@@ -3245,6 +4789,7 @@ class App:
         self.form = {"name": "", "quantity": 1, "unit": "pcs", "category": "Vegetables", "shelf": 0,
                      "barcode": None, "owner": None,
                      "emoji": None,  # the picture that was tapped; until then it follows the name
+                     "more": False,  # are the details open?
                      "sorted": False}  # was the type chosen by a person or the barcode? If not, it follows too
         self.keys = "abc"
 
@@ -3258,7 +4803,7 @@ class App:
     def type(self, key):
         if len(self.form["name"]) < 40:
             name = self.form["name"]
-            self.rename(name + (key if name else key.strip().upper()))
+            self.rename(self.insert(name, key if name else key.strip().upper()))
 
     def rename(self, name):
         self.form["name"] = name
@@ -3270,7 +4815,7 @@ class App:
         """Also fills in the name, when nothing has been typed or only another picture was tapped."""
         picture, name, category = row[:3]
         if not self.form["name"].strip() or self.form["name"] in [other[1] for other in emojis.TABLE]:
-            self.form["name"] = name
+            self.form["name"], self.behind = name, 0
         self.set(emoji=picture, category=category)
 
     def save(self):
@@ -3284,61 +4829,112 @@ class App:
                              "barcode": f["barcode"], "owner": f["owner"], "emoji": f["emoji"]},
                   name + " added")
 
+    @staticmethod
+    def offered(row, name):
+        """What a suggestion would finish the last typed word to: "tam" to Tamatar, "mil" to Milk, or else its own name."""
+        last = name.lower().split()[-1:]
+        if last and not any(word.startswith(last[0]) for word in row[1].lower().split()):
+            return next((word.capitalize() for word in row[3].split() if word.startswith(last[0])), row[1])
+        return row[1]
+
+    def take_suggestion(self, row):
+        """Finishes the word and keeps what is before it: "amul mil" becomes "amul Milk"."""
+        typed, whole = self.form["name"].split(), self.offered(row, self.form["name"])
+        if typed and any(word.lower().startswith(typed[-1].lower()) for word in whole.split()):
+            self.form["name"], self.behind = " ".join(typed[:-1] + [whole])[:40], 0
+            self.set(emoji=row[0], category=row[2])
+        else:
+            self.pick_emoji(row)
+
     def page_add(self, x, w):
+        """Name, amount and a few suggestions. The rest is guessed from the name, and waits under "Details"."""
         f = self.form
         picture = f["emoji"] or emojis.guess(f["name"], f["category"])
-        self.field((x + 80, 14, w - 420, 60), f["name"], "Item name", note=f["barcode"])
-        self.lively(picture, x + 36, 46, 58)
-        self.button((x + w - 328, 14, 154, 60), "Cancel", lambda: self.go("Inventory"))
-        self.button((x + w - 162, 14, 162, 60), "Save", self.save, True, icon="check")
+        self.field((x + 80, 14, w - 568, 64), f["name"], "Item name", note=f["barcode"])
+        self.button((x + w - 476, 14, 136, 64), "Photo", lambda: self.go("Camera"), enabled=bool(CAM), icon="camera")
+        self.lively(picture, x + 36, 48, 62)
+        self.button((x + w - 328, 14, 154, 64), "Cancel", lambda: self.go("Inventory"))
+        self.button((x + w - 162, 14, 162, 64), "Save", self.save, True, icon="check")
 
-        step, left, room = STEPS.get(f["unit"], 1), x + 116, w - 116
-        self.text("Amount", x, 109, 22, MUTED, anchor="midleft")
-        self.button((left, 84, 84, 50), "−",
-                    lambda: self.set(quantity=max(step, f["quantity"] - step)), size=36)
-        self.text("{:g}".format(f["quantity"]), left + 146, 109, 32, TEXT, True, "center")
-        self.button((left + 208, 84, 84, 50), "+", lambda: self.set(quantity=f["quantity"] + step), size=36)
+        step = STEPS.get(f["unit"], 1)
+        self.button((x, 98, 96, 68), "−", lambda: self.set(quantity=max(step, f["quantity"] - step)), size=40)
+        self.text("{:g}".format(f["quantity"]), x + 176, 132, 42, TEXT, True, "center")
+        self.button((x + 256, 98, 96, 68), "+", lambda: self.set(quantity=f["quantity"] + step), size=40)
+        wide = (w - 376 + 10) // len(STEPS)
         for i, unit in enumerate(STEPS):
-            self.button((left + 332 + i * 110, 84, 102, 50), unit,
-                        lambda u=unit: self.set(unit=u, quantity=STEPS[u]), "chosen" if unit == f["unit"] else False)
-        self.text("Type", x, 165, 22, MUTED, anchor="midleft")
-        for i, name in enumerate(CATEGORIES):
-            self.button((left + i * 113, 141, 108, 48), name, lambda c=name: self.set(category=c, sorted=True),
-                        "chosen" if name == f["category"] else False, 18)
-        self.text("Keeps for", x, 220, 22, MUTED, anchor="midleft")
-        for i, (label, _) in enumerate(SHELF):
-            self.button((left + i * 203, 196, 198, 48), label, lambda s=i: self.set(shelf=s),
-                        "chosen" if i == f["shelf"] else False, 21)
-        if self.people:
-            self.text("Whose", x, 275, 22, MUTED, anchor="midleft")
-            self.choose_person(left, 251, room, "Everyone", self.people, f["owner"],
-                               lambda who: self.set(owner=who), 48)
-        self.text("Picture", x, 336, 22, MUTED, anchor="midleft")
+            self.button((x + 376 + i * wide, 98, wide - 10, 68), unit,
+                        lambda u=unit: self.set(unit=u, quantity=STEPS[u]), "chosen" if unit == f["unit"] else False, 26)
+        owner = next((called(p) for p in self.people if p["id"] == f["owner"]), None)
+        about = [f["category"], "keeps for " + SHELF[f["shelf"]][0] if f["shelf"] else "no expiry"] + (
+            ["for " + (owner or "everyone")] if self.people else [])
+
+        def turn():
+            f["more"] = not f["more"]
+        if f["more"]:
+            return self.add_details(x, w, picture, turn)
         typed = "" if f["emoji"] and f["name"] in [row[1] for row in emojis.TABLE] else f["name"]
-        self.emoji_row(left, 306, emojis.suggest(typed, f["category"], 10), picture, self.pick_emoji)
-        self.keyboard(x, w, 376, self.type, lambda: self.rename(f["name"][:-1]))
+        wide = (w + 10) // 5
+        for i, row in enumerate(emojis.suggest(typed, f["category"], 5)):
+            box, words = pygame.Rect(x + i * wide, 184, wide - 10, 84), self.offered(row, typed)
+            lit = self.pressable(box, "Take " + row[0], lambda r=row: self.take_suggestion(r))
+            look.card(self.screen, RAISED if lit or row[0] == picture else PANEL, box, 18)
+            self.emoji(row[0], box.x + 44, box.centery, 50)
+            self.text(words, box.x + 80, box.centery, 24, anchor="midleft", width=box.w - 92)
+        lit = self.pressable((x, 284, w, 68), "Details", turn)
+        look.card(self.screen, RAISED if lit else PANEL, (x, 284, w, 68), 18)
+        self.text(", ".join(about), x + 24, 318, 24, MUTED, anchor="midleft", width=w - 230)
+        self.text("Details", x + w - 64, 318, 24, TEXT, True, "midright")
+        self.icon("forward", x + w - 38, 318, 26, TEXT)
+        self.keyboard(x, w, 372, self.type, lambda: self.rename(self.rub(f["name"])), len(f["name"]), digits=False)
+
+    def add_details(self, x, w, picture, turn):
+        f, left = self.form, x + 132
+        room = w - 132
+        self.text("Type", x, 232, 24, MUTED, anchor="midleft")
+        wide = (room + 10) // 5
+        for i, name in enumerate(CATEGORIES):
+            self.button((left + i % 5 * wide, 196 + i // 5 * 82, wide - 10, 72), name, lambda c=name: self.set(category=c, sorted=True),
+                        "chosen" if name == f["category"] else False, 24)
+        self.text("Keeps for", x, 412, 24, MUTED, anchor="midleft")
+        for i, (label, _) in enumerate(SHELF):
+            self.button((left + i * wide, 376, wide - 10, 72), label, lambda n=i: self.set(shelf=n),
+                        "chosen" if i == f["shelf"] else False, 24)
+        if self.people:
+            self.text("Whose", x, 508, 24, MUTED, anchor="midleft")
+            self.choose_person(left, 472, room, "Everyone", self.people, f["owner"], lambda who: self.set(owner=who), 72)
+        self.text("Picture", x, 604, 24, MUTED, anchor="midleft")
+        typed = "" if f["emoji"] and f["name"] in [row[1] for row in emojis.TABLE] else f["name"]
+
+        def choose(row):  # only the picture: the name and type stay as they are here
+            self.set(emoji=row[0])
+        self.emoji_row(left, 572, emojis.suggest(typed, f["category"], 9), picture, choose)
+        self.button((x, 692, w, 84), "Back to typing", turn, size=28, icon="pencil")
 
     def emoji_row(self, x, y, rows, chosen, choose):
         for i, row in enumerate(rows):
             self.button((x + i * 101, y, 94, 62), "", lambda r=row: choose(r), "chosen" if row[0] == chosen else False)
             self.emoji(row[0], x + i * 101 + 47, y + 31, 46)
 
-    def keyboard(self, x, w, top, press, delete):
+    def keyboard(self, x, w, top, press, delete, count, digits=True):
+        """digits=False: larger letters, and the numbers only under "123"."""
         def layout(kind):
             self.keys = kind
         rows, kh = {"#+=": SYMBOLS, "123": NUMBERS}.get(self.keys, KEYS), 76
+        if not digits and rows is KEYS:
+            rows, kh = KEYS[1:], 97
         kw = 200 if self.keys == "123" else (w + 8) // 10 - 8
         for r, row in enumerate(rows):
             row = row.upper() if self.keys == "ABC" else row
-            left = x + (w - len(row) * (kw + 8) + 8) // 2
+            left = x + (w - len(row) * (kw + 8) + 8) // 2 if r < 4 else x + 376  # the last symbols are beside the space bar
             for c, key in enumerate(row):
                 self.button((left + c * (kw + 8), top + r * (kh + 8), kw, kh), key, lambda k=key: press(k), size=31,
                             key=True)
-        y = top + 4 * (kh + 8)
+        y = top + min(4, len(rows)) * (kh + 8)
         for i, kind in enumerate(("abc", "ABC", "123", "#+=")):
             self.button((x + i * 92, y, 84, kh), kind, lambda k=kind: layout(k), "chosen" if kind == self.keys else False)
-        space = 748 if len(rows) > 4 else 376  # the last symbols need the room
-        self.button((x + space, y, w - 188 - space, kh), "Space", lambda: press(" "), key=True)
+        space = 376 + (len(rows[4]) * (kw + 8) if len(rows) > 4 else 0)
+        self.button((x + space, y, w - 372 - space, kh), "Space", lambda: press(" "), key=True)
+        self.arrows(x + w - 364, y, 84, kh, count)
         self.button((x + w - 180, y, 180, kh), "Delete", delete, key=True)
 
     def choose_person(self, x, y, w, nobody, people, chosen, choose, h=56):
@@ -3433,8 +5029,9 @@ class App:
         self.button((x + w - 340, 28, 164, 64), "Rename", lambda: self.open_name(self.person), icon="pencil")
         self.button((x + w - 164, 28, 164, 64), "Delete", self.open_remove, icon="trash")
         for i, (label, icon, action) in enumerate((("Get to know", "sparkle", self.open_chat), ("About", "pencil", self.open_about),
-                                                   ("Tastes", "heart", self.open_tastes))):
-            self.button((x + i * 380, 116, 368, 76), label, lambda a=action: a(self.person), not i, 26, icon=icon)
+                                                   ("Tastes", "heart", self.open_tastes), ("Learn my voice", "mic", self.open_learn),
+                                                   ("Planner", "calendar", lambda person: self.open_planner(person["id"])))):
+            self.button((x + i * 228, 116, 216, 76), label, lambda a=action: a(self.person), not i, 22, icon=icon)
         things = self.things
         if things is None or isinstance(things, str) or not things:
             self.text("Looking" if things is None else things or "Nothing of their own yet.", x, 232, 26, MUTED, width=w)
@@ -3515,15 +5112,15 @@ class App:
                     else self.show_toast("Type something first."), True, icon="check")
         self.typing = pygame.Rect((x, 140, w, 120))
         look.outline(self.screen, ACCENT, PANEL, self.typing, 18)
-        self.paragraph(self.written or hint, x + 24, 160, w - 48, 28, TEXT if self.written else MUTED, 2)
+        self.lines(self.typing, self.written, hint, 28)
 
         def press(key):
             if len(self.written) < 100:
-                self.written += key if self.written else key.strip().upper()
+                self.written = self.insert(self.written, key if self.written else key.strip().upper())
 
         def delete():
-            self.written = self.written[:-1]
-        self.keyboard(x, w, 300, press, delete)
+            self.written = self.rub(self.written)
+        self.keyboard(x, w, 300, press, delete, len(self.written))
 
     # ---- tastes: what someone likes, and what they must not get ----
     def open_tastes(self, person):
@@ -3579,11 +5176,11 @@ class App:
 
         def press(key):
             if len(self.taste) < 40:
-                self.taste += key if self.taste else key.strip().upper()
+                self.taste = self.insert(self.taste, key if self.taste else key.strip().upper())
 
         def delete():
-            self.taste = self.taste[:-1]
-        self.keyboard(x, w, 372, press, delete)
+            self.taste = self.rub(self.taste)
+        self.keyboard(x, w, 372, press, delete, len(self.taste))
 
     def save_taste(self):
         about = self.taste.strip()
@@ -3621,7 +5218,7 @@ class App:
             if part == self.part:
                 self.field(rect, self.names[part], hint, 28)
                 continue
-            lit = self.pressable(rect, hint, lambda part=part: setattr(self, "part", part))
+            lit = self.pressable(rect, hint, lambda part=part: self.other_name(part))
             look.card(self.screen, RAISED if lit else PANEL, rect, 16)
             self.text(self.names[part] or hint, rect.x + 22, rect.centery, 28, TEXT if self.names[part] else MUTED, anchor="midleft", width=wide - 44)
         self.button((x + w - 332, 20, 154, 64), "Cancel", lambda: self.go("Person" if self.person else "People"))
@@ -3634,20 +5231,24 @@ class App:
         def press(key):
             name = self.names[self.part]
             if key == " " and not self.part:
-                self.part = 1 if name.strip() else 0  # "Raj Sharma" typed in one go
+                self.other_name(1 if name.strip() else 0)  # "Raj Sharma" typed in one go
             elif len(name) < 40 and (name or key != " "):
-                self.names[self.part] += key.upper() if not name or name.endswith(" ") else key
+                before = name[:len(name) - min(self.behind, len(name))]
+                self.names[self.part] = self.insert(name, key.upper() if not before or before.endswith(" ") else key)
 
         def delete():
             if not self.names[self.part]:
-                self.part = 0
-            self.names[self.part] = self.names[self.part][:-1]
-        self.keyboard(x, w, 220, press, delete)
+                self.other_name(0)
+            self.names[self.part] = self.rub(self.names[self.part])
+        self.keyboard(x, w, 220, press, delete, len(self.names[self.part]))
+
+    def other_name(self, part):
+        self.part, self.behind, self.slid = part, 0, 0
 
     def save_name(self):
         first, last = (" ".join(name.split()) for name in self.names)
         if not first or not last:
-            self.part = 1 if first else 0
+            self.other_name(1 if first else 0)
             self.show_toast("Type the last name too." if first else "Type the first name.")
         elif self.person:
             self.send("/people/{}/rename".format(self.person["id"]), {"first": first, "last": last}, "Renamed to {} {}".format(first, last))
@@ -3680,6 +5281,7 @@ class App:
     def open_voice(self):
         self.go("Voice")
         self.voices = None
+        self.load("voice_music", "/music/voice")
         self.with_voices("Looking for voices")
 
     def with_voices(self, busy, work=None, done=""):
@@ -3701,26 +5303,39 @@ class App:
             self.post({"voices": voices, "toast": toast})
         threading.Thread(target=run, daemon=True).start()
 
+    def switch_voice_music(self, now):
+        if not now["connected"]:
+            return self.open_spotify()  # the search needs an account
+        self.load("voice_music", "/music/voice", {"on": not now["on"]})
+
     def page_voice(self, x, w):
-        self.heading(x, w, "SARA's voice", "Developer")
+        songs = self.loaded.get("voice_music")
+        songs = songs if isinstance(songs, dict) else None  # an ApiError: this SARA has no music by voice
+        self.heading(x, w, "SARA's voice", "Developer",
+                     [("Disconnect Spotify", "close", self.leave_spotify)] if songs and songs["connected"] else [])
+        if songs:
+            on = songs["on"] and songs["connected"]
+            self.switch((x + 496, 116, 480, 68), "Music by voice is " + ("on" if on else "off") if songs["connected"] else
+                        "Music by voice: connect Spotify", on, lambda: self.switch_voice_music(songs))
         on = self.wake_word.get("speech_on")
         self.switch((x, 116, 480, 68), "Read answers out is " + ("on" if on else "off"), bool(on),
                     lambda: self.ask_host("Saving", "speech_set", on=not on), on is not None and not self.busy)
-        self.text(self.busy, x + 504, 150, 24, ACCENT, anchor="midleft", width=w - 504)
+        self.text(self.busy, x + (992 if songs else 504), 150, 24, ACCENT, anchor="midleft", width=w - (992 if songs else 504))
         if self.voices == []:
             self.empty(x, 220, "No voices to choose from.", picture="speaker")
 
         def hear(voice):
             sound = fetch("/voices/try", json.dumps({"voice": voice["id"]}).encode(), 40)
             host("speech_play", 60, audio=base64.b64encode(sound).decode())
-        for y, voice in self.rows(x, w, 204, self.voices or []):
+        for y, voice in self.rows(x, w, 204, self.voices or [], 124):
             ready = voice["ready"] and not self.busy
-            self.row(x, y, w)
-            self.text(voice["id"].replace("-", " ").capitalize(), x + 22, y + 8, 28, TEXT, True, width=600)
-            self.text(voice["about"] if voice["ready"] else "Not ready on the Jetson", x + 22, y + 44, 21, MUTED, width=w - 460)
-            self.button((x + w - 408, y + 8, 160, 60), "Hear it", lambda v=voice: self.with_voices("Speaking", lambda: hear(v)),
+            look.card(self.screen, PANEL, (x, y, w, 114), 18)
+            self.text(voice["id"].replace("-", " ").capitalize(), x + 24, y + 12, 28, TEXT, True, width=600)
+            self.paragraph(voice["about"] if voice["ready"] else "Not ready: " + voice["problem"] if voice.get("problem") else "Not ready on the Jetson",
+                           x + 24, y + 50, w - 470, 20, MUTED, 2)
+            self.button((x + w - 416, y + 25, 160, 64), "Hear it", lambda v=voice: self.with_voices("Speaking", lambda: hear(v)),
                         enabled=ready and on is not None, size=23, icon="play")
-            self.button((x + w - 236, y + 8, 228, 60), "In use" if voice["in_use"] else "Use this voice",
+            self.button((x + w - 244, y + 25, 228, 64), "In use" if voice["in_use"] else "Use this voice",
                         lambda v=voice: self.with_voices("Changing the voice", lambda: call("/voices", {"voice": v["id"]}),
                                                          "Changed"), "chosen" if voice["in_use"] else False,
                         enabled=ready and not voice["in_use"], size=23)
@@ -3758,7 +5373,7 @@ class App:
                            "trail": [(time.monotonic(), pos[1])]}
             return
         if not (self.view and self.reach and self.view.collidepoint(pos)):
-            self.finger = None
+            self.finger = {"text": self.places[1]} if self.places and self.places[0].collidepoint(pos) else None
             self.tap(pos)
             return
         action = None if self.speed else self.action_at(pos)  # touching a moving list only stops it
@@ -3770,6 +5385,8 @@ class App:
         f = self.finger
         if not f:
             return
+        if f.get("text"):  # the cursor goes along with the finger
+            return (self.places[1] if self.places else f["text"])(pos)
         if f.get("lift"):
             f["moved"] = f["moved"] or abs(pos[1] - f["start"]) > 18
             f["trail"] = f["trail"][-5:] + [(time.monotonic(), pos[1])]
@@ -3785,7 +5402,7 @@ class App:
     def finger_up(self, _pos):
         self.held = False
         f, self.finger = self.finger, None
-        if not f:
+        if not f or f.get("text"):
             return
         if not f["moved"]:
             if f["action"]:
@@ -3838,7 +5455,15 @@ class App:
             drawn = now
             self.draw()
             # Sleeping between events keeps the Pi cool; once a second is enough for the clock.
-            for event in [pygame.event.wait(10 if self.speed else self.pause)] + pygame.event.get():
+            wait = 10 if self.speed else self.pause
+            if self.caret and wait > 500 and not (self.toast and now < self.toast_until):
+                event = pygame.event.wait(500)
+                if event.type == pygame.NOEVENT:
+                    self.hide_caret()  # for the other half of the second
+                    event = pygame.event.wait(500)
+            else:
+                event = pygame.event.wait(wait)
+            for event in [event] + pygame.event.get():
                 self.handle(event)
         pygame.quit()
 

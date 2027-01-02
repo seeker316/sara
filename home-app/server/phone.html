@@ -494,21 +494,24 @@ async function listen(t, title) {
   const [wav, seconds, peak] = await toWav(new Blob(parts, { type: recorder.mimeType }));
   return seconds < .5 || peak < .01 ? undefined : wav;
 }
-// Shows and reads an answer. While SARA has a question, listens for the reply and goes on.
+// Said alone, these end a talk.
+const GOODBYE = /^(ok(ay)?|no|nahi|nahin|theek hai|ठीक है|नहीं)?[\s,.!]*(thanks|thank you( so much| very much)?|(good ?)?bye( bye)?|that'?s (all|it)|nothing( else)?|stop|bas( karo)?|shukriya|dhanyavaa?d|kuch nahin?|बस( करो)?|शुक्रिया|धन्यवाद|थैंक यू|बाय|कुछ नहीं)[\s,.!।]*(sara|सारा)?[\s,.!।]*$/i;
+// Shows and reads an answer, then listens for more. The talk ends when nobody speaks, or with a goodbye.
 async function converse(t, answer) {
   for (let n = 0; ; n++) {
     showAnswer(answer); refresh().catch(() => {});
-    if (!(answer.pending || answer.asks) || n >= (answer.chat ? 20 : 8)) break;
+    const waits = answer.pending || answer.asks;
+    if (n >= 20 || !waits && answer.chat && !answer.chat.open || !answer.pending && !answer.chat?.open && (GOODBYE.test(answer.text || "") || GOODBYE.test(answer.english || ""))) break;
     t.reading = true;
-    talkText(answer.pending ? "Yes or no?" : "SARA asks", "SARA listens after reading this out.", "Answer now");
+    talkText(answer.pending ? "Yes or no?" : waits ? "SARA asks" : "SARA answers", "SARA listens after reading this out.", "Answer now");
     await readOut(answer.speech);
     t.reading = false;
     if (turn !== t) return;
-    const said = await listen(t, answer.pending ? "Listening for yes or no" : "Listening for your answer");
+    const said = await listen(t, answer.pending ? "Listening for yes or no" : waits ? "Listening for your answer" : "Listening. Say more, or stay quiet.");
     if (turn !== t) return;
     const next = said && await api("/voice" + speaker(), said, 60000);
     if (turn !== t) return;
-    if (!next?.text && !answer.pending && !answer.chat) return talkText("Talk to SARA", "Tap Talk again to go on.", "Talk again");  // small talk needs no answer
+    if (!next?.text && !answer.pending && !answer.chat) return talkText("Talk to SARA", waits ? "Tap Talk again to go on." : "", "Talk again");  // small talk needs no answer
     if (!next?.text) return talkText("I didn't hear an answer", answer.pending ? "Use the buttons, or tap Talk again and say yes or no." : "Tap Talk again and answer.", "Talk again");
     answer = next;
   }

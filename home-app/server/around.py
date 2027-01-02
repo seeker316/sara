@@ -223,7 +223,8 @@ def repeats(start, rule, first, last):
         day += datetime.timedelta(days=1)
 
 
-def read_calendar(text, now, days=DAYS):
+def read_calendar(text, now, days=DAYS, most=12):
+    """last: only for what goes on for more than a day."""
     first, last = datetime.datetime.combine(now.date(), datetime.time()), now + datetime.timedelta(days=days)
     found, moved, event, depth = [], set(), None, 0
     for line in re.sub(r"\r?\n[ \t]", "", text).splitlines():
@@ -273,18 +274,30 @@ def read_calendar(text, now, days=DAYS):
         for s in starts:
             if s <= last and s + long > now:
                 out.append({"title": e.get("title") or "Busy", "at": s.isoformat(timespec="minutes"), "whole": e["whole"]})
-    return sorted(out, key=lambda x: (x["at"], not x["whole"]))[:12]
+                ends = (s + long - datetime.timedelta(seconds=1 if long else 0)).date()
+                if ends > s.date():
+                    out[-1]["last"] = ends.isoformat()
+    return sorted(out, key=lambda x: (x["at"], not x["whole"]))[:most]
 
 
-def events():
+def events(start=None, days=DAYS, most=12):
     if not CALENDAR:
         return None
     text = keep("calendar", 600, lambda: fetch(CALENDAR, limit=8000000, timeout=15)[1].decode("utf-8", "replace"))
     try:
-        return read_calendar(text or "", datetime.datetime.now())
+        return read_calendar(text or "", start or datetime.datetime.now(), days, most)
     except (ValueError, KeyError) as e:
         sys.stderr.write("calendar: {}\n".format(type(e).__name__))
         return []
+
+
+def month(_db, _body, start, days):
+    """The calendar's events on `days` days, for the planner's month. Days that have passed too."""
+    try:
+        first = datetime.datetime.strptime(start, "%Y-%m-%d")
+    except ValueError:
+        raise ApiError(400, "Give a day.")
+    return events(first, min(days, 60) - 1 / 86400, 400) or []
 
 
 def around(_db, _body):
@@ -331,7 +344,7 @@ def spotify_token():
 TICKET_SECONDS = 1800  # making the app at Spotify takes a while the first time
 SIGN_IN = "https://accounts.spotify.com/authorize"
 LOOPBACK = "http://127.0.0.1:8898/callback"  # leads nowhere: the person copies the address the phone ends on
-WANTED = "user-read-playback-state user-modify-playback-state"
+WANTED = "user-read-playback-state user-modify-playback-state playlist-read-private"
 joining = {"until": 0}
 
 
@@ -537,7 +550,7 @@ def lyrics(_db, body):
     return {"lines": lines}
 
 
-ROUTES = [("GET", r"/around", around), ("POST", r"/lyrics", lyrics), ("POST", r"/place", set_place), ("GET", r"/music", music),
+ROUTES = [("GET", r"/around", around), ("GET", r"/calendar/(\d{4}-\d\d-\d\d)/(\d{1,2})", month), ("POST", r"/lyrics", lyrics), ("POST", r"/place", set_place), ("GET", r"/music", music),
           ("GET", r"/music/cover", music_cover), ("POST", r"/music", music_press), ("POST", r"/music/connect", music_connect),
           ("GET", r"/music/connect", music_connecting), ("POST", r"/music/disconnect", music_disconnect)]
 WITH_TICKET = {"/spotify/look": spotify_look, "/spotify/begin": spotify_begin, "/spotify/finish": spotify_finish}

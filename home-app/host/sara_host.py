@@ -30,7 +30,8 @@ WORK = os.environ.get("SARA_HOST_WORK", "/run/sara-sound")
 RECORDING, TONE = WORK + "/recording.wav", WORK + "/tone.wav"
 MAC = re.compile(r"([0-9A-F]{2}:){5}[0-9A-F]{2}")
 RECORD_SECONDS, WARM_UP = 5, 2  # the microphone sends silence for its first two seconds
-MIC_RATE = 8000
+MIC_SETTING = os.environ.get("SARA_MIC_SETTING", "/var/lib/sara/mic-8k")  # exists = a Bluetooth microphone at 8 kHz (mic-rate.sh)
+MIC_RATE = 8000 if os.path.exists(MIC_SETTING) else 16000
 WAKE = [sys.executable, "-I", os.environ.get("SARA_WAKE", "/opt/sara/wake.py")]
 WAKE_FILES = os.environ.get("SARA_WAKE_DIR", "/opt/sara/wake")
 WAKE_SETTING = os.environ.get("SARA_WAKE_SETTING", "/var/lib/sara/wake-off")  # exists = switched off
@@ -399,6 +400,7 @@ def sound_wired():
 
 def sound_record():
     def work(mac):
+        wide_enough(mac)
         code, text = run("arecord", "-q", "-D", pcm(mac, "sco"), "-f", "S16_LE", "-r", str(MIC_RATE), "-c", "1",
                          "-t", "wav", "-d", str(RECORD_SECONDS + WARM_UP), RECORDING, timeout=20)
         if code != 0:
@@ -502,9 +504,27 @@ def microphone():
     for card in re.findall(r"^card \d+: (\w+) \[", run("arecord", "-l")[1], re.M):
         return "plughw:CARD=" + card, 16000, False
     try:
-        return pcm(speaker(), "sco"), MIC_RATE, True
+        mac = speaker()
     except Problem:
         raise Problem("No microphone. Connect the Bluetooth speaker or a USB microphone.")
+    wide_enough(mac)
+    return pcm(mac, "sco"), MIC_RATE, True
+
+
+def wide_enough(mac):
+    """A speaker whose microphone only does 8 kHz would fail with no reason given."""
+    until = time.monotonic() + 4  # just after connecting it says 8 kHz, until the two have agreed on 16
+    while True:
+        try:
+            paths = [p for p in run("bluealsa-cli", "list-pcms")[1].split() if mac.replace(":", "_") in p and re.search(r"/h[fs]pag/source$", p)]
+            rate = re.search(r"Sampling: (\d+)", run("bluealsa-cli", "info", paths[0])[1]) if paths else None
+        except (Problem, OSError, subprocess.SubprocessError):
+            return  # not known: recording will show it
+        if not rate or int(rate.group(1)) >= MIC_RATE:
+            return
+        if time.monotonic() > until:
+            raise Problem("This speaker's microphone is only 8 kHz. SARA needs 16 kHz: connect a USB microphone.")
+        time.sleep(0.5)
 
 
 def open_microphone(device, rate):
@@ -878,6 +898,12 @@ def sound_busy(wireless=False):
 music = player.Player(music_output, sound_busy)
 
 
+def talk_hold(talk, on):
+    """talk: a number the screen gives to each talk. The screen says it again at every turn, in case it stops halfway."""
+    music.hold(talk, on is True)
+    return {"held": on is True}
+
+
 def music_state():
     return music.state()
 
@@ -888,6 +914,12 @@ def music_cover():
 
 def music_press(press, volume=None):
     music.press(press, volume)
+    return music.state()
+
+
+def music_wish(talk, do, uri=None, level=None):
+    """Music asked for by voice, when SARA has said her answer."""
+    music.wish(talk, do, uri, level)
     return music.state()
 
 
@@ -1021,7 +1053,7 @@ def logs(source):
 ACTIONS = {f.__name__: f for f in (look_get, look_set, device_health, logs, wifi_state, wifi_list, wifi_join, bluetooth_state, bluetooth_find,
                                    bluetooth_connect, bluetooth_forget, voice_start, voice_finish,
                                    voice_stop, voice_level, sound_tone, sound_wired, sound_record, sound_replay,
-                                   wake_wait, wake_set, music_state, music_press, music_cover, speech_play, speech_stop, speech_set)}
+                                   wake_wait, wake_set, talk_hold, music_state, music_press, music_wish, music_cover, speech_play, speech_stop, speech_set)}
 
 
 class Handler(socketserver.StreamRequestHandler):
